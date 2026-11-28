@@ -620,6 +620,15 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::xrayCandidate();
         return 0;
     }
+    const bool importCandidateHttps = app.arguments().contains("--xray-candidate-import-https");
+    const bool resumeCandidateHttps = app.arguments().contains("--xray-candidate-resume-https");
+    if (importCandidateHttps || resumeCandidateHttps) {
+        require(QFileInfo(qEnvironmentVariable("XDG_DATA_HOME")).isAbsolute(),
+            "provide an isolated absolute XDG_DATA_HOME");
+        QCoreApplication::setApplicationName("DesktopXrayCandidate");
+        ConnectionManagementTest::xrayCandidate(importCandidateHttps, resumeCandidateHttps);
+        return 0;
+    }
     if (app.arguments().contains("--repair-quit-ownership")) {
         ConnectionManagementTest::repairQuitOwnership();
         return 0;

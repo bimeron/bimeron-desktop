@@ -187,40 +187,68 @@ struct ConnectionManagementTest {
         require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
     }
 
-    static void xrayCandidate() {
+    static void xrayCandidate(bool importHttps = false, bool resumeHttps = false) {
         QTemporaryDir root;
         require(root.isValid(), "isolated candidate fixture directory");
         MainWindow window;
         window.startupPreparationPending_ = false;
-        window.store_ = ProfileStore(root.filePath("profiles"));
-        window.subscriptions_.clear();
         require(waitFor([&] { return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported(); }, 12000),
             "real candidate advertises CLI and service v1");
-        QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
-        const auto fixturePath = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_SOURCE");
-        if (!fixturePath.isEmpty()) {
-            QFile fixture(fixturePath);
-            require(fixture.open(QIODevice::ReadOnly), "open managed candidate source");
-            payload = fixture.readAll();
+        if (importHttps || resumeHttps) {
+            const auto url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
+            require(!url.isEmpty(), "managed candidate HTTPS URL");
+            if (importHttps) {
+                require(window.subscriptions_.isEmpty(), "start with an empty isolated store");
+                QTimer confirmation;
+                QObject::connect(&confirmation, &QTimer::timeout, &window, [&] {
+                    auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    if (!box) return;
+                    confirmation.stop();
+                    if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
+                    else {
+                        qWarning().noquote() << box->text();
+                        box->reject();
+                    }
+                });
+                confirmation.start(10);
+                require(window.importSubscription(url, true, "Candidate HTTPS"), "import candidate HTTPS source");
+                window.subscriptionList_->setCurrentRow(1);
+                window.closeSubscription();
+                require(window.subscriptions_[0].selected == 1, "save the second candidate entry");
+                return;
+            }
+            require(window.subscriptions_.size() == 1 && window.subscriptions_[0].remote
+                && window.subscriptions_[0].location == url && window.subscriptions_[0].selected == 1,
+                "a new process restores the HTTPS source and selected entry");
+        } else {
+            window.store_ = ProfileStore(root.filePath("profiles"));
+            window.subscriptions_.clear();
+            QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
+            const auto fixturePath = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_SOURCE");
+            if (!fixturePath.isEmpty()) {
+                QFile fixture(fixturePath);
+                require(fixture.open(QIODevice::ReadOnly), "open managed candidate source");
+                payload = fixture.readAll();
+            }
+            const auto entries = XraySubscription::parse(payload, true);
+            require(entries.size() == 2 && window.checkSubscription(payload, 2)
+                && !window.checkSubscription("[null]", 1), "real importer accepts mixed and rejects all-unusable sources");
+            const auto sourcePath = root.filePath("fixture.json");
+            require(ProfileStore::writeConfig(sourcePath, payload), "write candidate source");
+            QTimer::singleShot(0, &window, [] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(box && box->button(QMessageBox::Yes), "real candidate import confirmation");
+                box->button(QMessageBox::Yes)->click();
+            });
+            require(window.importSubscription(sourcePath, false, "Candidate"), "import candidate file via Desktop");
+            window.subscriptionList_->setCurrentRow(0);
+            window.closeSubscription();
+            ProfileStore reopened(root.filePath("profiles"));
+            QString error;
+            window.subscriptions_ = reopened.loadSubscriptions(&error);
+            require(error.isEmpty() && window.subscriptions_.size() == 1
+                && window.subscriptions_[0].selected == 0, "candidate selection survives reopening the store");
         }
-        const auto entries = XraySubscription::parse(payload, true);
-        require(entries.size() == 2 && window.checkSubscription(payload, 2)
-            && !window.checkSubscription("[null]", 1), "real importer accepts mixed and rejects all-unusable sources");
-        const auto sourcePath = root.filePath("fixture.json");
-        require(ProfileStore::writeConfig(sourcePath, payload), "write candidate source");
-        QTimer::singleShot(0, &window, [] {
-            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            require(box && box->button(QMessageBox::Yes), "real candidate import confirmation");
-            box->button(QMessageBox::Yes)->click();
-        });
-        require(window.importSubscription(sourcePath, false, "Candidate"), "import candidate file via Desktop");
-        window.subscriptionList_->setCurrentRow(0);
-        window.closeSubscription();
-        ProfileStore reopened(root.filePath("profiles"));
-        QString error;
-        window.subscriptions_ = reopened.loadSubscriptions(&error);
-        require(error.isEmpty() && window.subscriptions_.size() == 1
-            && window.subscriptions_[0].selected == 0, "candidate selection survives reopening the store");
         window.rebuildSubscriptionRows();
         window.profileList_->setCurrentRow(window.profiles_.size(), QItemSelectionModel::ClearAndSelect);
         require(window.connectButton_->isEnabled(), "candidate source can connect");
