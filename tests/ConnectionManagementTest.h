@@ -187,7 +187,7 @@ struct ConnectionManagementTest {
         require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
     }
 
-    static void xrayLinuxCandidate() {
+    static void xrayCandidate() {
         QTemporaryDir root;
         require(root.isValid(), "isolated candidate fixture directory");
         MainWindow window;
@@ -195,18 +195,44 @@ struct ConnectionManagementTest {
         window.store_ = ProfileStore(root.filePath("profiles"));
         window.subscriptions_.clear();
         require(waitFor([&] { return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported(); }, 12000),
-            "real Linux candidate advertises CLI and daemon v1");
-        const QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
+            "real candidate advertises CLI and service v1");
+        QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
+        const auto fixturePath = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_SOURCE");
+        if (!fixturePath.isEmpty()) {
+            QFile fixture(fixturePath);
+            require(fixture.open(QIODevice::ReadOnly), "open managed candidate source");
+            payload = fixture.readAll();
+        }
         const auto entries = XraySubscription::parse(payload, true);
         require(entries.size() == 2 && window.checkSubscription(payload, 2)
             && !window.checkSubscription("[null]", 1), "real importer accepts mixed and rejects all-unusable sources");
-        window.subscriptions_.append({"Candidate", root.filePath("fixture.json"), false, entries, 0, payload});
+        const auto sourcePath = root.filePath("fixture.json");
+        require(ProfileStore::writeConfig(sourcePath, payload), "write candidate source");
+        QTimer::singleShot(0, &window, [] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            require(box && box->button(QMessageBox::Yes), "real candidate import confirmation");
+            box->button(QMessageBox::Yes)->click();
+        });
+        require(window.importSubscription(sourcePath, false, "Candidate"), "import candidate file via Desktop");
+        window.subscriptionList_->setCurrentRow(0);
+        window.closeSubscription();
+        ProfileStore reopened(root.filePath("profiles"));
+        QString error;
+        window.subscriptions_ = reopened.loadSubscriptions(&error);
+        require(error.isEmpty() && window.subscriptions_.size() == 1
+            && window.subscriptions_[0].selected == 0, "candidate selection survives reopening the store");
         window.rebuildSubscriptionRows();
         window.profileList_->setCurrentRow(window.profiles_.size(), QItemSelectionModel::ClearAndSelect);
-        require(window.connectButton_->isEnabled(), "Linux candidate source can connect");
+        require(window.connectButton_->isEnabled(), "candidate source can connect");
         window.connectButton_->click();
         require(waitFor([&] { return window.sessionActive_ && !window.statusNeeded_ && window.operation_.isEmpty(); }, 20000),
             "Desktop staged a record and real Core started the session");
+        const auto trafficDone = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_TRAFFIC_DONE");
+        if (!trafficDone.isEmpty()) {
+            require(waitFor([&] { return QFileInfo::exists(trafficDone); }, 90000),
+                "managed peer completed active-session checks");
+            require(window.sessionActive_, "Desktop still observes the recovered session");
+        }
         window.connectButton_->click();
         require(waitFor([&] { return window.cleanDisconnected() && window.operation_.isEmpty(); }, 20000),
             "Desktop stopped and real Core reported clean disconnection");

@@ -2950,7 +2950,6 @@ void MainWindow::probeValidationCli() {
     });
     QTimer::singleShot(5000, process, [process] { if (process->state() != QProcess::NotRunning) { process->setProperty("probeTimedOut", true); process->kill(); } });
     process->start(executable, {"version"});
-#ifdef Q_OS_LINUX
     xrayCliExecutable_.clear();
     auto *probe = new QProcess(this);
     connect(probe, &QProcess::readyReadStandardError, probe, [probe] { probe->readAllStandardError(); });
@@ -2972,7 +2971,6 @@ void MainWindow::probeValidationCli() {
         });
     QTimer::singleShot(5000, probe, [probe] { if (probe->state() != QProcess::NotRunning) probe->kill(); });
     probe->start(executable, {"capabilities"});
-#endif
 }
 
 void MainWindow::updateCoreIdentity() {
@@ -3091,12 +3089,8 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
 }
 
 bool MainWindow::xrayConnectionSupported() const {
-#ifdef Q_OS_LINUX
     return !xrayCliExecutable_.isEmpty() && xrayCliExecutable_ == validationExecutable_
         && capabilities_.value("xrayJsonSubscription").toInt() == 1;
-#else
-    return false;
-#endif
 }
 
 void MainWindow::startSubscription(int index) {

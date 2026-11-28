@@ -616,22 +616,8 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
-    if (app.arguments().contains("--wireguard-routing")) {
-        ConnectionManagementTest::wireGuardRouting(qEnvironmentVariable("BIMERON_WIREGUARD_CORE"));
-        return 0;
-    }
-    if (app.arguments().contains("--wireguard-reserved")) {
-        ConnectionManagementTest::wireGuardReservedRuntime();
-        ConnectionManagementTest::wireGuardReservedReal(qEnvironmentVariable("BIMERON_WIREGUARD_RESERVED_CORE"),
-            qEnvironmentVariable("BIMERON_WIREGUARD_LEGACY_CORE"));
-        return 0;
-    }
-    if (app.arguments().contains("--geodata-reconnect")) {
-        ConnectionManagementTest::geoDataReconnect();
-        return 0;
-    }
-    if (app.arguments().contains("--xray-linux-candidate")) {
-        ConnectionManagementTest::xrayLinuxCandidate();
+    if (app.arguments().contains("--xray-candidate")) {
+        ConnectionManagementTest::xrayCandidate();
         return 0;
     }
     if (app.arguments().contains("--repair-quit-ownership")) {
