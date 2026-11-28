@@ -1,11 +1,14 @@
 #pragma once
 #include "GeoSitePicker.h"
+#include "ProfileFlag.h"
 
 #include <QListWidget>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QStackedWidget>
 #include <QPlainTextEdit>
 #include <QClipboard>
 #include <QMimeData>
@@ -31,6 +34,7 @@
 #include <QTabWidget>
 #include <QToolButton>
 #include <QToolTip>
+#include <QHelpEvent>
 #include <QTableWidget>
 #include <QAction>
 #include <QThreadPool>
@@ -101,6 +105,348 @@ struct ConnectionManagementTest {
         require(window.networkHintLabel_->isHidden(), "invalidated Core connection clears portal guidance");
         if (previousNotifications.isValid()) QSettings().setValue("app/notifications", previousNotifications);
         else QSettings().remove("app/notifications");
+    }
+
+    static void xraySubscriptionFromAddProfile() {
+        MainWindow window;
+        window.core_.cancel();
+        QTemporaryDir fixture;
+        require(fixture.isValid(), "temporary import fixtures");
+        window.store_ = ProfileStore(fixture.filePath("profiles"));
+        window.subscriptions_.clear();
+        QJsonArray entries;
+        for (int row = 0; row < 40; ++row)
+            entries.append(QJsonObject{{"remarks", QString("DE - Fixture %1").arg(row)},
+                {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}},
+                {"fixturePadding", QString(2048, 'x')}});
+        const auto writeFixture = [&](const QString &name, const QByteArray &bytes) {
+            QFile file(fixture.filePath(name));
+            require(bytes.size() > 64 * 1024 && file.open(QIODevice::WriteOnly)
+                && file.write(bytes) == bytes.size(), "write fixture above the profile limit");
+            return file.fileName();
+        };
+        const QString jsonPath = writeFixture("source.JSON", QJsonDocument(entries).toJson());
+        const QString confPath = writeFixture("profile.conf", "[Profile]\n#" + QByteArray(70 * 1024, 'x'));
+        const auto submitPath = [&](const QString &path) {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            require(dialog && dialog->findChild<QLineEdit *>("profileUri"), "ordinary Add profile dialog");
+            dialog->findChild<QLineEdit *>("profileUri")->setText(path);
+            auto *save = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+            require(save->isEnabled(), "ordinary Add profile accepts the path");
+            save->click();
+        };
+        QTimer::singleShot(0, &window, [&] {
+            QTimer::singleShot(0, &window, [&] {
+                auto *preview = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(preview && preview->text().contains("40") && preview->button(QMessageBox::Yes),
+                    "large JSON reaches subscription confirmation");
+                require(preview->defaultButton() == preview->button(QMessageBox::Yes)
+                    && preview->escapeButton() == preview->button(QMessageBox::No), "Enter confirms and Escape cancels");
+                QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                QApplication::sendEvent(preview, &enter);
+            });
+            submitPath(jsonPath);
+        });
+        window.addProfile();
+        require(window.subscriptions_.size() == 1 && window.subscriptionList_->count() == 40,
+            "ordinary Add profile opens all 40 subscription entries");
+        window.closeSubscription();
+
+        QTimer::singleShot(0, &window, [&] {
+            QTimer::singleShot(0, &window, [&] {
+                auto *preview = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(preview && preview->button(QMessageBox::No), "subscription confirmation can be cancelled");
+                QTimer::singleShot(0, &window, [] {
+                    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                    require(dialog && dialog->findChild<QLineEdit *>("profileUri"), "Escape restores Add profile");
+                    dialog->reject();
+                });
+                QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(preview, &escape);
+            });
+            submitPath(jsonPath);
+        });
+        window.addProfile();
+        require(window.subscriptions_.size() == 1, "Escape leaves the subscription list unchanged");
+
+        QTimer::singleShot(0, &window, [&] {
+            QTimer::singleShot(0, &window, [&] {
+                auto *warning = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(warning && warning->text().contains("64 KiB"), "single profile limit remains 64 KiB");
+                QTimer::singleShot(0, &window, [] {
+                    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                    require(dialog && dialog->findChild<QLineEdit *>("profileUri"), "failed import restores Add profile");
+                    dialog->reject();
+                });
+                warning->accept();
+            });
+            submitPath(confPath);
+        });
+        window.addProfile();
+        require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
+    }
+
+    static void xrayManagedHttps() {
+        const QString url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
+        if (url.isEmpty()) return;
+        const QString response = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_BODY");
+        require(!response.isEmpty(), "managed HTTPS fixture response path");
+        QTemporaryDir root;
+        require(root.isValid(), "temporary managed HTTPS store");
+        MainWindow window;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        const QJsonObject first{{"remarks", "First"}, {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
+        QJsonObject second = first;
+        second["remarks"] = "Second";
+        const auto writeResponse = [&](const QJsonArray &entries) {
+            require(ProfileStore::writeConfig(response, QJsonDocument(entries).toJson()), "write managed HTTPS response");
+        };
+        const auto respond = [&](QMessageBox::StandardButton choice) {
+            auto *timer = new QTimer(&window);
+            QObject::connect(timer, &QTimer::timeout, &window, [timer, choice] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                timer->stop();
+                timer->deleteLater();
+                require(box->button(choice), "managed HTTPS result dialog");
+                box->button(choice)->click();
+            });
+            timer->start(10);
+        };
+        writeResponse(QJsonArray{first, second});
+        respond(QMessageBox::Yes);
+        require(window.importSubscription(url, true, "Managed HTTPS"), "import over verified loopback HTTPS");
+        window.subscriptionList_->setCurrentRow(1);
+        window.closeSubscription();
+
+        writeResponse(QJsonArray{second, first});
+        window.refreshSubscription(0);
+        require(window.subscriptions_[0].selected == 0, "HTTPS refresh keeps the unique exact match after reordering");
+        ProfileStore reopened(root.filePath("profiles"));
+        QString error;
+        const auto saved = reopened.loadSubscriptions(&error);
+        require(error.isEmpty() && saved.size() == 1 && saved[0].remote && saved[0].location == url
+            && saved[0].selected == 0 && saved[0].entries[0] == second, "HTTPS source and selection survive reopen");
+
+        require(ProfileStore::writeConfig(response, "{}"), "write malformed managed response");
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(0);
+        require(window.subscriptions_[0].entries == saved[0].entries && window.subscriptions_[0].selected == 0,
+            "invalid HTTPS refresh keeps the saved list and selection");
+        writeResponse(QJsonArray{second, second});
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(0);
+        require(window.subscriptions_[0].selected == -1, "ambiguous HTTPS refresh requires another choice");
+    }
+
+    static void xraySubscriptionSummaryFlags() {
+        MainWindow window;
+        window.core_.cancel();
+        QTemporaryDir root;
+        require(root.isValid(), "temporary subscription store");
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        QJsonArray entries;
+        const QStringList rawNames{QStringLiteral("🇪🇺 EU - Europe"), "DE - Germany", "Plain profile"};
+        const QStringList displayNames{"Europe", "Germany", "Plain profile"};
+        for (const auto &name : rawNames) entries.append(QJsonObject{{"remarks", name},
+            {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}}});
+        const int row = window.profiles_.size();
+        const auto payload = QJsonDocument(entries).toJson() + "  \n";
+        window.subscriptions_.append({"Group", root.filePath("source.json"), false, entries, -1, payload});
+        window.rebuildSubscriptionRows();
+        const QSize rowSize = window.profileList_->item(row)->sizeHint();
+        for (int entry = 0; entry < rawNames.size(); ++entry) {
+            window.openSubscription(0);
+            window.subscriptionList_->setCurrentRow(entry);
+            window.closeSubscription();
+            const auto *item = window.profileList_->item(row);
+            require(item->text() == "Group\n" + displayNames[entry] && item->sizeHint() == rowSize,
+                "Back updates the displayed source profile without changing row height");
+            const auto actual = item->data(Qt::UserRole + 4).value<QIcon>();
+            require(actual.cacheKey() == ProfileFlag::fromName(rawNames[entry]).icon.cacheKey(),
+                "source summary uses the selected profile's icon, including no icon");
+        }
+        require(window.subscriptions_[0].entries == entries, "raw names stay unchanged");
+        ProfileStore reopened(root.filePath("profiles"));
+        QString error;
+        const auto persisted = reopened.loadSubscriptions(&error);
+        require(error.isEmpty() && persisted.size() == 1 && persisted[0].selected == 2
+            && persisted[0].entries == entries && persisted[0].payload == payload, "reopened store restores raw bytes and selection");
+        require(window.store_.saveSubscriptions({}, &error) && !reopened.saveSubscriptions(persisted, &error),
+            "a stale writer cannot restore a removed source");
+    }
+
+    static void xraySubscriptionNavigation() {
+        for (const QString code : {"EU", "DE", "NL", "ES", "FR", "CH", "TR", "IT", "GB"})
+            require(!ProfileFlag::fromName(code + " - Example").icon.isNull(), "country atlas includes sample codes");
+        const auto duplicate = ProfileFlag::fromName(QStringLiteral("🇪🇺 eu - Example"));
+        require(duplicate.name == "Example" && !duplicate.icon.isNull(), "coincident emoji and code yield one flag");
+        require(ProfileFlag::fromName("Denver").name == "Denver" && ProfileFlag::fromName("Denver").icon.isNull(),
+            "a word beginning with a country code retains its name");
+        require(ProfileFlag::fromName("No profile").icon.isNull() && ProfileFlag::fromName("de - Example").name == "Example",
+            "case-insensitive codes require an explicit separator when they could be words");
+        require(ProfileFlag::fromName("ZZ - Example").name == "ZZ - Example" && ProfileFlag::fromName("ZZ - Example").icon.isNull(),
+            "unsupported codes retain their name");
+
+        QTemporaryDir normal;
+        require(normal.isValid(), "temporary normal profile root");
+        MainWindow window;
+        window.core_.cancel();
+        window.store_ = ProfileStore(normal.filePath("profiles"));
+        window.subscriptions_.clear();
+        const QString localPath = normal.filePath("profiles/local.conf");
+        require(ProfileStore::writeConfig(localPath, "[Profile]\nName = DE - Local example\n[AccessKey]\nType = vless\n"),
+            "write local profile for flag rendering");
+        require(window.store_.save({{ProfileStore::identity(localPath), "DE - Local example", localPath}}),
+            "save local profile");
+        window.refreshProfiles();
+        const int localCount = window.profiles_.size();
+        require(localCount == 1 && window.profiles_[0].name == "DE - Local example"
+            && window.profileList_->item(0)->text().startsWith("Local example\n"),
+            "local list strips prefix without changing the stored name");
+        const QJsonObject entry{{"remarks", QStringLiteral("🇪🇺 EU - ⚠ Inactive subscription ⚠")}, {"outbounds",
+            QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
+        const QJsonArray duplicates{entry, entry};
+        window.subscriptions_.append({"Synthetic", normal.filePath("demo.json"), false, duplicates,
+            -1, QJsonDocument(duplicates).toJson()});
+        window.rebuildSubscriptionRows();
+        require(window.profileList_->count() == localCount + 1, "one row per subscription");
+        const int scroll = window.profileList_->verticalScrollBar()->value();
+        auto *source = window.profileList_->item(localCount);
+        auto *refresh = window.sourceRefresh_;
+        require(refresh && !refresh->icon().isNull() && refresh->toolTip() == "Refresh", "source has a refresh tool button");
+        require(refresh->size() == window.profileGear_->size() && refresh->iconSize() == window.profileGear_->iconSize()
+            && refresh->styleSheet() == window.profileGear_->styleSheet()
+            && refresh->focusPolicy() == window.profileGear_->focusPolicy(), "source and edit actions share presentation");
+        window.profileList_->setCurrentItem(source);
+        require(window.removeProfileButton_->isEnabled(), "Remove is available on a selected source");
+        require(window.connectButton_->toolTip().contains("Core interface")
+            && window.connectButton_->parentWidget()->toolTip() == window.connectButton_->toolTip()
+            && window.connectButton_->testAttribute(Qt::WA_TransparentForMouseEvents)
+            && !window.findChild<QLabel *>("subscriptionStatus"), "source provides the reason only on Connect");
+        window.profileList_->itemClicked(source);
+        require(window.profileLists_->currentIndex() == 0 && window.selectedSubscription() == 0,
+            "single click only selects the source");
+        window.profileList_->itemDoubleClicked(source);
+        require(window.profileLists_->currentIndex() == 0 && !window.connectButton_->isEnabled()
+            && window.operation_.isEmpty(), "double click shares unavailable connection path");
+        window.sourceOpen_->click();
+        require(window.profileLists_->currentIndex() == 1, "the row arrow opens the list");
+        if (QGuiApplication::platformName() == "windows") {
+            window.show();
+            QApplication::processEvents();
+            const auto *button = window.findChild<QPushButton *>("subscriptionConnectButton");
+            auto *container = button->parentWidget();
+            const QPoint point = container->mapTo(&window, container->rect().center());
+            require(container->size() == button->size() && window.childAt(point) == container,
+                "disabled button's hover area is exactly its enabled container");
+            const bool faded = QApplication::isEffectEnabled(Qt::UI_FadeTooltip);
+            const bool animated = QApplication::isEffectEnabled(Qt::UI_AnimateTooltip);
+            QApplication::setEffectEnabled(Qt::UI_FadeTooltip, false);
+            QApplication::setEffectEnabled(Qt::UI_AnimateTooltip, false);
+            QHelpEvent hover(QEvent::ToolTip, container->rect().center(), window.mapToGlobal(point));
+            QApplication::sendEvent(container, &hover);
+            const bool shown = QToolTip::isVisible() && QToolTip::text() == button->toolTip();
+            QToolTip::hideText();
+            QApplication::setEffectEnabled(Qt::UI_AnimateTooltip, animated);
+            QApplication::setEffectEnabled(Qt::UI_FadeTooltip, faded);
+            require(shown, "Windows Qt displays the actual Xray JSON tooltip");
+        }
+        require(window.subscriptionList_->count() == 2, "nested list contains only source profiles");
+        require(window.subscriptionList_->item(0)->text().startsWith("⚠ Inactive subscription ⚠\n")
+            && window.subscriptions_[0].entries[0].toObject().value("remarks").toString().startsWith(QStringLiteral("🇪🇺 EU")),
+            "nested list shows a cleaned name while preserving the raw remark");
+        require(window.subscriptionList_->item(0)->sizeHint() == source->sizeHint(), "ordinary row height");
+        require(!window.findChild<QPushButton *>("subscriptionConnectButton")->isEnabled(), "Core is required");
+        if (const auto screenshot = qEnvironmentVariable("BIMERON_XRAY_LIST_SCREENSHOT"); !screenshot.isEmpty()) {
+            window.show();
+            QApplication::processEvents();
+            require(window.grab().save(screenshot), "capture subscription list");
+        }
+        window.subscriptionList_->setCurrentRow(1);
+        window.subscriptionList_->itemClicked(window.subscriptionList_->item(1));
+        require(window.subscriptions_[0].selected == 1
+            && window.findChild<QPushButton *>("subscriptionConnectButton")->toolTip() == window.connectButton_->toolTip(),
+            "a warning in the name does not disable selection or change the connection tooltip");
+        window.closeSubscription();
+        if (const auto screenshot = qEnvironmentVariable("BIMERON_XRAY_LOCAL_SCREENSHOT"); !screenshot.isEmpty())
+            require(window.grab().save(screenshot), "capture ordinary profile flag");
+        require(window.profileLists_->currentIndex() == 0, "Back restores the profile list");
+        require(window.profileList_->currentRow() == localCount, "Back restores source selection");
+        require(window.profileList_->verticalScrollBar()->value() == scroll, "Back restores scroll position");
+        require(window.profileList_->currentItem()->text().contains("⚠ Inactive subscription ⚠"), "source displays selected entry");
+        require(window.openListButton_->isEnabled(), "footer open action is available on the selected source");
+        window.openListButton_->click();
+        require(window.profileLists_->currentIndex() == 1 && window.subscriptionList_->currentRow() == 1,
+            "the footer opens the list and restores the selection");
+        require(window.subscriptionList_->item(1)->text().endsWith("VLESS → System VPN"), "nested row shows protocol and mode");
+        window.closeSubscription();
+        window.moveProfile(-1);
+        require(window.profiles_.size() == localCount, "local actions ignore the source row");
+        QTemporaryDir fixture;
+        require(fixture.isValid(), "temporary subscription source");
+        const QString path = fixture.filePath("source.json");
+        window.subscriptions_[0].location = path;
+        const QJsonArray replacement{entry};
+        auto respond = [&](QMessageBox::StandardButton button) {
+            QTimer::singleShot(0, &window, [button] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(box && box->button(button), "subscription refresh confirmation");
+                box->button(button)->click();
+            });
+            window.sourceRefresh_->click();
+        };
+        respond(QMessageBox::Ok);
+        require(window.subscriptions_[0].entries.size() == 2, "read failure retains entries");
+        require(window.subscriptions_[0].selected == 1, "read failure retains selection");
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly), "write synthetic subscription");
+        require(file.write(QJsonDocument(replacement).toJson()) > 0, "write replacement entries");
+        file.close();
+        window.sessionActive_ = true;
+        window.activeProfileId_ = "fixture-active-profile";
+        window.sourceRefresh_->click();
+        require(window.subscriptions_[0].entries == replacement, "refresh applies replacement without confirmation");
+        require(window.sessionActive_ && window.activeProfileId_ == "fixture-active-profile" && window.operation_.isEmpty(),
+            "refresh leaves the active connection untouched");
+        require(window.subscriptions_[0].selected == 0, "refresh keeps the unique exact match");
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "write ambiguous subscription");
+        require(file.write(QJsonDocument(QJsonArray{entry, entry}).toJson()) > 0, "write duplicate entries");
+        file.close();
+        respond(QMessageBox::Ok);
+        require(window.subscriptions_[0].selected == -1 && window.subscriptions_[0].entries.size() == 2,
+            "ambiguous refresh clears the selected entry");
+        require(window.sessionActive_ && window.activeProfileId_ == "fixture-active-profile",
+            "clearing selection does not change the active session");
+        const auto removeSource = [&](const QString &label) {
+            QTimer::singleShot(0, &window, [label] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(box && box->text().contains("from Desktop"), "source removal uses confirmation");
+                for (auto *button : box->buttons()) {
+                    if (button->text() == label) {
+                        button->click();
+                        return;
+                    }
+                }
+                require(false, "source removal confirmation action");
+            });
+            window.removeProfileButton_->click();
+        };
+        removeSource("Cancel");
+        require(window.subscriptions_.size() == 1, "cancel keeps the source");
+        removeSource("Remove");
+        require(window.subscriptions_.isEmpty() && window.profiles_.size() == localCount,
+            "remove forgets only the selected source");
+        require(QFileInfo::exists(path), "remove preserves the original file");
+        require(!window.connectButton_->toolTip().contains("Xray JSON")
+            && window.connectButton_->parentWidget()->toolTip().isEmpty()
+            && !window.connectButton_->testAttribute(Qt::WA_TransparentForMouseEvents),
+            "non-subscription selection has no Xray JSON tooltip");
+        require(window.sessionActive_ && window.activeProfileId_ == "fixture-active-profile" && window.operation_.isEmpty(),
+            "remove preserves an unrelated active session");
+
     }
 
     static void reconnectProgress() {
@@ -3626,6 +3972,22 @@ struct ConnectionManagementTest {
                 QCoreApplication::processEvents();
                 check(fields[0]->text() == "https://example.invalid:443", "Paste fills the URI field");
                 check(dialog->width() == original.width() && dialog->height() > original.height(), "Valid URI reveals name without width change");
+                auto *purpose = dialog->findChild<QComboBox *>("httpsPurpose");
+                auto *save = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+                check(purpose && purpose->isVisible() && purpose->currentIndex() == 0 && !save->isEnabled(),
+                    "Ambiguous HTTPS requires a choice");
+                check(paste->text() == "Paste HTTPS link", "Clipboard does not guess the HTTPS purpose");
+                purpose->setCurrentIndex(1);
+                check(save->isEnabled(), "Subscription accepts an optional name");
+                purpose->setCurrentIndex(2);
+                check(!save->isEnabled(), "HTTPS proxy still requires a profile name");
+                fields[0]->setText("https://alice:fixture@example.invalid:443");
+                check(purpose->isHidden() && fields[1]->isVisible(), "Credentials accepted only by the proxy validator");
+                fields[0]->setText("https://example.invalid/list");
+                check(purpose->isHidden() && save->isEnabled(), "URL rejected by the proxy validator can be a subscription");
+                for (auto *button : dialog->findChildren<QPushButton *>())
+                    check(button->text() != "Add subscription…", "Common Add profile is the only import action");
+                fields[0]->setText("https://alice:fixture@example.invalid:443");
                 check(fields[1]->isVisible() && fields[1]->y() < fields[0]->y(), "Name appears above URI");
                 fields[0]->setText("ssh://alice@example.invalid");
                 QCoreApplication::processEvents();

@@ -9,6 +9,7 @@
 #include "QtPlatformPreflight.h"
 #include "CoreDiagnostic.h"
 #include "RoutingCompatibility.h"
+#include "XraySubscription.h"
 
 #include <QApplication>
 #include <QAccessible>
@@ -2407,6 +2408,62 @@ static void protocolTabLayout() {
 
 #include "WireGuardProfileTest.h"
 
+static void xraySubscriptionImport() {
+    const QJsonObject entry{{"remarks", "de - Example"}, {"outbounds",
+        QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
+    const QJsonArray expected{entry, entry};
+    const QByteArray valid = QJsonDocument(expected).toJson();
+    require(XraySubscription::parse(valid) == expected);
+    QJsonObject different = entry;
+    different["remarks"] = "Renamed";
+    require(XraySubscription::uniqueMatch(QJsonArray{different, entry}, entry) == 1);
+    require(XraySubscription::uniqueMatch(QJsonArray{different}, entry) == -1);
+    require(XraySubscription::uniqueMatch(expected, entry) == -1);
+    for (const QByteArray &invalid : {QByteArray("[]"), QByteArray("{}"), QByteArray("[{\"outbounds\":[{}]}]"),
+                                    QByteArray("[null]"), QByteArray("[")})
+        require(XraySubscription::parse(invalid).isEmpty());
+    require(XraySubscription::parse(valid + QByteArray(XraySubscription::MaxBytes, ' ')).isEmpty());
+    require(XraySubscription::validUrl(QUrl("https://example.invalid/path?token=fixture")));
+    require(!XraySubscription::validUrl(QUrl("http://example.invalid")));
+    require(!XraySubscription::validUrl(QUrl("https://user:secret@example.invalid")));
+    require(!XraySubscription::validUrl(QUrl("https://example.invalid/#fragment")));
+    require(XraySubscription::entryName(entry, 0) == "de - Example");
+    const auto summary = [](std::initializer_list<QString> protocols) {
+        QJsonArray outbounds;
+        for (const auto &protocol : protocols) outbounds.append(QJsonObject{{"protocol", protocol}});
+        return XraySubscription::protocolLabel(QJsonObject{{"outbounds", outbounds}});
+    };
+    require(summary({"vless", "freedom", "vless", "blackhole", "dns"}) == "VLESS");
+    require(summary({"vless", "shadowsocks", "freedom"}) == "VLESS + Shadowsocks");
+    require(summary({"vless", "future"}) == "VLESS + Unknown protocol");
+    require(summary({"dns", "future"}) == "Unknown protocol");
+    require(XraySubscription::entryName(QJsonObject(), 3) == "Profile 4");
+
+    QTemporaryDir temp;
+    require(temp.isValid());
+    QFile file(temp.filePath("source.json"));
+    require(file.open(QIODevice::WriteOnly));
+    require(file.write(valid) == valid.size());
+    file.close();
+    require(XraySubscription::readFile(file.fileName()) == expected);
+    require(XraySubscription::readFile(temp.filePath("absent.json")).isEmpty());
+
+    const QString benchmarkDir = qEnvironmentVariable("BIMERON_XRAY_BENCHMARK_DIR");
+    if (benchmarkDir.isEmpty()) return;
+    for (const int count : {5, 40}) {
+        QFile fixture(QDir(benchmarkDir).filePath(QString("profiles-%1.json").arg(count)));
+        require(fixture.open(QIODevice::ReadOnly));
+        const auto bytes = fixture.read(XraySubscription::MaxBytes + 1);
+        QElapsedTimer timer;
+        timer.start();
+        constexpr int runs = 200;
+        for (int run = 0; run < runs; ++run)
+            require(XraySubscription::parse(bytes).size() == count);
+        qInfo().noquote() << "Xray JSON:" << count << "entries," << bytes.size()
+                          << "bytes," << timer.nsecsElapsed() / runs / 1000 << "us mean parse time";
+    }
+}
+
 int main(int argc, char **argv) {
     require(routingGroupContains({"us", "google"}, " US "));
     require(routingGroupRows({"google", "GOOGLE", "us"}, {" Google ", "US"})
@@ -2631,6 +2688,7 @@ int main(int argc, char **argv) {
             require(imported.configText().contains("# preserved\r\nIPv6 = disable\r\n"));
         }
     }
+    xraySubscriptionImport();
     coreProblemPresentation();
     geoSiteClassificationTest();
     {

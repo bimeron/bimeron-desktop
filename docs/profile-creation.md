@@ -3,13 +3,15 @@
 ## Accepted scope
 
 Replace the separate Add key and Import .conf actions with Add profile. The
-dialog accepts a supported protocol URI or a configuration path in one field,
-with Browse on its right and the existing supported-format help retained.
-Keep clipboard insertion and SSH-specific authentication controls.
+dialog accepts a supported connection URI, HTTPS subscription URL, or
+configuration path in one field, with Browse on its right. When the proxy and
+subscription validators both accept an HTTPS URL, choose its purpose before
+saving. The clipboard uses the same rules and only fills the field. An HTTPS
+subscription request starts when you save it.
 
-Show the name field for URI input only. File selection and typed file paths use
-the same import pipeline and never request an override name. Read the profile
-name from the document; use the original filename when the name is absent.
+Use a required name for a connection URI and an optional group name for an HTTPS subscription. File selection and typed file paths use
+the same file routing and never request an override name. For a single profile,
+read the name from the document and use the original filename when it is absent.
 Support native Windows drive/UNC paths, Linux absolute paths and ~/ paths,
 spaces, Unicode, paired outer quotes and local file URLs. Reject relative paths
 with an actionable message. Never treat an unknown URI as a local filename.
@@ -20,8 +22,10 @@ supported by desktop import: Shadowsocks, SOCKS5, VLESS, Hysteria2, VMess, Troja
 TUIC, HTTP, HTTPS, AnyTLS, Naive HTTPS/QUIC, MASQUE and SSH. SSConf is a dynamic
 subscription source, not a separate connection protocol; retain its import.
 Only `ssconf://` links are accepted: `.ssconf` files are not an import format.
-Browse and the format help offer `.conf` files only, and a typed or pasted
-`.ssconf` path keeps Save disabled with guidance to paste the `ssconf://` link.
+Browse and the format help offer `.conf` and `.json`. A typed or pasted `.ssconf`
+path keeps Save disabled with guidance to paste the `ssconf://` link. Xray JSON
+arrays open the [subscription preview](dev/xray-json-subscriptions.md) and use
+the 4 MiB source limit. Single profiles retain the 64 KiB limit.
 Every protocol is saved as explicit `[AccessKey]` options: each typed value has
 its own option in the profile, and no generated share link becomes the source.
 Hysteria2, VMess, TUIC, AnyTLS and Naive QUIC require a Core that lists them in

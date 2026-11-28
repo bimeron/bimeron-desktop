@@ -1,5 +1,6 @@
 #include "ProfileEditorDialog.h"
 #include <QPushButton>
+#include <QCryptographicHash>
 #include "InstallerCore.h"
 #include "MainWindow.h"
 #include "RepairBootstrap.h"
@@ -154,9 +155,15 @@ int main(int argc, char *argv[]) {
     const bool autostarting = false;
 #endif
     const bool visualCheck = app.arguments().contains(QStringLiteral("--visual-check"));
-    const QString instanceName = visualCheck ? QStringLiteral("BimeronDesktopGuiVisualCheck") : QStringLiteral("BimeronDesktopGui");
-    QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                               .filePath(visualCheck ? "bimeron-desktop-visual-check.lock" : "bimeron-desktop.lock"));
+    QString instanceName = visualCheck ? QStringLiteral("BimeronDesktopGuiVisualCheck") : QStringLiteral("BimeronDesktopGui");
+    QString lockName = visualCheck ? QStringLiteral("bimeron-desktop-visual-check") : QStringLiteral("bimeron-desktop");
+    const QString previewRoot = visualCheck ? qEnvironmentVariable("BIMERON_VISUAL_CHECK_PROFILE_ROOT") : QString();
+    if (!previewRoot.isEmpty()) {
+        const QString id = QString::fromLatin1(QCryptographicHash::hash(previewRoot.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
+        instanceName += id;
+        lockName += '-' + id;
+    }
+    QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(lockName + ".lock"));
     instanceLock.setStaleLockTime(0);
     if (!instanceLock.tryLock()) {
         if (restarting) {

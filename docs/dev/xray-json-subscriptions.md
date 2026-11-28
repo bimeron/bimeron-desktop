@@ -1,0 +1,40 @@
+# Xray JSON subscription sources on Desktop
+
+Track this work in [Desktop issue 103](https://github.com/bimeron/bimeron-desktop/issues/103).
+
+- Use the ordinary Add profile field and file picker for Xray JSON files, ordinary configuration files and HTTPS URLs. Evaluate HTTPS URLs with the existing proxy validator and the subscription URL validator. When both accept a URL, require an explicit Subscription or HTTPS proxy choice. Use the same classification for the clipboard. Typing, pasting and choosing a destination never fetch the URL.
+- Use the 4 MiB source limit for Xray JSON files and the 64 KiB limit for ordinary configuration files. Name local imports Xray JSON in the dialog. Keep source URLs and response bodies out of diagnostics.
+- Both inputs accept a nonempty JSON array of Xray objects with nonempty outbound arrays. The Desktop check validates the envelope only. A profile name uses the entry's remarks, with a numbered fallback.
+- Show a resizable download dialog with the same progress bar as Core recovery. Use indeterminate progress when the size is unknown and allow cancellation.
+- Reject responses over 4 MiB. Allow at most 20 seconds for an HTTPS request. Retain normal TLS verification and reject redirects.
+- Show one row per source with its selected profile and its flag, when present, on the second line. A single click selects the row. The selected row exposes Open list and Refresh tool buttons using the same style and visibility rules as the local edit button. Its selection background extends to the list edge beneath both buttons. The bottom Open list action and the arrow open the source list. Double-click and Connect share the connection path, which is gated until Core supports subscription profiles.
+- Remove can forget the selected source after the standard confirmation. It does not touch the original file or any active Core session. The current contract does not create Core sessions owned by a subscription.
+- A profile name is display text. The outbound structure supplies the protocol label, and Core must provide the contract for connection eligibility. Selection remains available while the connection interface is unavailable. Show the reason only in the disabled Connect tooltip and preserve the chosen entry when returning to the source row.
+- Import confirmation defaults to Yes and Escape cancels. In the nested list, show the configured outbound protocol or protocols and the intended System VPN mode. Ignore Xray utility outbounds and label unknown protocols. Back restores the source row, scroll position and focus.
+- Use the normal row height and font weight throughout. Local and nested profiles share an embedded 16 × 11 flag drawn before the title. Recognize leading regional-indicator emoji and two-letter codes with a separator, including EU. Bare whitespace separates uppercase codes only. Suppress matching duplicate prefixes in the displayed name while preserving the original name.
+- Refresh validates the response before replacing the in-memory list without a confirmation prompt. A failed read or invalid response preserves the list and selection. Refresh restores the selection only when exactly one entry equals the previously chosen JSON object, including remarks. A missing or ambiguous match clears the selection and prompts the user to choose a profile. Refresh never modifies an active session.
+
+Desktop saves source locations, original payload bytes and explicit selections in a protected versioned index separate from ordinary profiles. Each change commits atomically before it is applied to the UI. A stale writer or failed save preserves existing data. Core will decide which entries can be connected and provide the connection contract. Use synthetic data for repeatable tests and the two sanitized arrays for local acceptance and import timing.
+
+## Local verification
+
+Run the standard Desktop build and CTest suite. Set `BIMERON_XRAY_BENCHMARK_DIR` to a local directory containing the sanitized `profiles-5.json` and `profiles-40.json` files and run the profile test with verbose output. On Windows, set `QT_FORCE_STDERR_LOGGING=1` to see timing output. Each reported value is the mean of 200 parses from memory and excludes file I/O and UI work.
+
+| Host | 5 entries, 41,824 bytes | 40 entries, 254,378 bytes |
+| --- | ---: | ---: |
+| Windows x64, Qt 6.8.3 | 199 µs | 1,129 µs |
+| Linux amd64 (WSL), Qt 6.4.2 | 136 µs | 690 µs |
+
+The test suite uses synthetic data by default. Set `BIMERON_XRAY_LIST_SCREENSHOT` to a writable PNG path to capture the synthetic nested list from `developer-mode-test`. The embedded atlas uses [flag-icons 7.3.2](https://github.com/lipis/flag-icons/tree/fe15c16e7463d0c66d6c5730e9d0e832438d98e1), rasterized from its 4:3 artwork at 2×. The original MIT license is included in the PNG metadata and in the [asset directory](../../assets/icons/flag-icons.LICENSE).
+
+For a visible Windows comparison, launch with `--visual-check` and set `BIMERON_VISUAL_CHECK_PROFILE_ROOT` to an isolated profiles directory. Place its `profiles.json` index in the parent directory. Distinct preview roots can run side by side.
+
+For a managed loopback HTTPS check, serve a replaceable response file at a `localhost` HTTPS endpoint with a certificate for that hostname. Set `BIMERON_VISUAL_CHECK_LOCAL_CA` to its CA, `BIMERON_XRAY_HTTPS_FIXTURE_URL` to the URL and `BIMERON_XRAY_HTTPS_FIXTURE_BODY` to the served file. Run `developer-mode-test` through CTest. The test changes the response file to check import, refresh, persistence, invalid responses and ambiguous selection. Certificate and hostname verification still apply.
+
+## Proposed Core integration
+
+The proposed wire v1 uses a 4 MiB source limit. Enabling Desktop activation requires both the CLI and daemon or service to advertise `xrayJsonSubscription: 1`. The offline `subscription import` command reads the raw array from stdin and returns ordered entries by zero-based index, each carrying either a private runnable record or a stable diagnostic. The pending Core build must confirm the response schema and diagnostics before Desktop consumes runnable records. Start takes the absolute path to the private record. A started session retains that record across refresh, removal and reconnect. Confirm capability discovery, record access under the service identity, status association, stop and recovery against the Core revision before enabling connection.
+
+For the proposed importer, exit 0 returns a versioned result even when every entry is rejected. Entry diagnostics are `entry_invalid`, `duplicate_key`, `unsupported_xray_feature`, `unresolved_outbound_tag`, and `missing_geodata`. Exit 1 returns a versioned source error: `invalid_arguments`, `source_read_failed`, `invalid_json`, `invalid_source_shape`, `empty_source`, or `source_limit_exceeded`. A diagnostic path is an optional safe JSON pointer relative to the entry. Process failure, unexpected indexes, a malformed response, or an unsupported version must never activate a profile.
+
+The testable Core candidate must route DNS and connectivity probes through the system dial broker, or reject affected configurations before advertising the capability. The WFP fix at `e6f08397` is separate from that candidate.

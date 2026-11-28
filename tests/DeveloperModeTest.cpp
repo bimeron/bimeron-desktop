@@ -806,6 +806,10 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::serviceDialogPlacement();
     ConnectionManagementTest::geoDataManagerStates();
     ConnectionManagementTest::autoConnectSelector();
+    ConnectionManagementTest::xraySubscriptionFromAddProfile();
+    ConnectionManagementTest::xraySubscriptionNavigation();
+    ConnectionManagementTest::xraySubscriptionSummaryFlags();
+    ConnectionManagementTest::xrayManagedHttps();
     ConnectionManagementTest::geoDataDefaults();
     ConnectionManagementTest::geoDataRoutingNotice();
     ConnectionManagementTest::sharedGeoDataPreparation();

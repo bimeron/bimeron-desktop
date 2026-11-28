@@ -1,3 +1,5 @@
+#include "XraySubscription.h"
+#include "ProfileFlag.h"
 #include "RepairBootstrap.h"
 #include <QDesktopServices>
 #include "MainWindow.h"
@@ -40,6 +42,13 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QHelpEvent>
+#include <QSslCertificate>
+#include <QSslConfiguration>
+#include <QScopedValueRollback>
+#include <QScrollBar>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
@@ -155,18 +164,38 @@ bool startUnelevated(const QStringList &arguments) {
     return started;
 }
 #endif
+constexpr int SubscriptionRole = Qt::UserRole + 2;
+constexpr int ProfileFlagRole = Qt::UserRole + 3;
+constexpr int SelectedProfileFlagRole = Qt::UserRole + 4;
+
+void setProfileRowText(QListWidgetItem *item, const QString &name, const QString &detail) {
+    const auto flag = ProfileFlag::fromName(name);
+    item->setText(flag.name + '\n' + detail);
+    item->setData(ProfileFlagRole, flag.icon);
+}
+
+
+QPoint profileActionPosition(const QRect &row, const QToolButton *button) {
+    return {row.right() - button->width() - 14, row.center().y() - button->height() / 2};
+}
+
 class ProfileRowDelegate final : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
-        if (!index.data(Qt::UserRole + 1).toBool()) {
+        const bool unknown = index.data(Qt::UserRole + 1).toBool();
+        const auto flag = index.data(ProfileFlagRole).value<QIcon>();
+        const auto selectedFlag = index.data(SelectedProfileFlagRole).value<QIcon>();
+        if (!unknown && flag.isNull() && selectedFlag.isNull()) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
         QStyleOptionViewItem row = option;
         initStyleOption(&row, index);
         // initStyleOption converts newlines to Unicode line separators.
-        const QString name = index.data(Qt::DisplayRole).toString().section('\n', 0, 0);
+        const QString text = index.data(Qt::DisplayRole).toString();
+        const QString name = text.section('\n', 0, 0);
+        const QString detail = text.section('\n', 1, 1);
         const QWidget *widget = row.widget;
         const QStyle *style = widget ? widget->style() : QApplication::style();
         const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
@@ -176,9 +205,18 @@ public:
         painter->setClipRect(row.rect);
         painter->setFont(row.font);
         painter->setPen(row.palette.color(QPalette::Text));
-        painter->drawText(textRect.adjusted(0, 2, 0, -textRect.height() / 2), Qt::AlignVCenter, name);
-        painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
-        painter->drawText(textRect.adjusted(0, textRect.height() / 2, 0, -2), Qt::AlignVCenter, QObject::tr("Unknown protocol"));
+        const QFontMetrics metrics(row.font);
+        const auto drawLine = [&](QRect rect, const QString &label, const QIcon &icon) {
+            if (!icon.isNull()) {
+                icon.paint(painter, QRect(rect.left(), rect.center().y() - 5, 16, 11));
+                rect.adjust(20, 0, 0, 0);
+            }
+            painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
+        };
+        drawLine(textRect.adjusted(0, 2, 0, -textRect.height() / 2), name, flag);
+        if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
+        drawLine(textRect.adjusted(0, textRect.height() / 2, 0, -2),
+            unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
         painter->restore();
     }
 };
@@ -207,6 +245,53 @@ QString themedStyle(QString style) {
         style.replace(QString::fromLatin1(light), QString::fromLatin1(dark));
     return style;
 }
+QToolButton *profileActionButton(QWidget *parent, const QString &icon, const QString &label) {
+    auto *button = new QToolButton(parent);
+    button->setIcon(QIcon(icon));
+    button->setIconSize(QSize(14, 14));
+    button->setToolTip(label);
+    button->setAccessibleName(label);
+    button->setFixedSize(30, 30);
+    button->setStyleSheet(themedStyle("QToolButton { border: 1px solid #c7d5e5; border-radius: 6px; background: white; } QToolButton:hover { background: #edf5ff; border-color: #77aef4; } QToolButton:pressed { background: #dcecff; border-color: #1677ff; }"));
+    return button;
+}
+
+class ConnectionButtonContainer final : public QWidget {
+public:
+    explicit ConnectionButtonContainer(QPushButton *button) {
+        setSizePolicy(button->sizePolicy());
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(button);
+        setMouseTracking(true);
+    }
+
+protected:
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (!toolTip().isEmpty())
+            QToolTip::showText(event->globalPosition().toPoint(), toolTip(), this, rect());
+        QWidget::mouseMoveEvent(event);
+    }
+
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ToolTip && !toolTip().isEmpty()) {
+            const auto *help = static_cast<QHelpEvent *>(event);
+            QToolTip::showText(help->globalPos(), toolTip(), this, rect());
+            return true;
+        }
+        return QWidget::event(event);
+    }
+};
+
+QProgressBar *managedProgressBar() {
+    auto *bar = new QProgressBar;
+    bar->setRange(0, 0);
+    bar->setTextVisible(false);
+    bar->setFixedHeight(6);
+    bar->setStyleSheet(themedStyle("QProgressBar { border: none; border-radius: 3px; background: #edf1f5; } QProgressBar::chunk { background: #1677ff; border-radius: 3px; }"));
+    return bar;
+}
+
 class ConnectionButton final : public QPushButton {
 public:
     using QPushButton::QPushButton;
@@ -398,7 +483,10 @@ MainWindow::~MainWindow() {
     }
 }
 
-MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
+MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
+    store_(QCoreApplication::arguments().contains("--visual-check")
+               ? qEnvironmentVariable("BIMERON_VISUAL_CHECK_PROFILE_ROOT") : QString()),
+    core_(this) {
     developerMode_ = QCoreApplication::arguments().contains("--development")
         && QCoreApplication::arguments().contains("--restart")
         && !QCoreApplication::arguments().contains("--autostart");
@@ -485,7 +573,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
         QPushButton#connectButton[mode="disconnect"] { color: #1677ff; background: white; border: 1px solid #1677ff; }
         QPushButton#connectButton[mode="disconnect"]:hover { background: #edf5ff; border-color: #0e6fe9; }
         QPushButton#connectButton[mode="disconnect"]:pressed { background: #dcecff; border-color: #0c5fc8; }
-        QPushButton#connectButton:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
+        QPushButton#connectButton:disabled, QPushButton#subscriptionConnectButton:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
         QFrame#settingsCard { background: white; border: 1px solid #dce5ef; border-radius: 9px; }
         QLabel#sectionTitle { color: #26364a; font-size: 13px; font-weight: 700; }
         QLabel#sectionHint { color: #718096; }
@@ -611,6 +699,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
             }
         }
     });
+    QString subscriptionError;
+    subscriptions_ = store_.loadSubscriptions(&subscriptionError);
+    if (!subscriptionError.isEmpty()) appendLog(subscriptionError);
     refreshProfiles();
     geoDataUpdater_ = new GeoDataUpdater([this] { return validationExecutable_; }, [this] { return profiles_; }, this);
     connect(geoDataUpdater_, &GeoDataUpdater::updated, this, [this] { offerGeoDataReconnect(); });
@@ -680,59 +771,38 @@ QWidget *MainWindow::profilesPage() {
     profileList_->setIconSize(QSize(26, 26));
     profileList_->installEventFilter(this);
     profileList_->viewport()->installEventFilter(this);
-    profileGear_ = new QToolButton(profileList_->viewport());
-    profileGear_->setIcon(QIcon(QStringLiteral(":/icons/edit.xpm")));
-    profileGear_->setIconSize(QSize(14, 14));
-    profileGear_->setToolTip(tr("Edit profile"));
-    profileGear_->setFixedSize(30, 30);
-    profileGear_->setStyleSheet(themedStyle("QToolButton { border: 1px solid #c7d5e5; border-radius: 6px; background: white; } QToolButton:hover { background: #edf5ff; border-color: #77aef4; } QToolButton:pressed { background: #dcecff; border-color: #1677ff; }"));
-    profileGear_->hide();
-    connect(profileGear_, &QToolButton::clicked, this, [this] {
-        const int row = gearRow_;
-        profileGear_->hide();
-        gearRow_ = -1;
-        editProfile(row);
-    });
-    connect(profileList_, &QListWidget::currentRowChanged, this, [this](int row) {
+    profileGear_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/edit.xpm"), tr("Edit profile"));
+    sourceRefresh_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/refresh.xpm"), tr("Refresh"));
+    sourceOpen_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/open-list.xpm"), tr("Open list"));
+    for (auto *action : {profileGear_, sourceRefresh_, sourceOpen_}) action->hide();
+    connect(profileGear_, &QToolButton::clicked, this, [this] { editProfile(profileList_->currentRow()); });
+    connect(sourceRefresh_, &QToolButton::clicked, this, [this] { refreshSubscription(selectedSubscription()); });
+    connect(sourceOpen_, &QToolButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
+    connect(qApp, &QApplication::focusChanged, profileList_, [this] { updateProfileActions(); });
+    connect(profileList_->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::updateProfileActions);
+    connect(profileList_, &QListWidget::currentRowChanged, this, [this] {
         nativeActions_.select({}, {}, {});
-        QTimer::singleShot(0, this, [this, row] {
-            if (row < 0 || row != profileList_->currentRow() || !profileList_->hasFocus()
-                || !profileList_->item(row)->isSelected()) return;
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        });
+        updateProfileActions();
     });
     connect(profileList_, &QListWidget::itemSelectionChanged, this, [this] {
-        if (removeProfileButton_)
-            removeProfileButton_->setEnabled(!profileList_->selectedItems().isEmpty());
-        if (profileList_->selectedItems().isEmpty()) {
-            profileGear_->hide();
-            gearRow_ = -1;
-        } else if (profileList_->hasFocus()) {
-            const int row = profileList_->currentRow();
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        }
+        updateProfileActions();
         updateConnectionButton();
     });
     connect(profileList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
         profileList_->setCurrentItem(item);
         toggleConnection();
     });
-    auto *activateProfile = new QShortcut(QKeySequence(Qt::Key_Return), profileList_);
-    activateProfile->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(activateProfile, &QShortcut::activated, this, &MainWindow::toggleConnection);
-    auto *activateProfileNumpad = new QShortcut(QKeySequence(Qt::Key_Enter), profileList_);
-    activateProfileNumpad->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(activateProfileNumpad, &QShortcut::activated, this, &MainWindow::toggleConnection);
+    for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        auto *activateProfile = new QShortcut(QKeySequence(key), profileList_);
+        activateProfile->setContext(Qt::WidgetShortcut);
+        connect(activateProfile, &QShortcut::activated, this, &MainWindow::toggleConnection);
+    }
+    auto *refreshSource = new QShortcut(QKeySequence(Qt::Key_F5), profileList_);
+    refreshSource->setContext(Qt::WidgetShortcut);
+    connect(refreshSource, &QShortcut::activated, this, [this] {
+        if (const auto *item = profileList_->currentItem(); item && item->data(SubscriptionRole).isValid())
+            refreshSubscription(item->data(SubscriptionRole).toInt());
+    });
     auto *deleteProfile = new QShortcut(QKeySequence(Qt::Key_Delete), profileList_);
     deleteProfile->setContext(Qt::WidgetWithChildrenShortcut);
     connect(deleteProfile, &QShortcut::activated, this, &MainWindow::removeProfile);
@@ -741,12 +811,22 @@ QWidget *MainWindow::profilesPage() {
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, [this, delta] { moveProfile(delta); });
     }
+    subscriptionList_ = new QListWidget;
+    subscriptionList_->setItemDelegate(new ProfileRowDelegate(subscriptionList_));
+    subscriptionList_->setStyleSheet(profileList_->styleSheet());
+    subscriptionList_->setIconSize(profileList_->iconSize());
+    profileLists_ = new QStackedWidget;
 #ifdef Q_OS_WIN
-    layout->addWidget(new ProfileListFrame(profileList_), 1);
+    profileLists_->addWidget(new ProfileListFrame(profileList_));
+    profileLists_->addWidget(new ProfileListFrame(subscriptionList_));
 #else
-    layout->addWidget(profileList_, 1);
+    profileLists_->addWidget(profileList_);
+    profileLists_->addWidget(subscriptionList_);
 #endif
-    auto *buttons = new QHBoxLayout;
+    layout->addWidget(profileLists_, 1);
+    auto *normalActions = new QWidget;
+    auto *buttons = new QHBoxLayout(normalActions);
+    buttons->setContentsMargins(0, 0, 0, 0);
     auto *add = new QPushButton(tr("+  Add profile"));
     auto *remove = new QPushButton(tr("Remove"));
     removeProfileButton_ = remove;
@@ -761,9 +841,53 @@ QWidget *MainWindow::profilesPage() {
     connect(connectButton_, &QPushButton::clicked, this, &MainWindow::toggleConnection);
     buttons->addWidget(add);
     buttons->addWidget(remove);
+    openListButton_ = new QPushButton(tr("Open list"));
+    openListButton_->hide();
+    connect(openListButton_, &QPushButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
+    buttons->addWidget(openListButton_);
     buttons->addStretch();
-    buttons->addWidget(connectButton_);
-    layout->addLayout(buttons);
+    buttons->addWidget(new ConnectionButtonContainer(connectButton_), 0, Qt::AlignVCenter);
+    auto *nestedActions = new QWidget;
+    auto *nestedButtons = new QHBoxLayout(nestedActions);
+    nestedButtons->setContentsMargins(0, 0, 0, 0);
+    auto *back = new QPushButton(tr("Back"));
+    auto *subscriptionConnect = new ConnectionButton(tr("Connect"));
+    subscriptionConnect->setObjectName("subscriptionConnectButton");
+    subscriptionConnect->setProperty("mode", "connect");
+    subscriptionConnect->setToolTip(tr("This build lacks the Core interface required to connect Xray JSON profiles."));
+    subscriptionConnect->setEnabled(false);
+    connect(subscriptionConnect, &QPushButton::clicked, this, &MainWindow::toggleConnection);
+    nestedButtons->addWidget(back);
+    nestedButtons->addStretch();
+    auto *subscriptionConnectContainer = new ConnectionButtonContainer(subscriptionConnect);
+    subscriptionConnectContainer->setToolTip(subscriptionConnect->toolTip());
+    subscriptionConnect->setAttribute(Qt::WA_TransparentForMouseEvents);
+    nestedButtons->addWidget(subscriptionConnectContainer, 0, Qt::AlignVCenter);
+    profileActions_ = new QStackedWidget;
+    profileActions_->addWidget(normalActions);
+    profileActions_->addWidget(nestedActions);
+    layout->addWidget(profileActions_);
+    connect(back, &QPushButton::clicked, this, &MainWindow::closeSubscription);
+    auto *backShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), subscriptionList_);
+    backShortcut->setContext(Qt::WidgetShortcut);
+    connect(backShortcut, &QShortcut::activated, this, &MainWindow::closeSubscription);
+    const auto rememberSubscriptionEntry = [this](QListWidgetItem *item) {
+        if (openSubscription_ < 0 || !item || !item->isSelected()) return;
+        const int row = subscriptionList_->row(item);
+        const int previous = subscriptions_[openSubscription_].selected;
+        if (row == previous) return;
+        auto sources = subscriptions_;
+        sources[openSubscription_].selected = row;
+        if (!saveSubscriptions(std::move(sources))) {
+            const QSignalBlocker blocker(subscriptionList_);
+            subscriptionList_->setCurrentRow(previous, QItemSelectionModel::ClearAndSelect);
+        }
+    };
+    connect(subscriptionList_, &QListWidget::itemClicked, this, rememberSubscriptionEntry);
+    connect(subscriptionList_, &QListWidget::itemSelectionChanged, this, [this, rememberSubscriptionEntry] {
+        const auto selection = subscriptionList_->selectedItems();
+        if (!selection.isEmpty()) rememberSubscriptionEntry(selection.first());
+    });
     nativeStatusLabel_ = new QLabel;
     nativeStatusLabel_->setTextFormat(Qt::PlainText);
     nativeStatusLabel_->setWordWrap(true);
@@ -1010,12 +1134,8 @@ QWidget *MainWindow::settingsPage() {
     settingsAvailability_->setWordWrap(true);
     settingsAvailability_->setTextFormat(Qt::PlainText);
     service->addWidget(settingsAvailability_);
-    auto *repairProgress = new QProgressBar;
+    auto *repairProgress = managedProgressBar();
     repairProgress->setObjectName("repairProgress");
-    repairProgress->setRange(0, 0);
-    repairProgress->setTextVisible(false);
-    repairProgress->setFixedHeight(6);
-    repairProgress->setStyleSheet(themedStyle("QProgressBar { border: none; border-radius: 3px; background: #edf1f5; } QProgressBar::chunk { background: #1677ff; border-radius: 3px; }"));
     repairProgress->hide();
     service->addWidget(repairProgress);
     settingsRetry_ = new QPushButton(tr("Retry core check"));
@@ -1217,6 +1337,11 @@ QWidget *MainWindow::aboutPage() {
     geoData->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
     geoData->setWordWrap(true);
     layout->addWidget(geoData);
+    auto *flags = new QLabel(tr("Country flags: %1, MIT")
+        .arg(QStringLiteral("<a href=\"https://github.com/lipis/flag-icons/blob/fe15c16e7463d0c66d6c5730e9d0e832438d98e1/LICENSE\">flag-icons</a>")));
+    flags->setOpenExternalLinks(true);
+    flags->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
+    layout->addWidget(flags);
     layout->addStretch();
     return page;
 }
@@ -1481,6 +1606,7 @@ void MainWindow::refreshProfiles() {
         if (info.protocol.endsWith(QStringLiteral("⟳"))) item->setToolTip(tr("Dynamic profile"));
         item->setSizeHint(QSize(0, 50));
     }
+    rebuildSubscriptionRows();
     if (trayMenu_) rebuildTrayMenu();
     populateAutoConnectSelector();
     updateProfileAppearance();
@@ -1563,23 +1689,14 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     }
     if (profileList_ && watched == profileList_) {
         if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Right) {
-            editProfile(profileList_->currentRow());
+            const auto *item = profileList_->currentItem();
+            if (item && item->data(SubscriptionRole).isValid()) openSubscription(item->data(SubscriptionRole).toInt());
+            else editProfile(profileList_->currentRow());
             return true;
         }
-        if (event->type() == QEvent::FocusIn && profileList_->currentRow() >= 0
-            && profileList_->currentItem()->isSelected()) {
-            const int row = profileList_->currentRow();
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        } else if (event->type() == QEvent::FocusOut) {
-            profileGear_->hide();
-            gearRow_ = -1;
-        }
     }
+    if (profileList_ && watched == profileList_->viewport() && event->type() == QEvent::Resize)
+        QTimer::singleShot(0, this, &MainWindow::updateProfileActions);
     return QMainWindow::eventFilter(watched, event);
 }
 
@@ -1708,13 +1825,251 @@ void MainWindow::editProfile(int row) {
     }
 }
 
+namespace {
+QJsonArray readSubscription(QWidget *parent, const QString &location, bool remote, QByteArray *payload, QString *error) {
+    if (!remote) {
+        const auto entries = XraySubscription::readFile(location, payload);
+        if (entries.isEmpty())
+            *error = QObject::tr("Could not read a nonempty Xray JSON array from the file (limit: 4 MiB).");
+        return entries;
+    }
+
+    const QUrl url(location, QUrl::StrictMode);
+    if (!XraySubscription::validUrl(url)) {
+        *error = QObject::tr("Enter an HTTPS URL without embedded credentials or a fragment.");
+        return {};
+    }
+    QNetworkAccessManager network;
+    QNetworkRequest request(url);
+    if (url.host() == "localhost" && QCoreApplication::arguments().contains("--visual-check")) {
+        const QString fixtureCa = qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA");
+        if (!fixtureCa.isEmpty()) {
+            auto tls = request.sslConfiguration();
+            tls.addCaCertificates(QSslCertificate::fromPath(fixtureCa));
+            request.setSslConfiguration(tls);
+        }
+    }
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setRawHeader("Accept", "application/json");
+    auto *reply = network.get(request);
+    reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
+    QDialog progress(parent);
+    progress.setWindowTitle(QObject::tr("Downloading subscription…"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumWidth(400);
+    auto *layout = new QVBoxLayout(&progress);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+    auto *bar = managedProgressBar();
+    bar->setObjectName("subscriptionDownloadProgress");
+    bar->setAccessibleName(QObject::tr("Downloading subscription…"));
+    layout->addWidget(bar);
+    layout->addStretch();
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &progress, &QDialog::reject);
+    QObject::connect(reply, &QNetworkReply::downloadProgress, &progress, [bar](qint64 received, qint64 total) {
+        if (total <= 0) return;
+        bar->setRange(0, 1000);
+        bar->setValue(qRound(1000.0 * received / total));
+    });
+    QByteArray data;
+    bool tooLarge = false;
+    bool timedOut = false;
+    const auto read = [&] {
+        data += reply->read(XraySubscription::MaxBytes + 1 - data.size());
+        if (data.size() > XraySubscription::MaxBytes) {
+            tooLarge = true;
+            reply->abort();
+        }
+    };
+    progress.resize(440, progress.sizeHint().height());
+    QObject::connect(reply, &QNetworkReply::readyRead, &progress, read);
+    QObject::connect(reply, &QNetworkReply::finished, &progress, [&] {
+        if (!tooLarge && reply->error() == QNetworkReply::NoError) read();
+        progress.accept();
+    });
+    QTimer::singleShot(20000, Qt::PreciseTimer, &progress, [&] {
+        timedOut = true;
+        reply->abort();
+    });
+    if (progress.exec() != QDialog::Accepted) {
+        if (!reply->isFinished()) reply->abort();
+        return {};
+    }
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (tooLarge) *error = QObject::tr("Subscription exceeds 4 MiB.");
+    else if (timedOut) *error = QObject::tr("Subscription download timed out.");
+    else if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
+        *error = QObject::tr("Could not download the subscription over HTTPS.");
+    else {
+        const auto entries = XraySubscription::parse(data);
+        if (!entries.isEmpty()) {
+            *payload = data;
+            return entries;
+        }
+        *error = QObject::tr("The response must contain a nonempty Xray JSON array.");
+    }
+    return {};
+}
+}
+
+bool MainWindow::importSubscription(const QString &location, bool remote, QString group) {
+    if (subscriptionBusy_ || openSubscription_ >= 0) return false;
+    const QScopedValueRollback busy(subscriptionBusy_, true);
+    const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
+    QString error;
+    QByteArray payload;
+    const auto entries = readSubscription(this, location, remote, &payload, &error);
+    if (entries.isEmpty()) {
+        if (!error.isEmpty()) QMessageBox::warning(this, title, error);
+        return false;
+    }
+    group = group.simplified().left(256);
+    if (group.isEmpty() && !remote) group = QFileInfo(location).completeBaseName().simplified().left(256);
+    if (group.isEmpty()) group = remote ? tr("Subscription %1").arg(subscriptions_.size() + 1) : tr("Xray JSON");
+    QMessageBox preview(QMessageBox::Question, title,
+        tr("Import %1 profiles?").arg(entries.size()), QMessageBox::Yes | QMessageBox::No, this);
+    QStringList names;
+    for (int row = 0; row < entries.size(); ++row)
+        names.append(XraySubscription::entryName(entries[row], row));
+    preview.setDetailedText(names.join('\n'));
+    preview.setDefaultButton(QMessageBox::Yes);
+    preview.setEscapeButton(QMessageBox::No);
+    if (preview.exec() != QMessageBox::Yes) return false;
+    auto sources = subscriptions_;
+    sources.append({group, location, remote, entries, -1, payload});
+    if (!saveSubscriptions(std::move(sources))) return false;
+    rebuildSubscriptionRows();
+    openSubscription(subscriptions_.size() - 1);
+    return true;
+}
+
+int MainWindow::selectedSubscription() const {
+    const auto *item = profileList_->currentItem();
+    const auto source = item && item->isSelected() ? item->data(SubscriptionRole) : QVariant{};
+    return source.isValid() ? source.toInt() : -1;
+}
+
+void MainWindow::updateProfileActions() {
+    const auto *item = profileList_->currentItem();
+    const bool source = selectedSubscription() >= 0;
+    if (openListButton_) openListButton_->setVisible(source);
+    if (removeProfileButton_) removeProfileButton_->setEnabled(item && item->isSelected());
+    const QWidget *focus = QApplication::focusWidget();
+    const QRect row = profileList_->visualItemRect(item);
+    const bool show = item && item->isSelected() && profileList_->isVisible()
+        && row.intersects(profileList_->viewport()->rect())
+        && (focus == profileList_ || focus == profileGear_ || focus == sourceRefresh_ || focus == sourceOpen_);
+    profileGear_->setVisible(show && !source);
+    sourceRefresh_->setVisible(show && source);
+    sourceOpen_->setVisible(show && source);
+    if (!show) return;
+    profileGear_->move(profileActionPosition(row, profileGear_));
+    sourceRefresh_->move(profileActionPosition(row, sourceRefresh_));
+    sourceOpen_->move(sourceRefresh_->pos() - QPoint(sourceOpen_->width() + 6, 0));
+    profileGear_->raise();
+    sourceRefresh_->raise();
+    sourceOpen_->raise();
+}
+
+void MainWindow::rebuildSubscriptionRows() {
+    while (profileList_->count() > profiles_.size())
+        delete profileList_->takeItem(profileList_->count() - 1);
+    for (int index = 0; index < subscriptions_.size(); ++index) {
+        const auto &source = subscriptions_[index];
+        const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
+            : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
+        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), source.name + '\n' + selection.name, profileList_);
+        item->setData(SubscriptionRole, index);
+        if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
+        item->setSizeHint(QSize(0, 50));
+        item->setToolTip(tr("Press Right to open the list or F5 to refresh."));
+    }
+}
+
+void MainWindow::openSubscription(int index) {
+    if (openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
+    subscriptionReturnScroll_ = profileList_->verticalScrollBar()->value();
+    profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
+    openSubscription_ = index;
+    const auto &source = subscriptions_[index];
+    const QSignalBlocker restoring(subscriptionList_);
+    subscriptionList_->clear();
+    for (int row = 0; row < source.entries.size(); ++row) {
+        const auto &entry = source.entries[row];
+        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), {}, subscriptionList_);
+        setProfileRowText(item, XraySubscription::entryName(entry, row),
+            tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
+        item->setSizeHint(QSize(0, 50));
+    }
+    profileLists_->setCurrentIndex(1);
+    profileActions_->setCurrentIndex(1);
+    subscriptionList_->setFocus();
+    subscriptionList_->setCurrentRow(source.selected, QItemSelectionModel::ClearAndSelect);
+}
+
+void MainWindow::closeSubscription() {
+    if (openSubscription_ < 0) return;
+    const int row = profiles_.size() + openSubscription_;
+    openSubscription_ = -1;
+    rebuildSubscriptionRows();
+    profileLists_->setCurrentIndex(0);
+    profileActions_->setCurrentIndex(0);
+    profileList_->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);
+    profileList_->setFocus();
+    profileList_->verticalScrollBar()->setValue(subscriptionReturnScroll_);
+}
+
+bool MainWindow::saveSubscriptions(QList<Subscription> sources) {
+    QString error;
+    if (!store_.saveSubscriptions(sources, &error)) {
+        QMessageBox::warning(this, tr("Subscription"), error);
+        return false;
+    }
+    subscriptions_ = std::move(sources);
+    return true;
+}
+
+void MainWindow::refreshSubscription(int index) {
+    if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
+    const QScopedValueRollback busy(subscriptionBusy_, true);
+    const auto &source = subscriptions_[index];
+    QString error;
+    QByteArray payload;
+    const auto entries = readSubscription(this, source.location, source.remote, &payload, &error);
+    if (entries.isEmpty()) {
+        if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+        return;
+    }
+    const int selected = source.selected < 0 ? -1 : XraySubscription::uniqueMatch(entries, source.entries.at(source.selected));
+    if (payload == source.payload && selected == source.selected) {
+        QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
+        return;
+    }
+    const bool selectionLost = source.selected >= 0 && selected < 0;
+    auto sources = subscriptions_;
+    sources[index].entries = entries;
+    sources[index].payload = payload;
+    sources[index].selected = selected;
+    if (!saveSubscriptions(std::move(sources))) return;
+    const int scroll = profileList_->verticalScrollBar()->value();
+    rebuildSubscriptionRows();
+    profileList_->setCurrentRow(profiles_.size() + index);
+    profileList_->verticalScrollBar()->setValue(scroll);
+    if (selectionLost)
+        QMessageBox::information(this, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
+}
+
 void MainWindow::addProfile() {
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Add profile"));
     dialog.setWindowFlag(Qt::MSWindowsFixedSizeDialogHint);
     dialog.setMinimumWidth(440);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *hint = new QLabel(tr("Paste a connection link or add a configuration file"));
+    auto *hint = new QLabel(tr("Paste a connection or subscription link, or choose a file"));
     hint->setWordWrap(true);
     auto *hintRow = new QHBoxLayout;
     auto *uriHelp = new QToolButton(&dialog);
@@ -1724,7 +2079,7 @@ void MainWindow::addProfile() {
     connect(uriHelp, &QToolButton::clicked, &dialog, [uriHelp] {
         QToolTip::showText(uriHelp->mapToGlobal(QPoint(0, uriHelp->height())),
             QStringLiteral("ss://, ssconf://, socks5://, vless://,\nhysteria2://, hy2://, vmess://, trojan://, tuic://,\nhttp://, https://, anytls://,\nnaive+https://, naive+quic://, masque://, ssh://,\nvpn:// (AmneziaWG), wireguard://, wg://") + "\n\n"
-                + tr("Files: .conf, Bimeron or WireGuard/AmneziaWG. Choose a file or enter its absolute path.") + "\n"
+                + tr("Files: Bimeron or WireGuard/AmneziaWG (.conf) and Xray JSON (.json). Choose a file or enter its absolute path.") + "\n"
                 + tr("A WireGuard or AmneziaWG configuration can also be pasted from the clipboard."), uriHelp, uriHelp->rect());
     });
     hintRow->addWidget(hint, 1);
@@ -1736,6 +2091,7 @@ void MainWindow::addProfile() {
     key->setPlaceholderText(tr("Connection link or file path"));
     key->setMinimumHeight(30);
     auto *paste = new QPushButton;
+    paste->setObjectName("pasteProfileInput");
     paste->setText(tr("Paste"));
     auto *nameLabel = new QLabel(tr("Profile name"));
     auto *name = new QLineEdit;
@@ -1780,10 +2136,19 @@ void MainWindow::addProfile() {
     inputRow->addWidget(browseConfig);
     layout->addLayout(inputRow);
     connect(browseConfig, &QPushButton::clicked, &dialog, [&] {
-        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Configurations (*.conf);;All files (*)"));
+        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Supported files (*.conf *.json);;Bimeron or WireGuard/AmneziaWG (*.conf);;Xray JSON (*.json);;All files (*)"));
         if (!path.isEmpty()) key->setText(QFileInfo(path).absoluteFilePath());
     });
     layout->addWidget(paste);
+    auto *httpsPurpose = new QComboBox;
+    httpsPurpose->setObjectName("httpsPurpose");
+    httpsPurpose->setAccessibleName(tr("HTTPS link type"));
+    httpsPurpose->addItems({tr("Choose HTTPS link type"), tr("Subscription"), tr("HTTPS proxy")});
+    httpsPurpose->hide();
+    layout->addWidget(httpsPurpose);
+    auto *httpsHint = new QLabel;
+    httpsHint->hide();
+    layout->addWidget(httpsHint);
     layout->addWidget(sshFiles);
     bool createNative = false;
     // Native IKEv2 creation is not a finished user workflow yet, and the native
@@ -1882,37 +2247,62 @@ void MainWindow::addProfile() {
     const auto filePath = [&localPath, &ssconfFile](const QString &value) {
         return ssconfFile(value) ? QString() : localPath(value);
     };
+    const auto isSubscriptionUrl = [](const QString &value) {
+        return XraySubscription::validUrl(QUrl(value.trimmed(), QUrl::StrictMode));
+    };
     bool nameEdited = false;
     bool keyValid = false;
+    bool subscriptionUrl = false;
+    const auto subscriptionSelected = [&] {
+        return subscriptionUrl && (!keyValid || httpsPurpose->currentIndex() == 1);
+    };
+    const auto proxySelected = [&] {
+        return keyValid && (!subscriptionUrl || httpsPurpose->currentIndex() == 2);
+    };
     const auto updateSave = [&] {
         const QString uriHosts = QUrlQuery(QUrl(key->text())).queryItemValue("known_hosts", QUrl::FullyDecoded);
         const bool sshHostsReady = QFileInfo(hosts->text()).isAbsolute()
             || (hosts->text().isEmpty() && QFileInfo(uriHosts).isAbsolute());
         // A WireGuard link may carry its own name; the name field is optional for it.
         const bool namedLink = !name->text().trimmed().isEmpty() || WireGuardCore::linkScheme(key->text());
-        buttons.button(QDialogButtonBox::Save)->setEnabled(!filePath(key->text()).isEmpty() || (keyValid && namedLink
-            && (!key->text().startsWith("ssh://") || (sshHostsReady
-                && (identity->text().isEmpty() || QFileInfo(identity->text()).isAbsolute())))));
+        buttons.button(QDialogButtonBox::Save)->setEnabled(!filePath(key->text()).isEmpty() || subscriptionSelected()
+            || (proxySelected() && namedLink
+                && (!key->text().startsWith("ssh://") || (sshHostsReady
+                    && (identity->text().isEmpty() || QFileInfo(identity->text()).isAbsolute())))));
+    };
+    const auto updateInput = [&] {
+        const QString value = key->text().trimmed();
+        httpsPurpose->setVisible(keyValid && subscriptionUrl);
+        const bool httpsProxyOnly = keyValid && !subscriptionUrl && value.startsWith("https://", Qt::CaseInsensitive);
+        httpsHint->setText(subscriptionUrl ? tr("Subscription") : tr("HTTPS proxy"));
+        httpsHint->setVisible((!keyValid && subscriptionUrl) || httpsProxyOnly);
+        nameLabel->setText(subscriptionSelected() ? tr("Group name (optional)") : tr("Profile name"));
+        const bool showName = proxySelected() || subscriptionSelected();
+        nameLabel->setVisible(showName);
+        name->setVisible(showName);
+        sshFiles->setVisible(proxySelected() && value.startsWith("ssh://"));
+        layout->invalidate();
+        layout->activate();
+        dialog.setFixedHeight(dialog.sizeHint().height());
+        updateSave();
     };
     connect(name, &QLineEdit::textEdited, &dialog, [&] { nameEdited = true; });
     connect(name, &QLineEdit::textChanged, &dialog, updateSave);
     connect(hosts, &QLineEdit::textChanged, &dialog, updateSave);
     connect(identity, &QLineEdit::textChanged, &dialog, updateSave);
+    connect(httpsPurpose, &QComboBox::currentIndexChanged, &dialog, updateInput);
     connect(key, &QLineEdit::textChanged, &dialog, [&](const QString &value) {
         keyValid = isKey(value);
+        subscriptionUrl = isSubscriptionUrl(value);
+        const QSignalBlocker reset(httpsPurpose);
+        httpsPurpose->setCurrentIndex(0);
         key->setToolTip(ssconfFile(value) ? tr("SSConf files are not supported. Paste the ssconf:// link instead.")
-            : !value.trimmed().isEmpty() && !keyValid && filePath(value).isEmpty() ? tr("Enter an absolute file path or a supported connection link.") : QString());
-        nameLabel->setVisible(keyValid);
-        name->setVisible(keyValid);
-        sshFiles->setVisible(keyValid && value.startsWith("ssh://"));
+            : !value.trimmed().isEmpty() && !keyValid && !subscriptionUrl && filePath(value).isEmpty()
+                ? tr("Enter an absolute path or a supported connection or subscription link.") : QString());
         name->setPlaceholderText(WireGuardCore::linkScheme(value) ? tr("Optional: the name from the link is used") : QString());
-        layout->invalidate();
-        layout->activate();
-        dialog.setFixedHeight(dialog.sizeHint().height());
         const QString suggested = keyName(value);
-        if (!nameEdited && !suggested.isEmpty())
-            name->setText(suggested);
-        updateSave();
+        if (!nameEdited && !suggested.isEmpty()) name->setText(suggested);
+        updateInput();
     });
     // A multi-line WireGuard configuration cannot enter the link field. This is
     // a presentation hint only; Core decides the format when it is imported.
@@ -1927,14 +2317,18 @@ void MainWindow::addProfile() {
     };
     auto updatePaste = [&] {
         const QString clipboardKey = QApplication::clipboard()->text().trimmed();
+        const bool keyInClipboard = isKey(clipboardKey);
+        const bool subscriptionInClipboard = isSubscriptionUrl(clipboardKey);
+        const bool pathInClipboard = !filePath(clipboardKey).isEmpty();
         const bool config = clipboardIsConfig(QApplication::clipboard()->text());
-        paste->setEnabled(config || isKey(clipboardKey) || !filePath(clipboardKey).isEmpty());
-        paste->setVisible(paste->isEnabled());
+        paste->setVisible(keyInClipboard || subscriptionInClipboard || pathInClipboard || config);
+        const QString suggested = keyName(clipboardKey);
         if (config) paste->setText(tr("Paste WireGuard configuration"));
-        else if (paste->isEnabled()) {
-            const QString suggested = keyName(clipboardKey);
-            paste->setText(!filePath(clipboardKey).isEmpty() ? tr("Paste file path") : suggested.isEmpty() ? tr("Paste key") : tr("Paste key #%1").arg(suggested));
-        } else paste->setText(tr("Paste"));
+        else if (pathInClipboard) paste->setText(tr("Paste file path"));
+        else if (subscriptionInClipboard) paste->setText(keyInClipboard ? tr("Paste HTTPS link") : tr("Paste subscription link"));
+        else if (keyInClipboard && clipboardKey.startsWith("https://", Qt::CaseInsensitive)) paste->setText(tr("Paste HTTPS proxy"));
+        else paste->setText(suggested.isEmpty() ? tr("Paste key") : tr("Paste key #%1").arg(suggested));
+        paste->setEnabled(!paste->isHidden());
         layout->invalidate();
         layout->activate();
         dialog.setFixedHeight(dialog.sizeHint().height());
@@ -1952,14 +2346,18 @@ void MainWindow::addProfile() {
     });
     updatePaste();
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (!filePath(key->text()).isEmpty() || (keyValid && (!name->text().trimmed().isEmpty() || WireGuardCore::linkScheme(key->text()))))
-            dialog.accept();
+        if (buttons.button(QDialogButtonBox::Save)->isEnabled()) dialog.accept();
     });
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     while (dialog.exec() == QDialog::Accepted) {
+        if (subscriptionSelected()) {
+            if (importSubscription(key->text().trimmed(), true, name->text())) break;
+            continue;
+        }
         const QString source = filePath(key->text());
         if (!source.isEmpty()) {
-            if (importProfile(source)) break;
+            const bool xrayJson = QFileInfo(source).suffix().compare("json", Qt::CaseInsensitive) == 0;
+            if (xrayJson ? importSubscription(source, false) : importProfile(source)) break;
             continue;
         }
         if (WireGuardCore::linkScheme(key->text())) {
@@ -2207,19 +2605,37 @@ bool MainWindow::importProfile(const QString &source) {
 void MainWindow::removeProfile() {
     const int row = profileList_->currentRow();
     if (row < 0 || !profileList_->currentItem()->isSelected()) return;
-    if (profileHeldBySession(profiles_[row].id)) {
+    const int source = selectedSubscription();
+    if (source >= 0 && (subscriptionBusy_ || openSubscription_ >= 0)) return;
+    if (source < 0 && profileHeldBySession(profiles_[row].id)) {
         QMessageBox::information(this, tr("Profile in use"), tr("Disconnect the active session first."));
         return;
     }
-    QString question = tr("Delete profile “%1”?").arg(profiles_[row].name);
-    if (profileInfo(row).backend == ProfileConnectionInfo::Backend::NativeIKEv2)
+    QString question = source >= 0
+        ? tr("Remove source “%1” from Desktop?").arg(subscriptions_[source].name)
+        : tr("Delete profile “%1”?").arg(profiles_[row].name);
+    if (source < 0 && profileInfo(row).backend == ProfileConnectionInfo::Backend::NativeIKEv2)
         question += "\n\n" + tr("Only the local configuration will be removed. The Windows VPN profile will remain.");
-    QMessageBox confirmation(QMessageBox::Question, tr("Delete profile"),
+    QMessageBox confirmation(QMessageBox::Question, source >= 0 ? tr("Remove source") : tr("Delete profile"),
         question, QMessageBox::NoButton, this);
+    confirmation.setTextFormat(Qt::PlainText);
     auto *confirm = confirmation.addButton(tr("Remove"), QMessageBox::DestructiveRole);
     confirmation.addButton(tr("Cancel"), QMessageBox::RejectRole);
     confirmation.exec();
     if (confirmation.clickedButton() != confirm) return;
+    if (source >= 0) {
+        const int scroll = profileList_->verticalScrollBar()->value();
+        auto sources = subscriptions_;
+        sources.removeAt(source);
+        if (!saveSubscriptions(std::move(sources))) return;
+        rebuildSubscriptionRows();
+        profileList_->setCurrentRow(qMin(row, profileList_->count() - 1), QItemSelectionModel::ClearAndSelect);
+        profileList_->verticalScrollBar()->setValue(scroll);
+        profileList_->setFocus();
+        return;
+    }
+    QFile::remove(profiles_[row].path);
+    profiles_.removeAt(row);
     QString error;
     if (!ProfileStore::removeProfileFiles(profiles_[row].path, &error)) {
         QMessageBox::warning(this, tr("Delete profile"), error);
@@ -2233,7 +2649,7 @@ void MainWindow::removeProfile() {
 void MainWindow::moveProfile(int delta) {
     const int row = profileList_->currentRow();
     const int target = row + delta;
-    if (row < 0 || !profileList_->currentItem()->isSelected() || target < 0 || target >= profiles_.size()) return;
+    if (row < 0 || row >= profiles_.size() || !profileList_->currentItem()->isSelected() || target < 0 || target >= profiles_.size()) return;
     profiles_.swapItemsAt(row, target);
     QString error;
     if (!store_.save(profiles_, &error)) {
@@ -2606,9 +3022,10 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
 }
 
 void MainWindow::toggleConnection() {
+    if (selectedSubscription() >= 0) return; // Subscription activation requires the Core contract.
     if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty() || nativeSession_) return;
     const int row = profileList_->currentItem() && profileList_->currentItem()->isSelected()
-        ? profileList_->currentRow() : -1;
+        && profileList_->currentRow() < profiles_.size() ? profileList_->currentRow() : -1;
     if (state_ == "unknown" || state_ == "stopping") return;
     autoConnectAttempted_ = true;
     const bool held = reconnectView_.holdDisconnect;
@@ -3406,7 +3823,14 @@ void MainWindow::updateConnectionButton() {
     }
     if (retryNowButton_)
         retryNowButton_->setEnabled(helloReady_ && !statusNeeded_ && !controlBlocked() && operation_.isEmpty() && !retryNowRequested_);
-    connectButton_->setEnabled(helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
+    const bool subscriptionSelected = selectedSubscription() >= 0;
+    if (subscriptionSelected) {
+        connectButton_->setText(tr("Connect"));
+        connectButton_->setToolTip(tr("This build lacks the Core interface required to connect Xray JSON profiles."));
+    }
+    connectButton_->parentWidget()->setToolTip(subscriptionSelected ? connectButton_->toolTip() : QString());
+    connectButton_->setAttribute(Qt::WA_TransparentForMouseEvents, subscriptionSelected);
+    connectButton_->setEnabled(!subscriptionSelected && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
         && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
         && ((active && !switchProfile) || (selected && canActivateProfile(row))));
     if (trayMenu_) {
@@ -3420,7 +3844,7 @@ void MainWindow::updateProfileAppearance() {
         auto *item = profileList_->item(row);
         const auto info = profileInfo(row);
         const QString detail = profileDetail(row, info);
-        item->setText(QString("%1\n%2").arg(profiles_[row].name, detail));
+        setProfileRowText(item, profiles_[row].name, detail);
         item->setBackground(QColor(appDarkMode() ? "#202937" : "#ffffff"));
         QString color = appDarkMode() ? "#e8edf5" : "#152238";
         QString dotColor = "#94a3b8";
