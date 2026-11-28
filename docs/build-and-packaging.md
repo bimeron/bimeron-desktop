@@ -188,6 +188,10 @@ Fetch core first with `cmake -DBIMERON_CORE_PLATFORM=windows -P scripts/fetch-co
 
 The default payload directory is `.tools/core`. If it must be elsewhere, pass the same absolute `-DBIMERON_CORE_ROOT=<path>` to the fetch command and the CMake configure command. The automated package scripts use the default directory.
 
+For offline package-content verification with a local Xray candidate, verify its manifest before configuring. Pass its absolute root as `BIMERON_CORE_ROOT`, supply a reviewed target-architecture repair broker and its hash, and use fresh build, stage and CPack output directories. An unpublished candidate whose broker differs from the release pin uses `BIMERON_REQUIRE_CORE=OFF` for this assembly check. Use a candidate-specific CPack filename and verify the extracted files against the manifest. Keep `BIMERON_REQUIRE_CORE=ON` for release packaging.
+
+A Core payload that supplies an Xray worker must also supply `XRAY-LICENSE.txt`. CMake stages the worker beside the bundled Core CLI. The MSI places the license there too, while the DEB places it in `/usr/share/doc/bimeron-desktop`. Older Core payloads can omit both files. The package-content check leaves service installation, update and repair to separate runtime acceptance.
+
 ### Windows amd64
 
 ```powershell

@@ -340,6 +340,14 @@ set(BIMERON_CORE_DIR "${BIMERON_CORE_ROOT}/${BIMERON_CORE_PLATFORM}-${BIMERON_PA
 set(BIMERON_CORE_EXECUTABLE "${BIMERON_CORE_DIR}/${BIMERON_CORE_EXECUTABLE_${BIMERON_CORE_PLATFORM}}")
 set(BIMERON_CORE_LICENSE "${BIMERON_CORE_DIR}/${BIMERON_CORE_LICENSE_FILE}")
 set(BIMERON_THIRD_PARTY_NOTICES "${BIMERON_CORE_DIR}/${BIMERON_CORE_NOTICES_FILE}")
+set(BIMERON_XRAY_WORKER_NAME "bimeron-xray-worker${CMAKE_EXECUTABLE_SUFFIX}")
+set(BIMERON_XRAY_WORKER "${BIMERON_CORE_DIR}/${BIMERON_XRAY_WORKER_NAME}")
+set(BIMERON_XRAY_LICENSE "${BIMERON_CORE_DIR}/XRAY-LICENSE.txt")
+if(EXISTS "${BIMERON_XRAY_WORKER}" OR EXISTS "${BIMERON_XRAY_LICENSE}")
+    if(NOT EXISTS "${BIMERON_CORE_EXECUTABLE}" OR NOT EXISTS "${BIMERON_XRAY_WORKER}" OR NOT EXISTS "${BIMERON_XRAY_LICENSE}")
+        message(FATAL_ERROR "The Xray payload requires Core, ${BIMERON_XRAY_WORKER_NAME} and XRAY-LICENSE.txt")
+    endif()
+endif()
 if(WIN32)
     set(BIMERON_WINTUN_DLL "${BIMERON_CORE_DIR}/${BIMERON_WINTUN_DLL_FILE}")
     set(BIMERON_WINTUN_LICENSE "${BIMERON_CORE_DIR}/${BIMERON_WINTUN_LICENSE_FILE}")
@@ -520,6 +528,12 @@ if(EXISTS "${BIMERON_CORE_EXECUTABLE}")
             "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_OUTPUT_NAME}"
         DEPENDS bimeron-desktop "${BIMERON_CORE_EXECUTABLE}"
         VERBATIM)
+    if(EXISTS "${BIMERON_XRAY_WORKER}")
+        add_custom_command(TARGET bundle-bimeron-core POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${BIMERON_XRAY_WORKER}" "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_XRAY_WORKER_NAME}"
+            VERBATIM)
+    endif()
     if(WIN32 AND EXISTS "${BIMERON_WINTUN_DLL}")
         add_custom_command(TARGET bundle-bimeron-core POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -554,6 +568,8 @@ if(WIN32)
     install(DIRECTORY "$<TARGET_FILE_DIR:bimeron-desktop>/"
         DESTINATION .
         USE_SOURCE_PERMISSIONS
+        PATTERN "bimeron-xray-worker.exe" EXCLUDE
+        PATTERN "XRAY-LICENSE.txt" EXCLUDE
         PATTERN "core-update*" EXCLUDE
         PATTERN "*-test*" EXCLUDE)
     # windeployqt ships Qt DLLs under LGPL-3.0; ship its notice and license texts.
@@ -610,6 +626,17 @@ else()
             RENAME CORE-LICENSE.txt
             PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     endif()
+endif()
+if(EXISTS "${BIMERON_XRAY_WORKER}")
+    if(WIN32)
+        set(xray_bin_destination .)
+        set(xray_license_destination .)
+    else()
+        set(xray_bin_destination bin)
+        set(xray_license_destination share/doc/bimeron-desktop)
+    endif()
+    install(PROGRAMS "${BIMERON_XRAY_WORKER}" DESTINATION "${xray_bin_destination}")
+    install(FILES "${BIMERON_XRAY_LICENSE}" DESTINATION "${xray_license_destination}")
 endif()
 # Default databases: <install>\geodata on Windows, /usr/share/bimeron/geodata in the DEB.
 # Installed explicitly so they never enter the shared build output directory.
