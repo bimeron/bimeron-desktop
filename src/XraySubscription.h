@@ -13,6 +13,20 @@
 namespace XraySubscription {
 inline constexpr qsizetype MaxBytes = 4 * 1024 * 1024;
 
+inline char sourceStart(QByteArrayView bytes) {
+    if (bytes.startsWith("\xef\xbb\xbf")) bytes = bytes.sliced(3);
+    for (char ch : bytes) {
+        if (ch != ' ' && ch != '\r' && ch != '\n' && ch != '\t') return ch;
+    }
+    return '\0';
+}
+
+inline QByteArray coreSource(const QByteArray &bytes) {
+    if (sourceStart(bytes) != '{') return bytes;
+    const auto offset = bytes.startsWith("\xef\xbb\xbf") ? 3 : 0;
+    return "[" + bytes.mid(offset) + "]";
+}
+
 inline bool validEntries(const QJsonArray &entries) {
     if (entries.isEmpty()) return false;
     for (const auto &entry : entries) {
@@ -25,8 +39,10 @@ inline bool validEntries(const QJsonArray &entries) {
 }
 
 inline QJsonArray parse(const QByteArray &bytes, bool mixed = false) {
-    if (bytes.size() > MaxBytes) return {};
-    const auto entries = QJsonDocument::fromJson(bytes).array();
+    if (bytes.size() > MaxBytes
+        || (sourceStart(bytes) == '{' && !bytes.startsWith("\xef\xbb\xbf") && bytes.size() > MaxBytes - 2)) return {};
+    const auto document = QJsonDocument::fromJson(bytes);
+    const auto entries = document.isObject() ? QJsonArray{document.object()} : document.array();
     return mixed || validEntries(entries) ? entries : QJsonArray{};
 }
 

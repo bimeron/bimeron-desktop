@@ -227,10 +227,23 @@ bool hasDohFields(const QString &text) {
 
 class ConfigHighlighter final : public QSyntaxHighlighter {
 public:
-    explicit ConfigHighlighter(QTextDocument *document) : QSyntaxHighlighter(document) {}
+    explicit ConfigHighlighter(QTextDocument *document, bool json = false) : QSyntaxHighlighter(document), json_(json) {}
 protected:
     void highlightBlock(const QString &text) override {
         QTextCharFormat format;
+        if (json_) {
+            static const QRegularExpression tokens(R"json("(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)json");
+            auto matches = tokens.globalMatch(text);
+            while (matches.hasNext()) {
+                const auto match = matches.next();
+                auto end = match.capturedEnd();
+                while (end < text.size() && text[end].isSpace()) ++end;
+                format.setForeground(end < text.size() && text[end] == ':' ? QColor("#7c4dba")
+                    : match.captured().startsWith('"') ? QColor("#167246") : QColor("#1677ff"));
+                setFormat(match.capturedStart(), match.capturedLength(), format);
+            }
+            return;
+        }
         if (text.trimmed().startsWith('#') || text.trimmed().startsWith(';')) {
             format.setForeground(QColor("#8794a6"));
             setFormat(0, text.size(), format);
@@ -250,6 +263,8 @@ protected:
             setFormat(match.capturedEnd(0), text.size() - match.capturedEnd(0), format);
         }
     }
+private:
+    bool json_;
 };
 
 QString valueFor(const QString &text, const QString &section, const QString &key) {
@@ -2331,6 +2346,10 @@ void ProfileEditorDialog::syncRaw() {
     }
     const QSignalBlocker blocker(raw_);
     raw_->setPlainText(text);
+}
+
+void ProfileEditorDialog::highlightJson(QTextDocument *document) {
+    new ConfigHighlighter(document, true);
 }
 
 QString ProfileEditorDialog::configText() const {

@@ -185,6 +185,83 @@ struct ConnectionManagementTest {
         });
         window.addProfile();
         require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
+
+        const QString object = QStringLiteral("{\n  \"remarks\": \"Suggested\",\n  \"outbounds\": "
+            "[{\"protocol\":\"vless\"},{\"protocol\":\"shadowsocks\"}]\n}\n");
+        const auto edit = [&](bool array) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *add = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                require(add, "Add profile opens");
+                auto *button = add->findChild<QPushButton *>("createXrayProfile");
+                require(button && button->isVisible(), "XRAY JSON action");
+                QTimer::singleShot(0, &window, [&] {
+                    auto *editor = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                    auto *json = editor ? editor->findChild<QPlainTextEdit *>("xrayProfileJson") : nullptr;
+                    auto *name = editor ? editor->findChild<QLineEdit *>("xrayProfileName") : nullptr;
+                    require(json && name, "separate multiline JSON editor with name");
+                    auto *save = editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+                    auto *error = editor->findChild<QLabel *>("xrayProfileError");
+                    const QString invalid = "{\n invalid";
+                    json->setPlainText(invalid);
+                    name->setText("Custom name");
+                    save->click();
+                    require(error && error->isVisible() && json->toPlainText() == invalid
+                        && name->text() == "Custom name", "inline error preserves JSON and name");
+                    const auto text = array ? "[" + object + "]" : object;
+                    auto *clipboard = QApplication::clipboard();
+                    auto *previous = new QMimeData;
+                    if (const auto *current = clipboard->mimeData()) {
+                        if (current->hasImage()) previous->setImageData(current->imageData());
+                        for (const auto &format : current->formats())
+                            if (format != "application/x-qt-image") previous->setData(format, current->data(format));
+                    }
+                    QElapsedTimer retry;
+                    retry.start();
+                    qint64 lastWrite = -250;
+                    const bool written = waitFor([&] {
+                        if (clipboard->text() == text) return true;
+                        if (retry.elapsed() - lastWrite >= 250) {
+                            clipboard->setText(text);
+                            lastWrite = retry.elapsed();
+                        }
+                        return false;
+                    }, 5000);
+                    json->selectAll();
+                    QKeyEvent paste(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+                    if (written) QApplication::sendEvent(json, &paste);
+                    clipboard->setMimeData(previous);
+                    require(written && json->toPlainText() == text, "Ctrl+V preserves multiline JSON");
+                    if (array) QTimer::singleShot(0, &window, [] {
+                        auto *preview = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                        require(preview && preview->button(QMessageBox::Yes), "one-entry array opens group preview");
+                        preview->button(QMessageBox::Yes)->click();
+                    });
+                    save->click();
+                });
+                button->click();
+            });
+            window.addProfile();
+        };
+        edit(false);
+        require(window.openSubscription_ < 0 && window.subscriptions_.last().single
+            && window.subscriptions_.last().payload == object.toUtf8(), "multiline object is one standalone profile");
+        auto *item = window.profileList_->currentItem();
+        require(item && item->text().contains("Custom name") && item->text().contains("VLESS + Shadowsocks"),
+            "separate name and both outbounds appear in the standalone row");
+        const auto singlePath = fixture.filePath("standalone.json");
+        require(ProfileStore::writeConfig(singlePath, object.toUtf8()), "write standalone JSON fixture");
+        QTimer::singleShot(0, &window, [&] { submitPath(singlePath); });
+        window.addProfile();
+        require(window.openSubscription_ < 0 && window.subscriptions_.last().single
+            && window.subscriptions_.last().name == "Suggested", "file object uses remarks and stays standalone");
+        edit(true);
+        require(window.openSubscription_ >= 0 && !window.subscriptions_.last().single
+            && window.subscriptionList_->count() == 1, "editor single-element array is a group");
+        window.closeSubscription();
+        ProfileStore reopened(fixture.filePath("profiles"));
+        const auto restored = reopened.loadSubscriptions();
+        require(restored.size() == 4 && restored[1].name == "Custom name" && restored[1].payload == object.toUtf8(),
+            "standalone profile name and original JSON survive reopening");
     }
 
     static void xrayCandidate(bool importHttps = false, bool resumeHttps = false) {

@@ -61,16 +61,18 @@ private:
     void restartApplication(bool development = false);
     void updateDevelopment();
     void refreshProfiles();
-    bool importSubscription(const QString &location, bool remote, QString group = {});
+    bool importSubscription(const QString &location, bool remote, QString name = {}, QByteArray text = {},
+                            QString *feedback = nullptr);
+    bool createXrayProfile(QWidget *parent);
     void refreshSubscription(int index);
-    bool saveSubscriptions(QList<Subscription> sources);
+    bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();
     void rebuildSubscriptionRows();
     void updateProfileActions();
     int selectedSubscription() const;
     bool xrayConnectionSupported() const;
-    bool checkSubscription(const QByteArray &payload, int entries) const;
+    bool checkSubscription(const QByteArray &payload, int entries, QString *error = nullptr) const;
     void startSubscription(int index);
     void populateAutoConnectSelector();
     void chooseAutoConnect(int index);

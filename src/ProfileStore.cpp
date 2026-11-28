@@ -419,10 +419,11 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                     QByteArray::AbortOnBase64DecodingErrors);
                 Subscription item{source.value("name").toString(), source.value("location").toString(),
                     source.value("remote").toBool(), XraySubscription::parse(payload, true),
-                    source.value("selected").toInt(-2), payload};
-                if (item.name.isEmpty() || item.location.isEmpty() || !source.value("remote").isBool()
+                    source.value("selected").toInt(-2), payload, XraySubscription::sourceStart(payload) == '{'};
+                if (item.name.isEmpty() || !source.value("location").isString()
+                    || (item.remote && item.location.isEmpty()) || !source.value("remote").isBool()
                     || item.entries.isEmpty()
-                    || item.selected < -1 || item.selected >= item.entries.size()) {
+                    || item.selected < -1 || item.selected >= item.entries.size() || (item.single && item.selected != 0)) {
                     if (error) *error = QObject::tr("Could not read saved subscription sources.");
                     return {};
                 }

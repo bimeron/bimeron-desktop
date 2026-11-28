@@ -15,6 +15,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QTextDocument;
 class QSpinBox;
 class QTableWidget;
 class QTabWidget;
@@ -37,6 +38,7 @@ public:
     QString wireGuardText() const;
     // Validates the Bimeron draft together with the WG/AWG draft.
     void setPairValidator(std::function<bool(const QString &, const QString &, CoreFailure *)> validator) { validatePair_ = std::move(validator); }
+    static void highlightJson(QTextDocument *document);
     // Developer sessions may convert the access source between a link and
     // fields when Core reports access_conversion.
     void setDeveloperMode(bool enabled);

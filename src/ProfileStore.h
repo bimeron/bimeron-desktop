@@ -18,6 +18,7 @@ struct Subscription {
     QJsonArray entries;
     int selected = -1;
     QByteArray payload;
+    bool single = false;
 };
 
 struct ProfileConnectionInfo {

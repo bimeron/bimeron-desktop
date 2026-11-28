@@ -2414,6 +2414,10 @@ static void xraySubscriptionImport() {
     const QJsonArray expected{entry, entry};
     const QByteArray valid = QJsonDocument(expected).toJson();
     require(XraySubscription::parse(valid) == expected);
+    const QByteArray raw = "{\n \"remarks\": \"first\", \"remarks\": \"last\", \"outbounds\": [{\"protocol\":\"vless\"}]\n}";
+    require(XraySubscription::parse(raw).size() == 1);
+    require(XraySubscription::coreSource(raw) == "[" + raw + "]");
+    require(XraySubscription::coreSource(valid) == valid);
     QJsonObject different = entry;
     different["remarks"] = "Renamed";
     require(XraySubscription::uniqueMatch(QJsonArray{different, entry}, entry) == 1);

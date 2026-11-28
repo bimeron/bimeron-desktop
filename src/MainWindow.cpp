@@ -1833,7 +1833,7 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
     if (!remote) {
         const auto entries = XraySubscription::readFile(location, payload, mixed);
         if (entries.isEmpty())
-            *error = QObject::tr("Could not read a nonempty Xray JSON array from the file (limit: 4 MiB).");
+            *error = QObject::tr("Could not read an Xray JSON object or nonempty array from the file (limit: 4 MiB).");
         return entries;
     }
 
@@ -1913,7 +1913,7 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
             *payload = data;
             return entries;
         }
-        *error = QObject::tr("The response must contain a nonempty Xray JSON array.");
+        *error = QObject::tr("The response must contain an Xray JSON object or nonempty array.");
     }
     return {};
 }
@@ -1921,7 +1921,7 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
 
 namespace {
 void configureXrayImporter(QProcess *process, const QByteArray &payload) {
-    QObject::connect(process, &QProcess::started, process, [process, payload] {
+    QObject::connect(process, &QProcess::started, process, [process, payload = XraySubscription::coreSource(payload)] {
         if (process->write(payload) != payload.size()) process->kill();
         process->closeWriteChannel();
     });
@@ -1932,7 +1932,7 @@ void configureXrayImporter(QProcess *process, const QByteArray &payload) {
 }
 }
 
-bool MainWindow::checkSubscription(const QByteArray &payload, int entries) const {
+bool MainWindow::checkSubscription(const QByteArray &payload, int entries, QString *error) const {
     if (!xrayConnectionSupported()) return false;
     QProcess process;
     configureXrayImporter(&process, payload);
@@ -1946,44 +1946,60 @@ bool MainWindow::checkSubscription(const QByteArray &payload, int entries) const
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
         || output.size() > 2 * XraySubscription::MaxBytes) return false;
     const auto imported = XraySubscription::importedEntries(output, entries);
+    if (error && imported.size() == 1
+        && imported.first().toObject().value("diagnostic").toObject().value("code") == QStringLiteral("duplicate_key"))
+        *error = tr("Core rejected the selected Xray JSON profile (%1).").arg(QStringLiteral("duplicate_key"));
     return std::any_of(imported.begin(), imported.end(), [](const QJsonValue &entry) {
         return entry.toObject().contains("record");
     });
 }
 
-bool MainWindow::importSubscription(const QString &location, bool remote, QString group) {
+bool MainWindow::importSubscription(const QString &location, bool remote, QString name, QByteArray text, QString *feedback) {
     if (subscriptionBusy_ || openSubscription_ >= 0) return false;
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
+    const auto showError = [&](const QString &message) {
+        if (feedback) *feedback = message;
+        else if (!message.isEmpty()) QMessageBox::warning(this, title, message);
+    };
     QString error;
     QByteArray payload;
     const bool mixed = xrayConnectionSupported();
-    const auto entries = readSubscription(this, location, remote, mixed, &payload, &error);
+    const auto entries = location.isEmpty()
+        ? XraySubscription::parse(payload = std::move(text), mixed)
+        : readSubscription(this, location, remote, mixed, &payload, &error);
     if (entries.isEmpty()) {
-        if (!error.isEmpty()) QMessageBox::warning(this, title, error);
+        if (location.isEmpty()) error = tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).");
+        showError(error);
         return false;
     }
-    if (mixed && !checkSubscription(payload, entries.size())) {
-        QMessageBox::warning(this, title, tr("Core found no usable Xray JSON profiles."));
+    if (mixed && !checkSubscription(payload, entries.size(), &error)) {
+        showError(error.isEmpty() ? tr("Core found no usable Xray JSON profiles.") : error);
         return false;
     }
-    group = group.simplified().left(256);
-    if (group.isEmpty() && !remote) group = QFileInfo(location).completeBaseName().simplified().left(256);
-    if (group.isEmpty()) group = remote ? tr("Subscription %1").arg(subscriptions_.size() + 1) : tr("Xray JSON");
-    QMessageBox preview(QMessageBox::Question, title,
-        tr("Import %1 profiles?").arg(entries.size()), QMessageBox::Yes | QMessageBox::No, this);
-    QStringList names;
-    for (int row = 0; row < entries.size(); ++row)
-        names.append(XraySubscription::entryName(entries[row], row));
-    preview.setDetailedText(names.join('\n'));
-    preview.setDefaultButton(QMessageBox::Yes);
-    preview.setEscapeButton(QMessageBox::No);
-    if (preview.exec() != QMessageBox::Yes) return false;
+    const bool single = XraySubscription::sourceStart(payload) == '{';
+    name = name.simplified().left(256);
+    if (name.isEmpty() && single) name = entries.first().toObject().value("remarks").toString().simplified().left(256);
+    if (name.isEmpty() && !remote) name = QFileInfo(location).completeBaseName().simplified().left(256);
+    if (name.isEmpty()) name = remote ? tr("Subscription %1").arg(subscriptions_.size() + 1) : tr("Xray JSON");
+    if (!single) {
+        QMessageBox preview(QMessageBox::Question, title,
+            tr("Import %1 profiles?").arg(entries.size()), QMessageBox::Yes | QMessageBox::No,
+            feedback ? QApplication::activeModalWidget() : this);
+        QStringList names;
+        for (int row = 0; row < entries.size(); ++row)
+            names.append(XraySubscription::entryName(entries[row], row));
+        preview.setDetailedText(names.join('\n'));
+        preview.setDefaultButton(QMessageBox::Yes);
+        preview.setEscapeButton(QMessageBox::No);
+        if (preview.exec() != QMessageBox::Yes) return false;
+    }
     auto sources = subscriptions_;
-    sources.append({group, location, remote, entries, -1, payload});
-    if (!saveSubscriptions(std::move(sources))) return false;
+    sources.append({name, location, remote, entries, single ? 0 : -1, payload, single});
+    if (!saveSubscriptions(std::move(sources), feedback)) return false;
     rebuildSubscriptionRows();
-    openSubscription(subscriptions_.size() - 1);
+    if (single) profileList_->setCurrentRow(profileList_->count() - 1, QItemSelectionModel::ClearAndSelect);
+    else openSubscription(subscriptions_.size() - 1);
     return true;
 }
 
@@ -1995,8 +2011,11 @@ int MainWindow::selectedSubscription() const {
 
 void MainWindow::updateProfileActions() {
     const auto *item = profileList_->currentItem();
-    const bool source = selectedSubscription() >= 0;
-    if (openListButton_) openListButton_->setVisible(source);
+    const int index = selectedSubscription();
+    const bool source = index >= 0;
+    const bool group = source && !subscriptions_[index].single;
+    const bool refreshable = group && !subscriptions_[index].location.isEmpty();
+    if (openListButton_) openListButton_->setVisible(group);
     if (removeProfileButton_) removeProfileButton_->setEnabled(item && item->isSelected());
     const QWidget *focus = QApplication::focusWidget();
     const QRect row = profileList_->visualItemRect(item);
@@ -2004,12 +2023,13 @@ void MainWindow::updateProfileActions() {
         && row.intersects(profileList_->viewport()->rect())
         && (focus == profileList_ || focus == profileGear_ || focus == sourceRefresh_ || focus == sourceOpen_);
     profileGear_->setVisible(show && !source);
-    sourceRefresh_->setVisible(show && source);
-    sourceOpen_->setVisible(show && source);
+    sourceRefresh_->setVisible(show && refreshable);
+    sourceOpen_->setVisible(show && group);
     if (!show) return;
     profileGear_->move(profileActionPosition(row, profileGear_));
     sourceRefresh_->move(profileActionPosition(row, sourceRefresh_));
-    sourceOpen_->move(sourceRefresh_->pos() - QPoint(sourceOpen_->width() + 6, 0));
+    sourceOpen_->move(refreshable ? sourceRefresh_->pos() - QPoint(sourceOpen_->width() + 6, 0)
+        : profileActionPosition(row, sourceOpen_));
     profileGear_->raise();
     sourceRefresh_->raise();
     sourceOpen_->raise();
@@ -2020,18 +2040,26 @@ void MainWindow::rebuildSubscriptionRows() {
         delete profileList_->takeItem(profileList_->count() - 1);
     for (int index = 0; index < subscriptions_.size(); ++index) {
         const auto &source = subscriptions_[index];
-        const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
-            : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
-        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), source.name + '\n' + selection.name, profileList_);
+        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), {}, profileList_);
         item->setData(SubscriptionRole, index);
-        if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
         item->setSizeHint(QSize(0, 50));
-        item->setToolTip(tr("Press Right to open the list or F5 to refresh."));
+        if (source.single) {
+            const auto entry = source.entries.first();
+            setProfileRowText(item, source.name,
+                tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
+        } else {
+            const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
+                : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
+            item->setText(source.name + '\n' + selection.name);
+            if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
+            item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
+                : tr("Press Right to open the list or F5 to refresh."));
+        }
     }
 }
 
 void MainWindow::openSubscription(int index) {
-    if (openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
+    if (openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size() || subscriptions_[index].single) return;
     subscriptionReturnScroll_ = profileList_->verticalScrollBar()->value();
     profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
     openSubscription_ = index;
@@ -2064,10 +2092,11 @@ void MainWindow::closeSubscription() {
     profileList_->verticalScrollBar()->setValue(subscriptionReturnScroll_);
 }
 
-bool MainWindow::saveSubscriptions(QList<Subscription> sources) {
+bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedback) {
     QString error;
     if (!store_.saveSubscriptions(sources, &error)) {
-        QMessageBox::warning(this, tr("Subscription"), error);
+        if (feedback) *feedback = error;
+        else QMessageBox::warning(this, tr("Subscription"), error);
         return false;
     }
     subscriptions_ = std::move(sources);
@@ -2078,12 +2107,17 @@ void MainWindow::refreshSubscription(int index) {
     if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const auto &source = subscriptions_[index];
+    if (source.location.isEmpty() || source.single) return;
     QString error;
     QByteArray payload;
     const bool mixed = xrayConnectionSupported();
     const auto entries = readSubscription(this, source.location, source.remote, mixed, &payload, &error);
     if (entries.isEmpty()) {
         if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+        return;
+    }
+    if (XraySubscription::sourceStart(payload) == '{') {
+        QMessageBox::warning(this, tr("Refresh subscription"), tr("Expected an Xray JSON array. The previous list was retained."));
         return;
     }
     if (mixed && !checkSubscription(payload, entries.size())) {
@@ -2225,6 +2259,13 @@ void MainWindow::addProfile() {
     });
     auto *footer = new QHBoxLayout;
     footer->addWidget(create);
+    auto *xray = new QPushButton(tr("XRAY JSON"));
+    xray->setObjectName("createXrayProfile");
+    xray->setAutoDefault(false);
+    footer->addWidget(xray);
+    connect(xray, &QPushButton::clicked, &dialog, [&] {
+        if (createXrayProfile(&dialog)) dialog.done(2);
+    });
     footer->addStretch();
     footer->addWidget(&buttons);
     layout->addLayout(footer);
@@ -2496,6 +2537,58 @@ void MainWindow::createNativeProfile() {
     }
 }
 
+bool MainWindow::createXrayProfile(QWidget *parent) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle(tr("XRAY JSON"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *name = new QLineEdit;
+    name->setObjectName("xrayProfileName");
+    name->setMaxLength(256);
+    auto *label = new QLabel(tr("Name"));
+    label->setBuddy(name);
+    layout->addWidget(label);
+    layout->addWidget(name);
+    auto *json = new QPlainTextEdit;
+    json->setObjectName("xrayProfileJson");
+    json->setAccessibleName(tr("Xray JSON"));
+    json->setLineWrapMode(QPlainTextEdit::NoWrap);
+    ProfileEditorDialog::highlightJson(json->document());
+    layout->addWidget(json, 1);
+    auto *error = new QLabel;
+    error->setObjectName("xrayProfileError");
+    error->setWordWrap(true);
+    error->setTextFormat(Qt::PlainText);
+    error->setStyleSheet(themedStyle("color: #c62828"));
+    layout->addWidget(error);
+    error->hide();
+    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    layout->addWidget(&buttons);
+    QTimer nameHint;
+    nameHint.setSingleShot(true);
+    nameHint.setInterval(180);
+    connect(json, &QPlainTextEdit::textChanged, &dialog, [&] {
+        error->hide();
+        nameHint.start();
+    });
+    connect(&nameHint, &QTimer::timeout, &dialog, [&] {
+        const auto text = json->toPlainText().toUtf8();
+        const auto entries = XraySubscription::parse(text, true);
+        name->setPlaceholderText(XraySubscription::sourceStart(text) == '{' && !entries.isEmpty()
+            ? entries.first().toObject().value("remarks").toString().simplified().left(256) : QString());
+    });
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        QString feedback;
+        if (importSubscription({}, false, name->text(), json->toPlainText().toUtf8(), &feedback)) dialog.accept();
+        else if (!feedback.isEmpty()) {
+            error->setText(feedback);
+            error->show();
+        }
+    });
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    dialog.resize(620, 440);
+    return dialog.exec() == QDialog::Accepted;
+}
+
 bool MainWindow::createProfile() {
     QTemporaryDir directory;
     if (!directory.isValid()) { QMessageBox::warning(this, tr("Error"), tr("Cannot create a protected import draft directory.")); return false; }
@@ -2657,12 +2750,14 @@ void MainWindow::removeProfile() {
         QMessageBox::information(this, tr("Profile in use"), tr("Disconnect the active session first."));
         return;
     }
-    QString question = source >= 0
+    const bool group = source >= 0 && !subscriptions_[source].single;
+    QString question = group
         ? tr("Remove source “%1” from Desktop?").arg(subscriptions_[source].name)
-        : tr("Delete profile “%1”?").arg(profiles_[row].name);
+        : tr("Delete profile “%1”?").arg(source >= 0
+            ? subscriptions_[source].name : profiles_[row].name);
     if (source < 0 && profileInfo(row).backend == ProfileConnectionInfo::Backend::NativeIKEv2)
         question += "\n\n" + tr("Only the local configuration will be removed. The Windows VPN profile will remain.");
-    QMessageBox confirmation(QMessageBox::Question, source >= 0 ? tr("Remove source") : tr("Delete profile"),
+    QMessageBox confirmation(QMessageBox::Question, group ? tr("Remove source") : tr("Delete profile"),
         question, QMessageBox::NoButton, this);
     confirmation.setTextFormat(Qt::PlainText);
     auto *confirm = confirmation.addButton(tr("Remove"), QMessageBox::DestructiveRole);
