@@ -2050,7 +2050,9 @@ void MainWindow::rebuildSubscriptionRows() {
         } else {
             const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
                 : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
-            item->setText(source.name + '\n' + selection.name);
+            const auto group = ProfileFlag::fromName(source.name, false);
+            item->setText(group.name + '\n' + selection.name);
+            if (!group.icon.isNull()) item->setData(ProfileFlagRole, group.icon);
             if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
             item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
                 : tr("Press Right to open the list or F5 to refresh."));
@@ -2553,6 +2555,9 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     json->setAccessibleName(tr("Xray JSON"));
     json->setLineWrapMode(QPlainTextEdit::NoWrap);
     ProfileEditorDialog::highlightJson(json->document());
+    auto *jsonLabel = new QLabel(tr("Xray JSON"));
+    jsonLabel->setBuddy(json);
+    layout->addWidget(jsonLabel);
     layout->addWidget(json, 1);
     auto *error = new QLabel;
     error->setObjectName("xrayProfileError");
@@ -2562,7 +2567,24 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     layout->addWidget(error);
     error->hide();
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    layout->addWidget(&buttons);
+    auto *paste = new QPushButton(tr("Paste from clipboard"));
+    paste->setObjectName("pasteXrayJson");
+    auto *actions = new QHBoxLayout;
+    actions->addWidget(paste);
+    actions->addStretch();
+    actions->addWidget(&buttons);
+    layout->addLayout(actions);
+    auto *clipboard = QApplication::clipboard();
+    const auto updatePaste = [clipboard, paste] {
+        paste->setVisible(!XraySubscription::parse(clipboard->text().toUtf8()).isEmpty());
+    };
+    connect(clipboard, &QClipboard::dataChanged, &dialog, updatePaste);
+    connect(paste, &QPushButton::clicked, &dialog, [clipboard, json] {
+        const auto text = clipboard->text();
+        if (!XraySubscription::parse(text.toUtf8()).isEmpty()) json->setPlainText(text);
+        json->setFocus();
+    });
+    updatePaste();
     QTimer nameHint;
     nameHint.setSingleShot(true);
     nameHint.setInterval(180);
@@ -2586,6 +2608,7 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     });
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     dialog.resize(620, 440);
+    json->setFocus();
     return dialog.exec() == QDialog::Accepted;
 }
 

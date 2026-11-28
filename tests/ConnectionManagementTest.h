@@ -199,6 +199,7 @@ struct ConnectionManagementTest {
                     auto *json = editor ? editor->findChild<QPlainTextEdit *>("xrayProfileJson") : nullptr;
                     auto *name = editor ? editor->findChild<QLineEdit *>("xrayProfileName") : nullptr;
                     require(json && name, "separate multiline JSON editor with name");
+                    require(editor->focusWidget() == json, "JSON editor receives initial focus");
                     auto *save = editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
                     auto *error = editor->findChild<QLabel *>("xrayProfileError");
                     const QString invalid = "{\n invalid";
@@ -218,19 +219,32 @@ struct ConnectionManagementTest {
                     QElapsedTimer retry;
                     retry.start();
                     qint64 lastWrite = -250;
-                    const bool written = waitFor([&] {
-                        if (clipboard->text() == text) return true;
-                        if (retry.elapsed() - lastWrite >= 250) {
-                            clipboard->setText(text);
-                            lastWrite = retry.elapsed();
-                        }
-                        return false;
-                    }, 5000);
+                    auto *pasteButton = editor->findChild<QPushButton *>("pasteXrayJson");
+                    const auto setClipboard = [&](const QString &value) {
+                        return waitFor([&] {
+                            if (clipboard->text() == value) return true;
+                            if (retry.elapsed() - lastWrite >= 250) {
+                                clipboard->setText(value);
+                                lastWrite = retry.elapsed();
+                            }
+                            return false;
+                        }, 5000);
+                    };
+                    const bool hidden = setClipboard(invalid) && pasteButton
+                        && waitFor([&] { return pasteButton->isHidden(); });
+                    const bool shown = setClipboard(text) && pasteButton
+                        && waitFor([&] { return pasteButton->isVisible(); });
                     json->selectAll();
                     QKeyEvent paste(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
-                    if (written) QApplication::sendEvent(json, &paste);
+                    if (shown) QApplication::sendEvent(json, &paste);
+                    const bool keyboardPasted = json->toPlainText() == text;
+                    json->clear();
+                    if (shown) pasteButton->click();
                     clipboard->setMimeData(previous);
-                    require(written && json->toPlainText() == text, "Ctrl+V preserves multiline JSON");
+                    require(hidden && shown && keyboardPasted && json->toPlainText() == text
+                        && editor->focusWidget() == json, "clipboard changes control Paste and both paste paths fill the editor");
+                    if (!array) require(waitFor([&] { return name->placeholderText() == "Suggested"; })
+                        && name->text() == "Custom name", "remarks is a hint and does not replace the name");
                     if (array) QTimer::singleShot(0, &window, [] {
                         auto *preview = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
                         require(preview && preview->button(QMessageBox::Yes), "one-entry array opens group preview");
@@ -405,13 +419,13 @@ struct ConnectionManagementTest {
         window.store_ = ProfileStore(root.filePath("profiles"));
         window.subscriptions_.clear();
         QJsonArray entries;
-        const QStringList rawNames{QStringLiteral("🇪🇺 EU - Europe"), "DE - Germany", "Plain profile"};
-        const QStringList displayNames{"Europe", "Germany", "Plain profile"};
+        const QStringList rawNames{QStringLiteral("🇪🇺 EU - Europe"), "%F0%9F%87%A9%F0%9F%87%AA Germany", "QA Synthetic Profile"};
+        const QStringList displayNames{"EU - Europe", "Germany", "QA Synthetic Profile"};
         for (const auto &name : rawNames) entries.append(QJsonObject{{"remarks", name},
             {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}}});
         const int row = window.profiles_.size();
         const auto payload = QJsonDocument(entries).toJson() + "  \n";
-        window.subscriptions_.append({"Group", root.filePath("source.json"), false, entries, -1, payload});
+        window.subscriptions_.append({QStringLiteral("🇪🇺 Group"), root.filePath("source.json"), false, entries, -1, payload});
         window.rebuildSubscriptionRows();
         const QSize rowSize = window.profileList_->item(row)->sizeHint();
         for (int entry = 0; entry < rawNames.size(); ++entry) {
@@ -422,6 +436,7 @@ struct ConnectionManagementTest {
             require(item->text() == "Group\n" + displayNames[entry] && item->sizeHint() == rowSize,
                 "Back updates the displayed source profile without changing row height");
             const auto actual = item->data(Qt::UserRole + 4).value<QIcon>();
+            require(!item->data(Qt::UserRole + 3).value<QIcon>().isNull(), "group title renders its literal flag");
             require(actual.cacheKey() == ProfileFlag::fromName(rawNames[entry]).icon.cacheKey(),
                 "source summary uses the selected profile's icon, including no icon");
         }
@@ -436,16 +451,23 @@ struct ConnectionManagementTest {
     }
 
     static void xraySubscriptionNavigation() {
-        for (const QString code : {"EU", "DE", "NL", "ES", "FR", "CH", "TR", "IT", "GB"})
-            require(!ProfileFlag::fromName(code + " - Example").icon.isNull(), "country atlas includes sample codes");
-        const auto duplicate = ProfileFlag::fromName(QStringLiteral("🇪🇺 eu - Example"));
-        require(duplicate.name == "Example" && !duplicate.icon.isNull(), "coincident emoji and code yield one flag");
-        require(ProfileFlag::fromName("Denver").name == "Denver" && ProfileFlag::fromName("Denver").icon.isNull(),
-            "a word beginning with a country code retains its name");
-        require(ProfileFlag::fromName("No profile").icon.isNull() && ProfileFlag::fromName("de - Example").name == "Example",
-            "case-insensitive codes require an explicit separator when they could be words");
-        require(ProfileFlag::fromName("ZZ - Example").name == "ZZ - Example" && ProfileFlag::fromName("ZZ - Example").icon.isNull(),
-            "unsupported codes retain their name");
+        const auto qa = ProfileFlag::fromName("QA Synthetic Profile");
+        require(qa.name == "QA Synthetic Profile" && qa.icon.isNull(), "country letters remain text");
+        const auto russian = ProfileFlag::fromName(QStringLiteral("🇷🇺 😎 RU Node"));
+        require(russian.name == QStringLiteral("😎 RU Node") && !russian.icon.isNull(), "first emoji flag is extracted");
+        const auto afterEmoji = ProfileFlag::fromName(QStringLiteral("😎 🇷🇺 RU Node"));
+        require(afterEmoji.name == QStringLiteral("😎 🇷🇺 RU Node") && afterEmoji.icon.isNull(),
+            "an earlier emoji blocks later flags");
+        const auto multiple = ProfileFlag::fromName(QStringLiteral("Node 🇷🇺 🇷🇺 🇪🇺"));
+        require(multiple.name == QStringLiteral("Node  🇷🇺 🇪🇺") && multiple.icon.cacheKey() == russian.icon.cacheKey(),
+            "only the exact first flag is removed, including after text");
+        const QString encoded = "%f0%9F%87%b7%F0%9F%87%BA RU%20Node";
+        const auto encodedProfile = ProfileFlag::fromName(encoded);
+        const auto encodedGroup = ProfileFlag::fromName(encoded, false);
+        require(encodedProfile.name == "RU%20Node" && encodedProfile.icon.cacheKey() == russian.icon.cacheKey()
+            && encodedGroup.name == encoded && encodedGroup.icon.isNull(), "only profiles decode the flag token");
+        const auto keycap = ProfileFlag::fromName(QStringLiteral("7️⃣ 🇷🇺 RU Node"));
+        require(keycap.icon.isNull(), "a preceding keycap counts as emoji");
 
         QTemporaryDir normal;
         require(normal.isValid(), "temporary normal profile root");
@@ -454,14 +476,14 @@ struct ConnectionManagementTest {
         window.store_ = ProfileStore(normal.filePath("profiles"));
         window.subscriptions_.clear();
         const QString localPath = normal.filePath("profiles/local.conf");
-        require(ProfileStore::writeConfig(localPath, "[Profile]\nName = DE - Local example\n[AccessKey]\nType = vless\n"),
+        require(ProfileStore::writeConfig(localPath, "[Profile]\nName = 🇩🇪 DE - Local example\n[AccessKey]\nType = vless\n"),
             "write local profile for flag rendering");
-        require(window.store_.save({{ProfileStore::identity(localPath), "DE - Local example", localPath}}),
+        require(window.store_.save({{ProfileStore::identity(localPath), QStringLiteral("🇩🇪 DE - Local example"), localPath}}),
             "save local profile");
         window.refreshProfiles();
         const int localCount = window.profiles_.size();
-        require(localCount == 1 && window.profiles_[0].name == "DE - Local example"
-            && window.profileList_->item(0)->text().startsWith("Local example\n"),
+        require(localCount == 1 && window.profiles_[0].name == QStringLiteral("🇩🇪 DE - Local example")
+            && window.profileList_->item(0)->text().startsWith("DE - Local example\n"),
             "local list strips prefix without changing the stored name");
         const QJsonObject entry{{"remarks", QStringLiteral("🇪🇺 EU - ⚠ Inactive subscription ⚠")}, {"outbounds",
             QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
@@ -512,7 +534,7 @@ struct ConnectionManagementTest {
             require(shown, "Windows Qt displays the actual Xray JSON tooltip");
         }
         require(window.subscriptionList_->count() == 2, "nested list contains only source profiles");
-        require(window.subscriptionList_->item(0)->text().startsWith("⚠ Inactive subscription ⚠\n")
+        require(window.subscriptionList_->item(0)->text().startsWith("EU - ⚠ Inactive subscription ⚠\n")
             && window.subscriptions_[0].entries[0].toObject().value("remarks").toString().startsWith(QStringLiteral("🇪🇺 EU")),
             "nested list shows a cleaned name while preserving the raw remark");
         require(window.subscriptionList_->item(0)->sizeHint() == source->sizeHint(), "ordinary row height");

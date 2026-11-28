@@ -1433,6 +1433,7 @@
   "File modified: %1": "Файл изменён: %1",
   "unavailable": "недоступно",
   "Paste": "Вставить",
+  "Paste from clipboard": "Вставить из буфера",
   "Error": "Ошибка",
   "Traffic: ↑ 0 B  ↓ 0 B": "Трафик: ↑ 0 Б  ↓ 0 Б",
   "Discard changes": "Отменить изменения",

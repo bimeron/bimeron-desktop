@@ -12,30 +12,26 @@ struct ProfileFlag {
     QString name;
     QIcon icon;
 
-    static ProfileFlag fromName(const QString &name) {
-        static const QRegularExpression prefix(QStringLiteral(
-            "^(?:([\\x{1F1E6}-\\x{1F1FF}]{2})\\x{FE0F}?|([A-Za-z]{2})(?=$|[\\s:|–—-]))"));
-        static const QRegularExpression separator(QStringLiteral("^\\s*[:|–—-]?\\s*"));
-        const auto codeOf = [](const QRegularExpressionMatch &match) -> QString {
-            if (match.captured(1).isEmpty()) return match.captured(2).toUpper();
-            const auto emoji = match.captured(1).toUcs4();
-            return QString(QChar(ushort('A' + emoji[0] - 0x1f1e6)))
-                + QChar(ushort('A' + emoji[1] - 0x1f1e6));
-        };
-        const auto leading = prefix.match(name);
-        if (!leading.hasMatch()) return {name, {}};
-        static const QRegularExpression explicitSeparator(QStringLiteral("^\\s*[:|–—-]"));
-        const QString letters = leading.captured(2);
-        if (!letters.isEmpty() && letters != letters.toUpper()
-            && !explicitSeparator.match(name.mid(leading.capturedEnd())).hasMatch())
-            return {name, {}};
+    static ProfileFlag fromName(const QString &name, bool allowEncoded = true) {
+        static const QString literal = QStringLiteral(R"(([\x{1F1E6}-\x{1F1FF}]{2})\x{FE0F}?)");
+        static const QString encoded = QStringLiteral(R"((?i:((?:%f0%9f%87%(?:a[6-9a-f]|b[0-9a-f])){2})(?:%ef%b8%8f)?))");
+        static const QString otherEmoji = QStringLiteral(R"([#*0-9]\x{FE0F}?\x{20E3}|\p{Emoji_Presentation}|\p{Extended_Pictographic})");
+        static const QRegularExpression profile(literal + '|' + encoded + '|' + otherEmoji);
+        static const QRegularExpression group(literal + '|' + otherEmoji);
+        const auto match = (allowEncoded ? profile : group).match(name);
+        QString flag = match.captured(1);
+        if (flag.isEmpty() && allowEncoded && !match.captured(2).isEmpty())
+            flag = QString::fromUtf8(QByteArray::fromPercentEncoding(match.captured(2).toLatin1()));
+        if (flag.isEmpty()) return {name, {}};
+        const auto emoji = flag.toUcs4();
+        const QString code = QString(QChar(ushort('A' + emoji[0] - 0x1f1e6)))
+            + QChar(ushort('A' + emoji[1] - 0x1f1e6));
 
         static const QImage atlas(QStringLiteral(":/icons/profile-flags.png"));
         static const QSet<QString> supported = [] {
             const QStringList codes = atlas.text("Codes").split(' ', Qt::SkipEmptyParts);
             return QSet<QString>(codes.begin(), codes.end());
         }();
-        const QString code = codeOf(leading);
         if (!supported.contains(code)) return {name, {}};
 
         static QHash<QString, QIcon> icons;
@@ -47,10 +43,8 @@ struct ProfileFlag {
             tile.setDevicePixelRatio(2);
             icon = icons.insert(code, QIcon(tile));
         }
-        QString clean = name.mid(leading.capturedEnd()).remove(separator);
-        const auto repeated = prefix.match(clean);
-        if (repeated.hasMatch() && codeOf(repeated) == code)
-            clean = clean.mid(repeated.capturedEnd()).remove(separator);
-        return {clean, icon.value()};
+        QString clean = name;
+        clean.remove(match.capturedStart(), match.capturedLength());
+        return {clean.trimmed(), icon.value()};
     }
 };
