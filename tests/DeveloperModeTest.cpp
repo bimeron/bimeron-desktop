@@ -616,6 +616,11 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    if (app.arguments().contains("--xray-jsonc-candidate")) {
+        require(!qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE").isEmpty(), "provide the syntax-capable Core CLI");
+        ConnectionManagementTest::xrayJsoncCandidate();
+        return 0;
+    }
     if (app.arguments().contains("--xray-candidate")) {
         ConnectionManagementTest::xrayCandidate();
         return 0;
@@ -810,6 +815,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::xraySubscriptionSummaryFlags();
     ConnectionManagementTest::profileEditorInlineFlag();
     ConnectionManagementTest::xrayManagedHttps();
+    ConnectionManagementTest::xrayJsoncCandidate();
     ConnectionManagementTest::geoDataDefaults();
     ConnectionManagementTest::geoDataRoutingNotice();
     ConnectionManagementTest::sharedGeoDataPreparation();

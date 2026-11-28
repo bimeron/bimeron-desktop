@@ -437,6 +437,124 @@ struct ConnectionManagementTest {
             "Desktop stopped and real Core reported clean disconnection");
     }
 
+    static void xrayJsoncCandidate() {
+        const auto core = qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE");
+        if (core.isEmpty()) return;
+        MainWindow window;
+        window.core_.cancel();
+        QTemporaryDir root;
+        require(root.isValid(), "temporary JSONC source store");
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        window.validationExecutable_ = core;
+        window.probeXrayCapabilities();
+        require(waitFor([&] { return window.xraySourceSyntaxSupported(); }), "discover the actual source-syntax capability");
+        window.show();
+        const QByteArray plain = R"({"remarks":"QA literal // /* */","dns":{"servers":["https://192.0.2.53/dns-query"]},"outbounds":[{"protocol":"vless","streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"settings":{"vnext":[{"address":"192.0.2.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]})";
+        const auto jsonc = "/* leading */" + plain.first(plain.size() - 1) + ",}// EOF";
+        const auto duplicate = "{\"remarks\":\"duplicate\",/* key */" + plain.sliced(1);
+        const auto array = "[" + duplicate + "," + plain + ",]// EOF";
+        const auto corePreview = [&](const QByteArray &raw) {
+            return XraySubscription::sourcePreview(window.coreSubscriptionCommand("preview", raw, XraySubscription::MaxPreviewBytes));
+        };
+        const auto projection = corePreview(jsonc);
+        require(projection.single && projection.entries.size() == 1
+            && projection.entries.first().toObject().value("remarks") == "QA literal // /* */", "Core owns JSONC syntax and preserves in-string markers");
+        const auto mixed = corePreview(array);
+        require(!mixed.single && mixed.entries.size() == 2
+            && mixed.results.first().toObject().value("diagnostic").toObject().value("code") == "duplicate_key"
+            && mixed.normalized.contains("\"remarks\":\"duplicate\""), "Core projection retains duplicate members and diagnostic");
+        require(window.coreSubscriptionEntries(jsonc, 1).first().toObject().contains("record"),
+            "standalone original bytes are accepted by import without wrapping");
+        const auto atLimit = jsonc + QByteArray(XraySubscription::MaxBytes - jsonc.size(), 'x');
+        Subscription boundary;
+        QString boundaryError;
+        boundary.payload = atLimit;
+        require(window.validateSubscription(boundary, boundaryError) && boundary.single,
+            "preview accepts a raw standalone object at 4 MiB without legacy wrapper overhead");
+        Subscription oversized;
+        oversized.payload = atLimit + 'x';
+        require(!window.validateSubscription(oversized, boundaryError), "preview rejects 4 MiB plus one byte");
+
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            require(dialog, "open actual JSON editor for JSONC");
+            dialog->findChild<QPlainTextEdit *>("xrayProfileJson")->setPlainText(QString::fromUtf8(jsonc));
+            auto *name = dialog->findChild<QLineEdit *>("xrayProfileName");
+            require(waitFor([&] { return name->placeholderText() == "QA literal // /* */"; }),
+                "JSONC remarks hint comes from Core preview");
+            dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+        });
+        require(window.createXrayProfile(&window) && window.subscriptions_.size() == 1
+            && window.subscriptions_.last().single && window.subscriptions_.last().payload == jsonc,
+            "editor saves a standalone JSONC profile with the original bytes");
+
+        const auto loadFile = [&](const QString &name, const QByteArray &raw, bool group) {
+            const auto path = root.filePath(name);
+            require(ProfileStore::writeConfig(path, raw), "write a private synthetic JSONC fixture");
+            QTimer::singleShot(0, &window, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                require(dialog, "open ordinary Add profile for JSONC");
+                if (group) {
+                    QTimer::singleShot(0, &window, [&] {
+                        auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                        require(picker && picker->nameFilters().first().contains("*.jsonc"), "file picker advertises JSONC");
+                        picker->selectFile(path);
+                        QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+                    });
+                    dialog->findChild<QPushButton *>("browseProfileFile")->click();
+                    require(dialog->findChild<QLineEdit *>("profileUri")->text() == path,
+                        "JSONC file picker returns the original path");
+                } else {
+                    dialog->findChild<QLineEdit *>("profileUri")->setText(path);
+                }
+                if (group) QTimer::singleShot(0, &window, [] {
+                    auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    require(confirm && confirm->detailedText().contains("duplicate_key"), "confirmation reports duplicate rejection");
+                    confirm->button(QMessageBox::Yes)->click();
+                });
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+            });
+            window.addProfile();
+            require(window.subscriptions_.last().payload == raw, "ordinary file import preserves original JSONC bytes");
+        };
+        const bool nativeDialogsDisabled = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        loadFile("source.jsonc", array, true);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogsDisabled);
+        requireNewGroupSelected(window);
+        loadFile("source.json", jsonc, false);
+        ProfileStore reopened(root.filePath("profiles"));
+        const auto sources = reopened.loadSubscriptions();
+        require(sources.size() == 3 && sources[0].payload == jsonc && sources[0].single
+            && sources[1].payload == array && !sources[1].single
+            && sources[1].diagnostics == QStringList{"duplicate_key", QString{}}
+            && sources[1].normalized == mixed.normalized && sources[2].payload == jsonc,
+            "private original bytes, shape, projection and diagnostics survive reopening");
+        for (const auto &invalid : {QByteArray("[{},,]"), QByteArray("{} /* unterminated"), duplicate}) {
+            QString feedback;
+            require(!window.importSubscription({}, false, {}, invalid, &feedback) && !feedback.isEmpty()
+                && window.subscriptions_.size() == 3, "malformed or duplicate source leaves the store untouched");
+        }
+
+        const auto oldCore = qEnvironmentVariable("BIMERON_XRAY_STRICT_CORE");
+        if (!oldCore.isEmpty()) {
+            window.validationExecutable_ = oldCore;
+            window.probeXrayCapabilities();
+            require(waitFor([&] { return window.xrayValidationSupported() && !window.xraySourceSyntaxSupported(); }),
+                "discover legacy v1 without source syntax");
+        } else {
+            window.xrayCliSourceSyntax_ = false;
+        }
+        require(window.importSubscription({}, false, {}, plain) && window.subscriptions_.last().single
+            && window.subscriptions_.last().normalized.isEmpty()
+            && window.coreSubscriptionEntries(plain, 1).first().toObject().contains("record"),
+            "legacy v1 validates a strict standalone object through the array wrapper");
+        QString feedback;
+        require(!window.importSubscription({}, false, {}, jsonc, &feedback) && !feedback.isEmpty(),
+            "legacy path rejects comments instead of reparsing or changing the source");
+    }
+
     static void xrayManagedHttps() {
         const QString url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
         if (url.isEmpty()) return;

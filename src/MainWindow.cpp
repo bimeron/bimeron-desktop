@@ -1866,12 +1866,12 @@ void MainWindow::editProfile(int row) {
 }
 
 namespace {
-QJsonArray readSubscription(QWidget *parent, const QString &location, bool remote, QByteArray *payload, QString *error) {
+QByteArray readSubscription(QWidget *parent, const QString &location, bool remote, QString *error) {
     if (!remote) {
-        const auto entries = XraySubscription::readFile(location, payload, true);
-        if (entries.isEmpty())
-            *error = QObject::tr("Could not read an Xray JSON object or nonempty array from the file (limit: 4 MiB).");
-        return entries;
+        const auto bytes = XraySubscription::readSourceFile(location);
+        if (!bytes.isEmpty()) return bytes;
+        *error = QObject::tr("Could not read an Xray JSON object or nonempty array from the file (limit: 4 MiB).");
+        return {};
     }
 
     const QUrl url(location, QUrl::StrictMode);
@@ -1944,66 +1944,81 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
     else if (timedOut) *error = QObject::tr("Subscription download timed out.");
     else if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
         *error = QObject::tr("Could not download the subscription over HTTPS.");
-    else {
-        const auto entries = XraySubscription::parse(data, true);
-        if (!entries.isEmpty()) {
-            *payload = data;
-            return entries;
-        }
-        *error = QObject::tr("The response must contain an Xray JSON object or nonempty array.");
-    }
+    else if (!data.isEmpty()) return data;
+    else *error = QObject::tr("The response must contain an Xray JSON object or nonempty array.");
     return {};
 }
 }
 
 namespace {
-void configureXrayImporter(QProcess *process, const QByteArray &payload) {
-    QObject::connect(process, &QProcess::started, process, [process, payload = XraySubscription::coreSource(payload)] {
+void configureXrayCommand(QProcess *process, const QByteArray &payload, qsizetype maxOutput) {
+    QObject::connect(process, &QProcess::started, process, [process, payload] {
         if (process->write(payload) != payload.size()) process->kill();
         process->closeWriteChannel();
     });
     QObject::connect(process, &QProcess::readyReadStandardError, process, [process] { process->readAllStandardError(); });
-    QObject::connect(process, &QProcess::readyReadStandardOutput, process, [process] {
-        if (process->bytesAvailable() > 2 * XraySubscription::MaxBytes) process->kill();
+    QObject::connect(process, &QProcess::readyReadStandardOutput, process, [process, maxOutput] {
+        if (process->bytesAvailable() > maxOutput) process->kill();
     });
 }
 }
 
-QJsonArray MainWindow::coreSubscriptionEntries(const QByteArray &payload, int entries) const {
-    if (!xrayValidationSupported()) return {};
+QByteArray MainWindow::coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const {
     QProcess process;
-    configureXrayImporter(&process, payload);
-    process.start(validationExecutable_, {"subscription", "import"});
+    configureXrayCommand(&process, input, maxOutput);
+    process.start(validationExecutable_, {"subscription", command});
     if (!process.waitForFinished(5000)) {
         process.kill();
         process.waitForFinished(1000);
         return {};
     }
-    const auto output = process.readAllStandardOutput();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
-        || output.size() > 2 * XraySubscription::MaxBytes) return {};
-    return XraySubscription::importedEntries(output, entries);
+        || process.bytesAvailable() > maxOutput) return {};
+    return process.readAllStandardOutput();
 }
 
-bool MainWindow::validateSubscription(const QByteArray &payload, const QJsonArray &entries,
-                                      QStringList &diagnostics, QString &error) const {
-    const bool hasCore = xrayValidationSupported();
-    const auto imported = hasCore ? coreSubscriptionEntries(payload, entries.size()) : QJsonArray{};
-    if (hasCore && imported.isEmpty()) {
+QJsonArray MainWindow::coreSubscriptionEntries(const QByteArray &payload, int entries) const {
+    if (!xrayValidationSupported()) return {};
+    const auto input = xraySourceSyntaxSupported() ? payload : XraySubscription::coreSource(payload);
+    return XraySubscription::importedEntries(
+        coreSubscriptionCommand("import", input, 2 * XraySubscription::MaxBytes), entries);
+}
+
+bool MainWindow::validateSubscription(Subscription &source, QString &error) const {
+    QJsonArray results;
+    if (xraySourceSyntaxSupported() && !source.payload.isEmpty() && source.payload.size() <= XraySubscription::MaxBytes) {
+        const auto output = coreSubscriptionCommand("preview", source.payload, XraySubscription::MaxPreviewBytes);
+        const auto preview = XraySubscription::sourcePreview(output);
+        if (XraySubscription::parse(source.payload, true).isEmpty())
+            source.normalized = preview.normalized;
+        source.entries = preview.entries;
+        source.single = preview.single;
+        results = preview.results;
+    } else {
+        source.entries = XraySubscription::parse(source.payload, true);
+        source.single = XraySubscription::sourceStart(source.payload) == '{';
+        if (xrayValidationSupported() && !source.entries.isEmpty())
+            results = coreSubscriptionEntries(source.payload, source.entries.size());
+    }
+    if (source.entries.isEmpty()) {
+        error = tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).");
+        return false;
+    }
+    if (xrayValidationSupported() && results.isEmpty()) {
         error = tr("Core could not validate this Xray JSON source.");
         return false;
     }
-    for (int index = 0; index < entries.size(); ++index) {
-        const auto diagnostic = hasCore ? imported[index].toObject().value("diagnostic").toObject() : QJsonObject{};
+    for (int index = 0; index < source.entries.size(); ++index) {
+        const auto diagnostic = results.isEmpty() ? QJsonObject{} : results.at(index).toObject().value("diagnostic").toObject();
         if (!diagnostic.isEmpty())
-            diagnostics.append(XraySubscription::diagnosticCode(diagnostic.value("code").toString()));
-        else if (!XraySubscription::usableEntry(entries[index]))
-            diagnostics.append(QStringLiteral("entry_invalid"));
-        else diagnostics.append(QString{});
+            source.diagnostics.append(XraySubscription::diagnosticCode(diagnostic.value("code").toString()));
+        else if (!XraySubscription::usableEntry(source.entries[index]))
+            source.diagnostics.append(QStringLiteral("entry_invalid"));
+        else source.diagnostics.append(QString{});
     }
-    if (diagnostics.contains(QString{})) return true;
-    if (hasCore && diagnostics.size() == 1 && !imported.first().toObject().contains("record"))
-        error = tr("Core rejected the selected Xray JSON profile (%1).").arg(diagnostics.first());
+    if (source.diagnostics.contains(QString{})) return true;
+    if (source.entries.size() == 1 && !results.isEmpty() && results.first().toObject().contains("diagnostic"))
+        error = tr("Core rejected the selected Xray JSON profile (%1).").arg(source.diagnostics.first());
     else error = tr("No usable Xray JSON profiles. Check the outbound connection settings.");
     return false;
 }
@@ -2018,21 +2033,15 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
         else if (!message.isEmpty()) QMessageBox::warning(this, title, message);
     };
     QString error;
-    QByteArray payload;
-    const auto entries = location.isEmpty()
-        ? XraySubscription::parse(payload = std::move(text), true)
-        : readSubscription(this, location, remote, &payload, &error);
-    if (entries.isEmpty()) {
-        if (location.isEmpty()) error = tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).");
+    Subscription source;
+    source.payload = location.isEmpty() ? std::move(text) : readSubscription(this, location, remote, &error);
+    if ((!location.isEmpty() && source.payload.isEmpty()) || !validateSubscription(source, error)) {
         showError(error);
         return false;
     }
-    QStringList diagnostics;
-    if (!validateSubscription(payload, entries, diagnostics, error)) {
-        showError(error);
-        return false;
-    }
-    const bool single = XraySubscription::sourceStart(payload) == '{';
+    const auto &entries = source.entries;
+    const auto &diagnostics = source.diagnostics;
+    const bool single = source.single;
     name = name.simplified().left(256);
     if (name.isEmpty() && single) name = entries.first().toObject().value("remarks").toString().simplified().left(256);
     if (name.isEmpty() && !remote) name = QFileInfo(location).completeBaseName().simplified().left(256);
@@ -2051,7 +2060,11 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
         if (preview.exec() != QMessageBox::Yes) return false;
     }
     auto sources = subscriptions_;
-    sources.append({name, location, remote, entries, single ? 0 : -1, payload, single, diagnostics});
+    source.name = name;
+    source.location = location;
+    source.remote = remote;
+    source.selected = single ? 0 : -1;
+    sources.append(std::move(source));
     if (!saveSubscriptions(std::move(sources), feedback)) return false;
     rebuildSubscriptionRows();
     profileList_->setCurrentRow(profileList_->count() - 1, QItemSelectionModel::ClearAndSelect);
@@ -2177,31 +2190,29 @@ void MainWindow::refreshSubscription(int index) {
     const auto &source = subscriptions_[index];
     if (source.location.isEmpty() || source.single) return;
     QString error;
-    QByteArray payload;
-    const auto entries = readSubscription(this, source.location, source.remote, &payload, &error);
-    if (entries.isEmpty()) {
+    Subscription refreshed;
+    refreshed.payload = readSubscription(this, source.location, source.remote, &error);
+    if (refreshed.payload.isEmpty() || !validateSubscription(refreshed, error)) {
         if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
         return;
     }
-    if (XraySubscription::sourceStart(payload) == '{') {
+    if (refreshed.single) {
         QMessageBox::warning(this, tr("Refresh subscription"), tr("Expected an Xray JSON array. The previous list was retained."));
         return;
     }
-    QStringList diagnostics;
-    if (!validateSubscription(payload, entries, diagnostics, error)) {
-        QMessageBox::warning(this, tr("Refresh subscription"), error);
-        return;
-    }
+    const auto &entries = refreshed.entries;
+    const auto &diagnostics = refreshed.diagnostics;
     int selected = source.selected < 0 ? -1 : XraySubscription::uniqueMatch(entries, source.entries.at(source.selected));
     if (selected >= 0 && !diagnostics[selected].isEmpty()) selected = -1;
-    if (payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
+    if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
         QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
         return;
     }
     const bool selectionLost = source.selected >= 0 && selected < 0;
     auto sources = subscriptions_;
     sources[index].entries = entries;
-    sources[index].payload = payload;
+    sources[index].payload = refreshed.payload;
+    sources[index].normalized = refreshed.normalized;
     sources[index].selected = selected;
     sources[index].diagnostics = diagnostics;
     if (!saveSubscriptions(std::move(sources))) return;
@@ -2229,7 +2240,7 @@ void MainWindow::addProfile() {
     connect(uriHelp, &QToolButton::clicked, &dialog, [uriHelp] {
         QToolTip::showText(uriHelp->mapToGlobal(QPoint(0, uriHelp->height())),
             QStringLiteral("ss://, ssconf://, socks5://, vless://,\nhysteria2://, hy2://, vmess://, trojan://, tuic://,\nhttp://, https://, anytls://,\nnaive+https://, naive+quic://, masque://, ssh://,\nvpn:// (AmneziaWG), wireguard://, wg://") + "\n\n"
-                + tr("Files: Bimeron or WireGuard/AmneziaWG (.conf) and Xray JSON (.json). Choose a file or enter its absolute path.") + "\n"
+                + tr("Files: Bimeron or WireGuard/AmneziaWG (.conf) and Xray JSON (.json, .jsonc). Choose a file or enter its absolute path.") + "\n"
                 + tr("A WireGuard or AmneziaWG configuration can also be pasted from the clipboard."), uriHelp, uriHelp->rect());
     });
     hintRow->addWidget(hint, 1);
@@ -2286,7 +2297,7 @@ void MainWindow::addProfile() {
     inputRow->addWidget(browseConfig);
     layout->addLayout(inputRow);
     connect(browseConfig, &QPushButton::clicked, &dialog, [&] {
-        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Supported files (*.conf *.json);;Bimeron or WireGuard/AmneziaWG (*.conf);;Xray JSON (*.json);;All files (*)"));
+        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Supported files (*.conf *.json *.jsonc);;Bimeron or WireGuard/AmneziaWG (*.conf);;Xray JSON (*.json *.jsonc);;All files (*)"));
         if (!path.isEmpty()) key->setText(QFileInfo(path).absoluteFilePath());
     });
     layout->addWidget(paste);
@@ -2516,7 +2527,8 @@ void MainWindow::addProfile() {
         }
         const QString source = filePath(key->text());
         if (!source.isEmpty()) {
-            const bool xrayJson = QFileInfo(source).suffix().compare("json", Qt::CaseInsensitive) == 0;
+            const auto suffix = QFileInfo(source).suffix().toLower();
+            const bool xrayJson = suffix == "json" || suffix == "jsonc";
             if (xrayJson ? importSubscription(source, false) : importProfile(source)) break;
             continue;
         }
@@ -2646,13 +2658,78 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     actions->addWidget(&buttons);
     layout->addLayout(actions);
     auto *clipboard = QApplication::clipboard();
-    const auto updatePaste = [clipboard, paste] {
-        paste->setVisible(!XraySubscription::parse(clipboard->text().toUtf8()).isEmpty());
+    const auto requestPreview = [&](const QByteArray &text,
+            QProcess *&pending, std::function<void(XraySubscription::SourcePreview)> ready) {
+        if (pending) {
+            pending->disconnect(&dialog);
+            pending->kill();
+            pending->deleteLater();
+            pending = nullptr;
+        }
+        const char first = XraySubscription::sourceStart(text);
+        if (text.size() > XraySubscription::MaxBytes || (first != '{' && first != '[' && first != '/')) return;
+        auto *process = new QProcess(&dialog);
+        pending = process;
+        configureXrayCommand(process, text, XraySubscription::MaxPreviewBytes);
+        connect(process, &QProcess::errorOccurred, &dialog, [process, &pending](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart) return;
+            pending = nullptr;
+            process->deleteLater();
+        });
+        connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &dialog,
+            [process, &pending, ready = std::move(ready)](int code, QProcess::ExitStatus status) {
+                pending = nullptr;
+                process->deleteLater();
+                if (code == 0 && status == QProcess::NormalExit)
+                    ready(XraySubscription::sourcePreview(process->readAllStandardOutput()));
+            });
+        QTimer::singleShot(5000, process, [process] {
+            if (process->state() != QProcess::NotRunning) process->kill();
+        });
+        process->start(validationExecutable_, {"subscription", "preview"});
     };
-    connect(clipboard, &QClipboard::dataChanged, &dialog, updatePaste);
-    connect(paste, &QPushButton::clicked, &dialog, [clipboard, json] {
-        const auto text = clipboard->text();
-        if (!XraySubscription::parse(text.toUtf8()).isEmpty()) json->setPlainText(text);
+    QProcess *clipboardPreview = nullptr;
+    QProcess *namePreview = nullptr;
+    QString approvedClipboard;
+    auto updatePaste = [&] {
+        const QString text = clipboard->text();
+        approvedClipboard.clear();
+        paste->hide();
+        if (!xraySourceSyntaxSupported()) {
+            if (!XraySubscription::parse(text.toUtf8()).isEmpty()) {
+                approvedClipboard = text;
+                paste->show();
+            }
+            return;
+        }
+        requestPreview(text.toUtf8(), clipboardPreview, [&, text](const XraySubscription::SourcePreview &preview) {
+            if (clipboard->text() != text) return;
+            for (int index = 0; index < preview.entries.size(); ++index) {
+                if (preview.results[index].toObject().contains("diagnostic")
+                    || !XraySubscription::usableEntry(preview.entries[index])) continue;
+                approvedClipboard = text;
+                paste->show();
+                break;
+            }
+        });
+    };
+    QTimer clipboardDelay;
+    clipboardDelay.setSingleShot(true);
+    clipboardDelay.setInterval(180);
+    connect(clipboard, &QClipboard::dataChanged, &dialog, [&] {
+        if (!xraySourceSyntaxSupported()) {
+            updatePaste();
+            return;
+        }
+        paste->hide();
+        approvedClipboard.clear();
+        clipboardDelay.start();
+    });
+    connect(&clipboardDelay, &QTimer::timeout, &dialog, updatePaste);
+    connect(paste, &QPushButton::clicked, &dialog, [&] {
+        const QString text = clipboard->text();
+        if (xraySourceSyntaxSupported() ? !approvedClipboard.isEmpty() && text == approvedClipboard
+                                        : !XraySubscription::parse(text.toUtf8()).isEmpty()) json->setPlainText(text);
         json->setFocus();
     });
     updatePaste();
@@ -2664,10 +2741,20 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
         nameHint.start();
     });
     connect(&nameHint, &QTimer::timeout, &dialog, [&] {
-        const auto text = json->toPlainText().toUtf8();
-        const auto entries = XraySubscription::parse(text, true);
-        name->setPlaceholderText(XraySubscription::sourceStart(text) == '{' && !entries.isEmpty()
-            ? entries.first().toObject().value("remarks").toString().simplified().left(256) : QString());
+        const auto draft = json->toPlainText();
+        const auto text = draft.toUtf8();
+        const auto setHint = [name](const QJsonArray &entries, bool single) {
+            name->setPlaceholderText(single && !entries.isEmpty()
+                ? entries.first().toObject().value("remarks").toString().simplified().left(256) : QString());
+        };
+        if (!xraySourceSyntaxSupported()) {
+            setHint(XraySubscription::parse(text, true), XraySubscription::sourceStart(text) == '{');
+            return;
+        }
+        name->setPlaceholderText({});
+        requestPreview(text, namePreview, [json, draft, setHint](const XraySubscription::SourcePreview &preview) {
+            if (json->toPlainText() == draft) setHint(preview.entries, preview.single);
+        });
     });
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         QString feedback;
@@ -2680,7 +2767,13 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     dialog.resize(620, 440);
     json->setFocus();
-    return dialog.exec() == QDialog::Accepted;
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    for (auto *preview : {clipboardPreview, namePreview}) {
+        if (!preview) continue;
+        preview->disconnect(&dialog);
+        preview->kill();
+    }
+    return accepted;
 }
 
 bool MainWindow::createProfile() {
@@ -3139,7 +3232,13 @@ void MainWindow::probeValidationCli() {
     });
     QTimer::singleShot(5000, process, [process] { if (process->state() != QProcess::NotRunning) { process->setProperty("probeTimedOut", true); process->kill(); } });
     process->start(executable, {"version"});
+    probeXrayCapabilities();
+}
+
+void MainWindow::probeXrayCapabilities() {
+    const QString executable = validationExecutable_;
     xrayCliExecutable_.clear();
+    xrayCliSourceSyntax_ = false;
     auto *probe = new QProcess(this);
     connect(probe, &QProcess::readyReadStandardError, probe, [probe] { probe->readAllStandardError(); });
     connect(probe, &QProcess::readyReadStandardOutput, probe, [probe] {
@@ -3155,7 +3254,10 @@ void MainWindow::probeValidationCli() {
             const auto output = probe->readAllStandardOutput();
             if (output.size() > 16384) return;
             const auto advertised = QJsonDocument::fromJson(output).object();
-            if (advertised.value("xrayJsonSubscription").toInt() == 1) xrayCliExecutable_ = executable;
+            if (advertised.value("xrayJsonSubscription").toInt() == 1) {
+                xrayCliExecutable_ = executable;
+                xrayCliSourceSyntax_ = advertised.value("xrayJsonSourceSyntax").toInt() == 1;
+            }
             updateConnectionButton();
         });
     QTimer::singleShot(5000, probe, [probe] { if (probe->state() != QProcess::NotRunning) probe->kill(); });
@@ -3281,6 +3383,10 @@ bool MainWindow::xrayValidationSupported() const {
     return !xrayCliExecutable_.isEmpty() && xrayCliExecutable_ == validationExecutable_;
 }
 
+bool MainWindow::xraySourceSyntaxSupported() const {
+    return xrayValidationSupported() && xrayCliSourceSyntax_;
+}
+
 bool MainWindow::xrayConnectionSupported() const {
     return xrayValidationSupported() && capabilities_.value("xrayJsonSubscription").toInt() == 1;
 }
@@ -3288,13 +3394,15 @@ bool MainWindow::xrayConnectionSupported() const {
 void MainWindow::startSubscription(int index) {
     if (!xrayConnectionSupported() || cleanupBlocked_ || (state_ != "disconnected" && state_ != "failed")) return;
     const auto source = subscriptions_.at(index);
-    if (source.selected < 0 || !source.diagnostics.value(source.selected).isEmpty()) return;
+    if (source.selected < 0 || !source.diagnostics.value(source.selected).isEmpty()
+        || (!source.normalized.isEmpty() && !xraySourceSyntaxSupported())) return;
     const quint64 generation = connectionGeneration_;
     auto *process = new QProcess(this);
     validationProcess_ = process;
     operation_ = "validate";
     updateConnectionButton();
-    configureXrayImporter(process, source.payload);
+    configureXrayCommand(process, xraySourceSyntaxSupported() ? source.payload : XraySubscription::coreSource(source.payload),
+        2 * XraySubscription::MaxBytes);
     const auto finished = [this, process, source, index, generation](int code, QProcess::ExitStatus status) {
         if (validationProcess_ != process || generation != connectionGeneration_) return;
         validationProcess_ = nullptr;
@@ -4150,7 +4258,9 @@ void MainWindow::updateConnectionButton() {
     const bool subscriptionSelected = selectedSubscription() >= 0;
     const auto updateSubscriptionButton = [&](QPushButton *button, int index) {
         if (index < 0 || !button) return;
-        const bool supported = xrayConnectionSupported();
+        const bool requiresSourceSyntax = !subscriptions_[index].normalized.isEmpty();
+        const bool supported = xrayConnectionSupported()
+            && (active || !requiresSourceSyntax || xraySourceSyntaxSupported());
         const bool choice = subscriptions_[index].selected >= 0;
         const bool enabled = supported && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
             && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"

@@ -12,6 +12,7 @@
 
 namespace XraySubscription {
 inline constexpr qsizetype MaxBytes = 4 * 1024 * 1024;
+inline constexpr qsizetype MaxPreviewBytes = 6 * MaxBytes + 1024 * 1024;
 
 inline char sourceStart(QByteArrayView bytes) {
     if (bytes.startsWith("\xef\xbb\xbf")) bytes = bytes.sliced(3);
@@ -75,11 +76,16 @@ inline bool usableEntry(const QJsonValue &entry) {
     return proxy;
 }
 
+inline QJsonArray strictProjection(const QByteArray &bytes) {
+    if (bytes.size() > MaxBytes) return {};
+    const auto document = QJsonDocument::fromJson(bytes);
+    return document.isObject() ? QJsonArray{document.object()} : document.array();
+}
+
 inline QJsonArray parse(const QByteArray &bytes, bool mixed = false) {
     if (bytes.size() > MaxBytes
         || (sourceStart(bytes) == '{' && !bytes.startsWith("\xef\xbb\xbf") && bytes.size() > MaxBytes - 2)) return {};
-    const auto document = QJsonDocument::fromJson(bytes);
-    const auto entries = document.isObject() ? QJsonArray{document.object()} : document.array();
+    const auto entries = strictProjection(bytes);
     if (mixed) return entries;
     for (const auto &entry : entries)
         if (usableEntry(entry)) return entries;
@@ -90,6 +96,35 @@ inline QString diagnosticCode(const QString &code) {
     static const QSet<QString> allowed{"entry_invalid", "duplicate_key", "unsupported_xray_feature",
         "unresolved_outbound_tag", "missing_geodata"};
     return allowed.contains(code) ? code : QStringLiteral("entry_invalid");
+}
+
+struct SourcePreview {
+    QByteArray normalized;
+    QJsonArray entries;
+    QJsonArray results;
+    bool single = false;
+};
+
+inline SourcePreview sourcePreview(const QByteArray &output) {
+    if (output.size() > MaxPreviewBytes) return {};
+    const auto root = QJsonDocument::fromJson(output).object();
+    const auto shape = root.value("sourceShape").toString();
+    if (root.value("version").toInt() != 1 || root.contains("error")
+        || (shape != "object" && shape != "array") || !root.value("normalized").isString()
+        || !root.value("entries").isArray()) return {};
+    const auto normalized = root.value("normalized").toString().toUtf8();
+    if (sourceStart(normalized) != (shape == "object" ? '{' : '[')) return {};
+    const auto entries = strictProjection(normalized);
+    const auto results = root.value("entries").toArray();
+    if (entries.isEmpty() || entries.size() > 256 || results.size() != entries.size()) return {};
+    for (int index = 0; index < results.size(); ++index) {
+        const auto result = results.at(index).toObject();
+        if (result.value("index").toInt(-1) != index || result.contains("record")
+            || (result.contains("label") && !result.value("label").isString())
+            || (result.contains("diagnostic") && !result.value("diagnostic").toObject().value("code").isString()))
+            return {};
+    }
+    return {normalized, entries, results, shape == "object"};
 }
 
 inline QJsonArray importedEntries(const QByteArray &output, int count) {
@@ -126,12 +161,16 @@ inline int uniqueMatch(const QJsonArray &entries, const QJsonValue &selected) {
     return match;
 }
 
-inline QJsonArray readFile(const QString &path, QByteArray *payload = nullptr, bool mixed = false) {
+inline QByteArray readSourceFile(const QString &path) {
     if (!QFileInfo(path).isFile()) return {};
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return {};
     const auto bytes = file.read(MaxBytes + 1);
-    if (file.error() != QFileDevice::NoError) return {};
+    return file.error() == QFileDevice::NoError && bytes.size() <= MaxBytes ? bytes : QByteArray{};
+}
+
+inline QJsonArray readFile(const QString &path, QByteArray *payload = nullptr, bool mixed = false) {
+    const auto bytes = readSourceFile(path);
     const auto entries = parse(bytes, mixed);
     if (payload && !entries.isEmpty()) *payload = bytes;
     return entries;

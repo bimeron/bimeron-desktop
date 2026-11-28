@@ -417,9 +417,12 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                 const auto source = value.toObject();
                 const auto payload = QByteArray::fromBase64(source.value("payload").toString().toLatin1(),
                     QByteArray::AbortOnBase64DecodingErrors);
+                const auto normalized = source.value("normalized").toString().toUtf8();
+                const auto &projection = normalized.isEmpty() ? payload : normalized;
                 Subscription item{source.value("name").toString(), source.value("location").toString(),
-                    source.value("remote").toBool(), XraySubscription::parse(payload, true),
-                    source.value("selected").toInt(-2), payload, XraySubscription::sourceStart(payload) == '{'};
+                    source.value("remote").toBool(), XraySubscription::strictProjection(projection),
+                    source.value("selected").toInt(-2), payload, XraySubscription::sourceStart(projection) == '{',
+                    {}, normalized};
                 const auto diagnostics = source.value("diagnostics").toArray();
                 if (diagnostics.size() == item.entries.size()) {
                     for (const auto &value : diagnostics) {
@@ -429,7 +432,7 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                 }
                 if (item.name.isEmpty() || !source.value("location").isString()
                     || (item.remote && item.location.isEmpty()) || !source.value("remote").isBool()
-                    || item.entries.isEmpty()
+                    || payload.isEmpty() || payload.size() > XraySubscription::MaxBytes || item.entries.isEmpty()
                     || item.selected < -1 || item.selected >= item.entries.size() || (item.single && item.selected != 0)) {
                     if (error) *error = QObject::tr("Could not read saved subscription sources.");
                     return {};
@@ -477,10 +480,13 @@ bool ProfileStore::saveSubscriptions(const QList<Subscription> &sources, QString
         return false;
     }
     QJsonArray array;
-    for (const auto &source : sources)
-        array.append(QJsonObject{{"name", source.name}, {"location", source.location}, {"remote", source.remote},
+    for (const auto &source : sources) {
+        QJsonObject item{{"name", source.name}, {"location", source.location}, {"remote", source.remote},
             {"payload", QString::fromLatin1(source.payload.toBase64())}, {"selected", source.selected},
-            {"diagnostics", QJsonArray::fromStringList(source.diagnostics)}});
+            {"diagnostics", QJsonArray::fromStringList(source.diagnostics)}};
+        if (!source.normalized.isEmpty()) item.insert("normalized", QString::fromUtf8(source.normalized));
+        array.append(item);
+    }
     const auto data = QJsonDocument(QJsonObject{{"version", 1}, {"sources", array}}).toJson(QJsonDocument::Compact);
     if (!writeConfig(subscriptionsIndex_, data, error)) return false;
     subscriptionsRevision_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);

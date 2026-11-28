@@ -73,8 +73,10 @@ private:
     int selectedSubscription() const;
     bool xrayConnectionSupported() const;
     bool xrayValidationSupported() const;
+    bool xraySourceSyntaxSupported() const;
     QJsonArray coreSubscriptionEntries(const QByteArray &payload, int entries) const;
-    bool validateSubscription(const QByteArray &payload, const QJsonArray &entries, QStringList &diagnostics, QString &error) const;
+    bool validateSubscription(Subscription &source, QString &error) const;
+    QByteArray coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const;
     void startSubscription(int index);
     void populateAutoConnectSelector();
     void chooseAutoConnect(int index);
@@ -145,6 +147,7 @@ private:
     void completeSynchronization();
     void refreshCoreAfterUpdate();
     void probeValidationCli();
+    void probeXrayCapabilities();
     void updateCoreIdentity();
     void requestShutdown();
     void saveDiagnostics();
@@ -363,6 +366,7 @@ private:
     bool daemonSessionGuards_ = false;
     bool startReadyXray_ = false;
     QString xrayCliExecutable_;
+    bool xrayCliSourceSyntax_ = false;
     QMap<QString, QString> startSharedPaths_;
     bool startUsesGeoData_ = false;
     quint64 connectionGeneration_ = 0;

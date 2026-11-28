@@ -21,6 +21,7 @@ struct Subscription {
     QByteArray payload;
     bool single = false;
     QStringList diagnostics;
+    QByteArray normalized;
 };
 
 struct ProfileConnectionInfo {
