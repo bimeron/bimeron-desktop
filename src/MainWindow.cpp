@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "XraySubscription.h"
 #include "ProfileFlag.h"
 #include "RepairBootstrap.h"
@@ -852,6 +853,7 @@ QWidget *MainWindow::profilesPage() {
     nestedButtons->setContentsMargins(0, 0, 0, 0);
     auto *back = new QPushButton(tr("Back"));
     auto *subscriptionConnect = new ConnectionButton(tr("Connect"));
+    subscriptionConnectButton_ = subscriptionConnect;
     subscriptionConnect->setObjectName("subscriptionConnectButton");
     subscriptionConnect->setProperty("mode", "connect");
     subscriptionConnect->setToolTip(tr("This build lacks the Core interface required to connect Xray JSON profiles."));
@@ -882,6 +884,7 @@ QWidget *MainWindow::profilesPage() {
             const QSignalBlocker blocker(subscriptionList_);
             subscriptionList_->setCurrentRow(previous, QItemSelectionModel::ClearAndSelect);
         }
+        updateConnectionButton();
     };
     connect(subscriptionList_, &QListWidget::itemClicked, this, rememberSubscriptionEntry);
     connect(subscriptionList_, &QListWidget::itemSelectionChanged, this, [this, rememberSubscriptionEntry] {
@@ -1826,9 +1829,9 @@ void MainWindow::editProfile(int row) {
 }
 
 namespace {
-QJsonArray readSubscription(QWidget *parent, const QString &location, bool remote, QByteArray *payload, QString *error) {
+QJsonArray readSubscription(QWidget *parent, const QString &location, bool remote, bool mixed, QByteArray *payload, QString *error) {
     if (!remote) {
-        const auto entries = XraySubscription::readFile(location, payload);
+        const auto entries = XraySubscription::readFile(location, payload, mixed);
         if (entries.isEmpty())
             *error = QObject::tr("Could not read a nonempty Xray JSON array from the file (limit: 4 MiB).");
         return entries;
@@ -1905,7 +1908,7 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
     else if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
         *error = QObject::tr("Could not download the subscription over HTTPS.");
     else {
-        const auto entries = XraySubscription::parse(data);
+        const auto entries = XraySubscription::parse(data, mixed);
         if (!entries.isEmpty()) {
             *payload = data;
             return entries;
@@ -1916,15 +1919,52 @@ QJsonArray readSubscription(QWidget *parent, const QString &location, bool remot
 }
 }
 
+namespace {
+void configureXrayImporter(QProcess *process, const QByteArray &payload) {
+    QObject::connect(process, &QProcess::started, process, [process, payload] {
+        if (process->write(payload) != payload.size()) process->kill();
+        process->closeWriteChannel();
+    });
+    QObject::connect(process, &QProcess::readyReadStandardError, process, [process] { process->readAllStandardError(); });
+    QObject::connect(process, &QProcess::readyReadStandardOutput, process, [process] {
+        if (process->bytesAvailable() > 2 * XraySubscription::MaxBytes) process->kill();
+    });
+}
+}
+
+bool MainWindow::checkSubscription(const QByteArray &payload, int entries) const {
+    if (!xrayConnectionSupported()) return false;
+    QProcess process;
+    configureXrayImporter(&process, payload);
+    process.start(validationExecutable_, {"subscription", "import"});
+    if (!process.waitForFinished(5000)) {
+        process.kill();
+        process.waitForFinished(1000);
+        return false;
+    }
+    const auto output = process.readAllStandardOutput();
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
+        || output.size() > 2 * XraySubscription::MaxBytes) return false;
+    const auto imported = XraySubscription::importedEntries(output, entries);
+    return std::any_of(imported.begin(), imported.end(), [](const QJsonValue &entry) {
+        return entry.toObject().contains("record");
+    });
+}
+
 bool MainWindow::importSubscription(const QString &location, bool remote, QString group) {
     if (subscriptionBusy_ || openSubscription_ >= 0) return false;
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
     QString error;
     QByteArray payload;
-    const auto entries = readSubscription(this, location, remote, &payload, &error);
+    const bool mixed = xrayConnectionSupported();
+    const auto entries = readSubscription(this, location, remote, mixed, &payload, &error);
     if (entries.isEmpty()) {
         if (!error.isEmpty()) QMessageBox::warning(this, title, error);
+        return false;
+    }
+    if (mixed && !checkSubscription(payload, entries.size())) {
+        QMessageBox::warning(this, title, tr("Core found no usable Xray JSON profiles."));
         return false;
     }
     group = group.simplified().left(256);
@@ -2009,6 +2049,7 @@ void MainWindow::openSubscription(int index) {
     profileActions_->setCurrentIndex(1);
     subscriptionList_->setFocus();
     subscriptionList_->setCurrentRow(source.selected, QItemSelectionModel::ClearAndSelect);
+    updateConnectionButton();
 }
 
 void MainWindow::closeSubscription() {
@@ -2039,9 +2080,14 @@ void MainWindow::refreshSubscription(int index) {
     const auto &source = subscriptions_[index];
     QString error;
     QByteArray payload;
-    const auto entries = readSubscription(this, source.location, source.remote, &payload, &error);
+    const bool mixed = xrayConnectionSupported();
+    const auto entries = readSubscription(this, source.location, source.remote, mixed, &payload, &error);
     if (entries.isEmpty()) {
         if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+        return;
+    }
+    if (mixed && !checkSubscription(payload, entries.size())) {
+        QMessageBox::warning(this, tr("Refresh subscription"), tr("Core found no usable Xray JSON profiles."));
         return;
     }
     const int selected = source.selected < 0 ? -1 : XraySubscription::uniqueMatch(entries, source.entries.at(source.selected));
@@ -2904,6 +2950,29 @@ void MainWindow::probeValidationCli() {
     });
     QTimer::singleShot(5000, process, [process] { if (process->state() != QProcess::NotRunning) { process->setProperty("probeTimedOut", true); process->kill(); } });
     process->start(executable, {"version"});
+#ifdef Q_OS_LINUX
+    xrayCliExecutable_.clear();
+    auto *probe = new QProcess(this);
+    connect(probe, &QProcess::readyReadStandardError, probe, [probe] { probe->readAllStandardError(); });
+    connect(probe, &QProcess::readyReadStandardOutput, probe, [probe] {
+        if (probe->bytesAvailable() > 16384) probe->kill();
+    });
+    connect(probe, &QProcess::errorOccurred, probe, [probe](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) probe->deleteLater();
+    });
+    connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this, probe, executable](int code, QProcess::ExitStatus status) {
+            probe->deleteLater();
+            if (validationExecutable_ != executable || status != QProcess::NormalExit || code != 0) return;
+            const auto output = probe->readAllStandardOutput();
+            if (output.size() > 16384) return;
+            const auto advertised = QJsonDocument::fromJson(output).object();
+            if (advertised.value("xrayJsonSubscription").toInt() == 1) xrayCliExecutable_ = executable;
+            updateConnectionButton();
+        });
+    QTimer::singleShot(5000, probe, [probe] { if (probe->state() != QProcess::NotRunning) probe->kill(); });
+    probe->start(executable, {"capabilities"});
+#endif
 }
 
 void MainWindow::updateCoreIdentity() {
@@ -3021,8 +3090,71 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
     if (quitRequested_) { quitRequested_ = false; if (tray_) tray_->show(); showWindow(); }
 }
 
+bool MainWindow::xrayConnectionSupported() const {
+#ifdef Q_OS_LINUX
+    return !xrayCliExecutable_.isEmpty() && xrayCliExecutable_ == validationExecutable_
+        && capabilities_.value("xrayJsonSubscription").toInt() == 1;
+#else
+    return false;
+#endif
+}
+
+void MainWindow::startSubscription(int index) {
+    if (!xrayConnectionSupported() || cleanupBlocked_ || (state_ != "disconnected" && state_ != "failed")) return;
+    const auto source = subscriptions_.at(index);
+    if (source.selected < 0) return;
+    const quint64 generation = connectionGeneration_;
+    auto *process = new QProcess(this);
+    validationProcess_ = process;
+    operation_ = "validate";
+    updateConnectionButton();
+    configureXrayImporter(process, source.payload);
+    const auto finished = [this, process, source, index, generation](int code, QProcess::ExitStatus status) {
+        if (validationProcess_ != process || generation != connectionGeneration_) return;
+        validationProcess_ = nullptr;
+        process->deleteLater();
+        operation_.clear();
+        const auto output = process->readAllStandardOutput();
+        const auto entry = code == 0 && status == QProcess::NormalExit && output.size() <= 2 * XraySubscription::MaxBytes
+            ? XraySubscription::importedEntry(output, source.entries.size(), source.selected) : QJsonObject{};
+        if (entry.isEmpty() || !entry.contains("record")) {
+            const auto reason = entry.value("diagnostic").toObject().value("code").toString();
+            static const QSet<QString> codes{"entry_invalid", "duplicate_key", "unsupported_xray_feature",
+                "unresolved_outbound_tag", "missing_geodata"};
+            const QString detail = codes.contains(reason) ? tr("Core rejected the selected Xray JSON profile (%1).").arg(reason)
+                : tr("Core could not import the selected Xray JSON profile.");
+            appendLog(detail);
+            connectionLabel_->setText(detail);
+        } else if (index < subscriptions_.size() && subscriptions_[index].payload == source.payload
+                   && subscriptions_[index].selected == source.selected && xrayConnectionSupported()
+                   && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
+                   && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
+            QString error;
+            startReadyPath_ = store_.writeSubscriptionRecord(entry.value("record").toObject(), &error);
+            if (startReadyPath_.isEmpty()) {
+                appendLog(error);
+                connectionLabel_->setText(tr("Could not save the private Xray JSON record."));
+            } else {
+                startReadyXray_ = true;
+                startUsesGeoData_ = false;
+                operation_ = "start";
+            }
+        }
+        updateConnectionButton();
+        poll();
+    };
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, finished);
+    connect(process, &QProcess::errorOccurred, this, [finished](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finished(-1, QProcess::CrashExit);
+    });
+    QTimer::singleShot(20000, process, [process] { if (process->state() != QProcess::NotRunning) process->kill(); });
+    process->start(validationExecutable_, {"subscription", "import"});
+}
+
 void MainWindow::toggleConnection() {
-    if (selectedSubscription() >= 0) return; // Subscription activation requires the Core contract.
+    const int source = openSubscription_ >= 0 && sender() == subscriptionConnectButton_
+        ? openSubscription_ : selectedSubscription();
+    if (source >= 0 && !xrayConnectionSupported()) return;
     if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty() || nativeSession_) return;
     const int row = profileList_->currentItem() && profileList_->currentItem()->isSelected()
         && profileList_->currentRow() < profiles_.size() ? profileList_->currentRow() : -1;
@@ -3040,6 +3172,8 @@ void MainWindow::toggleConnection() {
         stopRequested_ = true;
         updateConnectionButton();
         poll();
+    } else if (source >= 0) {
+        startSubscription(source);
     } else if (row >= 0 && !cleanupBlocked_) {
         startProfile(row);
     }
@@ -3192,6 +3326,7 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
                     startReadyPath_ = path;
                     startWireGuardData_ = wireGuardFile ? wireGuardData : QByteArray();
                     startReadyResume_ = resume;
+                    startReadyXray_ = false;
                     startUsesGeoData_ = geoValidation; startSharedPaths_ = sharedPaths;
                     operation_ = "start";
                     break;
@@ -3274,6 +3409,8 @@ void MainWindow::poll() {
         startReadyPath_.clear();
         QJsonObject resume;
         resume.swap(startReadyResume_);
+        const bool xray = startReadyXray_;
+        startReadyXray_ = false;
         QFile file(path);
         const QString profileText = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(64 * 1024 + 1)) : QString();
         const auto info = ProfileStore::connectionInfo(profileText);
@@ -3285,13 +3422,14 @@ void MainWindow::poll() {
             && sameKey
             && (!startUsesGeoData_ || startSharedPaths_ == GeoDataSelection::instance()->paths())
             && (state_ == "disconnected" || state_ == "failed")
-            && QFileInfo::exists(path) && info.backend == ProfileConnectionInfo::Backend::Packet && info.connectable) {
+            && QFileInfo::exists(path) && (xray ? xrayConnectionSupported()
+                : info.backend == ProfileConnectionInfo::Backend::Packet && info.connectable)) {
             if (!QSettings().value("logs/keepPrevious", true).toBool()) log_->clear();
             // With the kill switch, start returns after protection is installed and a
             // handover waits for the previous cleanup; Core recommends 2 minutes.
             if (resume.isEmpty()) {
                 QJsonObject request{{"config", path}};
-                if (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty())
+                if (xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
                     request.insert("instance", instance_);
                 core_.request("start", request, 120000);
             } else {
@@ -3824,15 +3962,30 @@ void MainWindow::updateConnectionButton() {
     if (retryNowButton_)
         retryNowButton_->setEnabled(helloReady_ && !statusNeeded_ && !controlBlocked() && operation_.isEmpty() && !retryNowRequested_);
     const bool subscriptionSelected = selectedSubscription() >= 0;
-    if (subscriptionSelected) {
-        connectButton_->setText(tr("Connect"));
-        connectButton_->setToolTip(tr("This build lacks the Core interface required to connect Xray JSON profiles."));
-    }
-    connectButton_->parentWidget()->setToolTip(subscriptionSelected ? connectButton_->toolTip() : QString());
-    connectButton_->setAttribute(Qt::WA_TransparentForMouseEvents, subscriptionSelected);
+    const auto updateSubscriptionButton = [&](QPushButton *button, int index) {
+        if (index < 0 || !button) return;
+        const bool supported = xrayConnectionSupported();
+        const bool choice = subscriptions_[index].selected >= 0;
+        const bool enabled = supported && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
+            && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
+            && (active || (choice && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")));
+        const bool warnDisconnect = supported && active && reconnectView_.disconnectVpn;
+        const QString hint = !supported ? tr("This build lacks the Core interface required to connect Xray JSON profiles.")
+            : !active && !choice ? tr("Choose a profile before connecting again.")
+            : warnDisconnect ? tr("Internet will work without VPN protection.") : QString();
+        button->setText(warnDisconnect ? tr("Disconnect VPN") : supported && active ? tr("Disconnect") : tr("Connect"));
+        button->setToolTip(hint);
+        button->parentWidget()->setToolTip(enabled ? QString{} : hint);
+        button->setAttribute(Qt::WA_TransparentForMouseEvents, !enabled && !hint.isEmpty());
+        button->setEnabled(enabled);
+    };
+    connectButton_->parentWidget()->setToolTip({});
+    connectButton_->setAttribute(Qt::WA_TransparentForMouseEvents, false);
     connectButton_->setEnabled(!subscriptionSelected && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
         && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
         && ((active && !switchProfile) || (selected && canActivateProfile(row))));
+    updateSubscriptionButton(connectButton_, selectedSubscription());
+    updateSubscriptionButton(subscriptionConnectButton_, openSubscription_);
     if (trayMenu_) {
         for (auto *action : trayMenu_->actions())
             if (action->data().isValid()) action->setEnabled(canActivateProfile(action->data().toInt()));

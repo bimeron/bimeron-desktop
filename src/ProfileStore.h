@@ -40,6 +40,7 @@ public:
     QList<Profile> load(QString *error = nullptr) const;
     bool save(const QList<Profile> &profiles, QString *error = nullptr) const;
     QList<Subscription> loadSubscriptions(QString *error = nullptr);
+    QString writeSubscriptionRecord(const QJsonObject &record, QString *error) const;
     bool saveSubscriptions(const QList<Subscription> &sources, QString *error = nullptr);
     static bool normalizeImport(QByteArray &data);
     QString importConfig(const QString &source, QString *error = nullptr) const;

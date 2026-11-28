@@ -69,6 +69,9 @@ private:
     void rebuildSubscriptionRows();
     void updateProfileActions();
     int selectedSubscription() const;
+    bool xrayConnectionSupported() const;
+    bool checkSubscription(const QByteArray &payload, int entries) const;
+    void startSubscription(int index);
     void populateAutoConnectSelector();
     void chooseAutoConnect(int index);
     ProfileConnectionInfo profileInfo(int row) const;
@@ -291,6 +294,7 @@ private:
     QComboBox *autoConnectProfile_ = nullptr;
     QLabel *autoConnectHint_ = nullptr;
     QPushButton *connectButton_ = nullptr;
+    QPushButton *subscriptionConnectButton_ = nullptr;
     QPushButton *removeProfileButton_ = nullptr;
     QToolButton *profileGear_ = nullptr;
     QToolButton *sourceRefresh_ = nullptr;
@@ -352,6 +356,8 @@ private:
     QString startReadyPath_;
     QByteArray startWireGuardData_;
     bool daemonSessionGuards_ = false;
+    bool startReadyXray_ = false;
+    QString xrayCliExecutable_;
     QMap<QString, QString> startSharedPaths_;
     bool startUsesGeoData_ = false;
     quint64 connectionGeneration_ = 0;

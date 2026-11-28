@@ -2419,6 +2419,13 @@ static void xraySubscriptionImport() {
     require(XraySubscription::uniqueMatch(QJsonArray{different, entry}, entry) == 1);
     require(XraySubscription::uniqueMatch(QJsonArray{different}, entry) == -1);
     require(XraySubscription::uniqueMatch(expected, entry) == -1);
+    const QByteArray mixed = R"({"version":1,"entries":[{"index":0,"record":{"version":1,"kind":"XRAY_JSON","config":{}}},{"index":1,"diagnostic":{"code":"entry_invalid"}}]})";
+    require(XraySubscription::importedEntry(mixed, 2, 0).contains("record"));
+    require(XraySubscription::importedEntry(mixed, 2, 1).contains("diagnostic"));
+    require(XraySubscription::importedEntry(mixed, 1, 0).isEmpty());
+    auto misordered = mixed;
+    misordered.replace("\"index\":0", "\"index\":1");
+    require(XraySubscription::importedEntry(misordered, 2, 0).isEmpty());
     for (const QByteArray &invalid : {QByteArray("[]"), QByteArray("{}"), QByteArray("[{\"outbounds\":[{}]}]"),
                                     QByteArray("[null]"), QByteArray("[")})
         require(XraySubscription::parse(invalid).isEmpty());

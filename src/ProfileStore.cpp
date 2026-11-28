@@ -418,10 +418,10 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                 const auto payload = QByteArray::fromBase64(source.value("payload").toString().toLatin1(),
                     QByteArray::AbortOnBase64DecodingErrors);
                 Subscription item{source.value("name").toString(), source.value("location").toString(),
-                    source.value("remote").toBool(), XraySubscription::parse(payload),
+                    source.value("remote").toBool(), XraySubscription::parse(payload, true),
                     source.value("selected").toInt(-2), payload};
                 if (item.name.isEmpty() || item.location.isEmpty() || !source.value("remote").isBool()
-                    || !XraySubscription::validEntries(item.entries)
+                    || item.entries.isEmpty()
                     || item.selected < -1 || item.selected >= item.entries.size()) {
                     if (error) *error = QObject::tr("Could not read saved subscription sources.");
                     return {};
@@ -434,6 +434,13 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
     }
     if (error) *error = QObject::tr("Could not read saved subscription sources.");
     return {};
+}
+
+QString ProfileStore::writeSubscriptionRecord(const QJsonObject &record, QString *error) const {
+    const auto data = QJsonDocument(record).toJson(QJsonDocument::Compact);
+    const auto digest = QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex();
+    const auto path = QDir(root_).absoluteFilePath("xray-" + QString::fromLatin1(digest) + ".json");
+    return writeConfig(path, data, error) ? path : QString{};
 }
 
 bool ProfileStore::saveSubscriptions(const QList<Subscription> &sources, QString *error) {

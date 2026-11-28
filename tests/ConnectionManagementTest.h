@@ -1,6 +1,7 @@
 #pragma once
 #include "GeoSitePicker.h"
 #include "ProfileFlag.h"
+#include "XraySubscription.h"
 
 #include <QListWidget>
 #include <QCheckBox>
@@ -184,6 +185,31 @@ struct ConnectionManagementTest {
         });
         window.addProfile();
         require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
+    }
+
+    static void xrayLinuxCandidate() {
+        QTemporaryDir root;
+        require(root.isValid(), "isolated candidate fixture directory");
+        MainWindow window;
+        window.startupPreparationPending_ = false;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        require(waitFor([&] { return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported(); }, 12000),
+            "real Linux candidate advertises CLI and daemon v1");
+        const QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
+        const auto entries = XraySubscription::parse(payload, true);
+        require(entries.size() == 2 && window.checkSubscription(payload, 2)
+            && !window.checkSubscription("[null]", 1), "real importer accepts mixed and rejects all-unusable sources");
+        window.subscriptions_.append({"Candidate", root.filePath("fixture.json"), false, entries, 0, payload});
+        window.rebuildSubscriptionRows();
+        window.profileList_->setCurrentRow(window.profiles_.size(), QItemSelectionModel::ClearAndSelect);
+        require(window.connectButton_->isEnabled(), "Linux candidate source can connect");
+        window.connectButton_->click();
+        require(waitFor([&] { return window.sessionActive_ && !window.statusNeeded_ && window.operation_.isEmpty(); }, 20000),
+            "Desktop staged a record and real Core started the session");
+        window.connectButton_->click();
+        require(waitFor([&] { return window.cleanDisconnected() && window.operation_.isEmpty(); }, 20000),
+            "Desktop stopped and real Core reported clean disconnection");
     }
 
     static void xrayManagedHttps() {

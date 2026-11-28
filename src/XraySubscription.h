@@ -24,10 +24,34 @@ inline bool validEntries(const QJsonArray &entries) {
     return true;
 }
 
-inline QJsonArray parse(const QByteArray &bytes) {
+inline QJsonArray parse(const QByteArray &bytes, bool mixed = false) {
     if (bytes.size() > MaxBytes) return {};
     const auto entries = QJsonDocument::fromJson(bytes).array();
-    return validEntries(entries) ? entries : QJsonArray{};
+    return mixed || validEntries(entries) ? entries : QJsonArray{};
+}
+
+inline QJsonArray importedEntries(const QByteArray &output, int count) {
+    const auto root = QJsonDocument::fromJson(output).object();
+    const auto entries = root.value("entries").toArray();
+    if (root.value("version").toInt() != 1 || root.contains("error")
+        || entries.size() != count || count <= 0) return {};
+    for (int row = 0; row < entries.size(); ++row) {
+        const auto entry = entries.at(row).toObject();
+        const bool runnable = entry.contains("record");
+        if (entry.value("index").toInt(-1) != row || runnable == entry.contains("diagnostic")) return {};
+        if (runnable) {
+            const auto record = entry.value("record").toObject();
+            if (record.value("version").toInt() != 1 || record.value("kind").toString() != "XRAY_JSON"
+                || !record.value("config").isObject()) return {};
+        } else if (entry.value("diagnostic").toObject().value("code").toString().isEmpty()) return {};
+    }
+    return entries;
+}
+
+inline QJsonObject importedEntry(const QByteArray &output, int count, int selected) {
+    if (selected < 0 || selected >= count) return {};
+    const auto entries = importedEntries(output, count);
+    return entries.isEmpty() ? QJsonObject{} : entries.at(selected).toObject();
 }
 
 inline int uniqueMatch(const QJsonArray &entries, const QJsonValue &selected) {
@@ -40,13 +64,13 @@ inline int uniqueMatch(const QJsonArray &entries, const QJsonValue &selected) {
     return match;
 }
 
-inline QJsonArray readFile(const QString &path, QByteArray *payload = nullptr) {
+inline QJsonArray readFile(const QString &path, QByteArray *payload = nullptr, bool mixed = false) {
     if (!QFileInfo(path).isFile()) return {};
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return {};
     const auto bytes = file.read(MaxBytes + 1);
     if (file.error() != QFileDevice::NoError) return {};
-    const auto entries = parse(bytes);
+    const auto entries = parse(bytes, mixed);
     if (payload && !entries.isEmpty()) *payload = bytes;
     return entries;
 }

@@ -630,6 +630,10 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::geoDataReconnect();
         return 0;
     }
+    if (app.arguments().contains("--xray-linux-candidate")) {
+        ConnectionManagementTest::xrayLinuxCandidate();
+        return 0;
+    }
     if (app.arguments().contains("--repair-quit-ownership")) {
         ConnectionManagementTest::repairQuitOwnership();
         return 0;
