@@ -267,6 +267,7 @@ private:
     bool subscriptionBusy_ = false;
     QListWidget *profileList_ = nullptr;
     QListWidget *subscriptionList_ = nullptr;
+    QLabel *subscriptionHeader_ = nullptr;
     QStackedWidget *profileLists_ = nullptr;
     QStackedWidget *profileActions_ = nullptr;
     QLabel *connectionLabel_ = nullptr;

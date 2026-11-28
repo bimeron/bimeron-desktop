@@ -182,12 +182,18 @@ QPoint profileActionPosition(const QRect &row, const QToolButton *button) {
 
 class ProfileRowDelegate final : public QStyledItemDelegate {
 public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    explicit ProfileRowDelegate(QListWidget *list, QList<QToolButton *> actions = {})
+        : QStyledItemDelegate(list), actions_(std::move(actions)) {}
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         const bool unknown = index.data(Qt::UserRole + 1).toBool();
         const auto flag = index.data(ProfileFlagRole).value<QIcon>();
         const auto selectedFlag = index.data(SelectedProfileFlagRole).value<QIcon>();
-        if (!unknown && flag.isNull() && selectedFlag.isNull()) {
+        int right = option.rect.right();
+        for (const auto *action : actions_) {
+            if (action->isVisible() && action->geometry().intersects(option.rect))
+                right = qMin(right, action->geometry().left() - 7);
+        }
+        if (right == option.rect.right() && !unknown && flag.isNull() && selectedFlag.isNull()) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
@@ -199,11 +205,13 @@ public:
         const QString detail = text.section('\n', 1, 1);
         const QWidget *widget = row.widget;
         const QStyle *style = widget ? widget->style() : QApplication::style();
-        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        textRect.setRight(qMin(textRect.right(), right));
         row.text.clear();
         style->drawControl(QStyle::CE_ItemViewItem, &row, painter, widget);
+        if (textRect.isEmpty()) return;
         painter->save();
-        painter->setClipRect(row.rect);
+        painter->setClipRect(textRect, Qt::IntersectClip);
         painter->setFont(row.font);
         painter->setPen(row.palette.color(QPalette::Text));
         const QFontMetrics metrics(row.font);
@@ -212,7 +220,8 @@ public:
                 icon.paint(painter, QRect(rect.left(), rect.center().y() - 5, 16, 11));
                 rect.adjust(20, 0, 0, 0);
             }
-            painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
+            if (rect.width() > 0)
+                painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
         };
         drawLine(textRect.adjusted(0, 2, 0, -textRect.height() / 2), name, flag);
         if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
@@ -220,6 +229,9 @@ public:
             unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
         painter->restore();
     }
+
+private:
+    const QList<QToolButton *> actions_;
 };
 
 QString themedStyle(QString style) {
@@ -350,7 +362,30 @@ protected:
     }
 };
 
-#ifdef Q_OS_WIN
+class SubscriptionHeader final : public QLabel {
+public:
+    SubscriptionHeader() {
+        setObjectName("subscriptionHeader");
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setAttribute(Qt::WA_StyledBackground);
+        setStyleSheet(themedStyle(
+            "QLabel { font-weight: 600; color: #152238; background: #edf5ff; "
+            "border-bottom: 1px solid #dce5ef; border-top-left-radius: 6px; border-top-right-radius: 6px; }"));
+    }
+
+    QSize sizeHint() const override { return {0, fontMetrics().height() + 12}; }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setPen(palette().color(QPalette::WindowText));
+        const auto area = rect().adjusted(12, 0, -12, -1);
+        painter.drawText(area, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+            fontMetrics().elidedText(text(), Qt::ElideRight, area.width()));
+    }
+};
+
 class ProfileListOutline final : public QWidget {
 public:
     ProfileListOutline(QWidget *parent, QListWidget *list) : QWidget(parent), list_(list) {
@@ -399,9 +434,11 @@ private:
 
 class ProfileListFrame final : public QWidget {
 public:
-    explicit ProfileListFrame(QListWidget *list) : list_(list) {
+    explicit ProfileListFrame(QListWidget *list, QWidget *header = nullptr) : list_(list) {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(1, 1, 1, 1);
+        layout->setSpacing(0);
+        if (header) layout->addWidget(header);
         layout->addWidget(list_);
         outline_ = new ProfileListOutline(this, list_);
         list_->installEventFilter(this);
@@ -425,7 +462,6 @@ private:
     QListWidget *list_;
     ProfileListOutline *outline_;
 };
-#endif
 
 QString coreExecutablePath() {
 #ifdef Q_OS_WIN
@@ -762,7 +798,6 @@ QWidget *MainWindow::profilesPage() {
     sessionStatsLabel_->setVisible(QSettings().value("app/showDetailedStats", false).toBool());
     layout->addWidget(sessionStatsLabel_);
     profileList_ = new QListWidget;
-    profileList_->setItemDelegate(new ProfileRowDelegate(profileList_));
 #ifdef Q_OS_WIN
     profileList_->setStyleSheet(QStringLiteral("QListWidget { padding: 1px; border: 0; border-radius: 0; }"));
 #else
@@ -776,6 +811,7 @@ QWidget *MainWindow::profilesPage() {
     sourceRefresh_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/refresh.xpm"), tr("Refresh"));
     sourceOpen_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/open-list.xpm"), tr("Open list"));
     for (auto *action : {profileGear_, sourceRefresh_, sourceOpen_}) action->hide();
+    profileList_->setItemDelegate(new ProfileRowDelegate(profileList_, {profileGear_, sourceRefresh_, sourceOpen_}));
     connect(profileGear_, &QToolButton::clicked, this, [this] { editProfile(profileList_->currentRow()); });
     connect(sourceRefresh_, &QToolButton::clicked, this, [this] { refreshSubscription(selectedSubscription()); });
     connect(sourceOpen_, &QToolButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
@@ -814,16 +850,16 @@ QWidget *MainWindow::profilesPage() {
     }
     subscriptionList_ = new QListWidget;
     subscriptionList_->setItemDelegate(new ProfileRowDelegate(subscriptionList_));
-    subscriptionList_->setStyleSheet(profileList_->styleSheet());
+    subscriptionList_->setStyleSheet(QStringLiteral("QListWidget { padding: 1px; border: 0; border-radius: 0; }"));
     subscriptionList_->setIconSize(profileList_->iconSize());
     profileLists_ = new QStackedWidget;
 #ifdef Q_OS_WIN
     profileLists_->addWidget(new ProfileListFrame(profileList_));
-    profileLists_->addWidget(new ProfileListFrame(subscriptionList_));
 #else
     profileLists_->addWidget(profileList_);
-    profileLists_->addWidget(subscriptionList_);
 #endif
+    subscriptionHeader_ = new SubscriptionHeader;
+    profileLists_->addWidget(new ProfileListFrame(subscriptionList_, subscriptionHeader_));
     layout->addWidget(profileLists_, 1);
     auto *normalActions = new QWidget;
     auto *buttons = new QHBoxLayout(normalActions);
@@ -2018,8 +2054,9 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
     sources.append({name, location, remote, entries, single ? 0 : -1, payload, single, diagnostics});
     if (!saveSubscriptions(std::move(sources), feedback)) return false;
     rebuildSubscriptionRows();
-    if (single) profileList_->setCurrentRow(profileList_->count() - 1, QItemSelectionModel::ClearAndSelect);
-    else openSubscription(subscriptions_.size() - 1);
+    profileList_->setCurrentRow(profileList_->count() - 1, QItemSelectionModel::ClearAndSelect);
+    profileList_->scrollToItem(profileList_->currentItem());
+    profileList_->setFocus();
     return true;
 }
 
@@ -2045,6 +2082,7 @@ void MainWindow::updateProfileActions() {
     profileGear_->setVisible(show && !source);
     sourceRefresh_->setVisible(show && refreshable);
     sourceOpen_->setVisible(show && group);
+    profileList_->viewport()->update();
     if (!show) return;
     profileGear_->move(profileActionPosition(row, profileGear_));
     sourceRefresh_->move(profileActionPosition(row, sourceRefresh_));
@@ -2101,6 +2139,8 @@ void MainWindow::openSubscription(int index) {
         }
         item->setSizeHint(QSize(0, 50));
     }
+    subscriptionHeader_->setText(source.name.simplified());
+    subscriptionHeader_->setToolTip(subscriptionHeader_->text());
     profileLists_->setCurrentIndex(1);
     profileActions_->setCurrentIndex(1);
     subscriptionList_->setFocus();
@@ -2294,7 +2334,10 @@ void MainWindow::addProfile() {
     xray->setAutoDefault(false);
     footer->addWidget(xray);
     connect(xray, &QPushButton::clicked, &dialog, [&] {
-        if (createXrayProfile(&dialog)) dialog.done(2);
+        if (createXrayProfile(&dialog)) {
+            dialog.done(2);
+            profileList_->setFocus();
+        }
     });
     footer->addStretch();
     footer->addWidget(&buttons);

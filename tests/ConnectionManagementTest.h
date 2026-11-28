@@ -113,6 +113,18 @@ struct ConnectionManagementTest {
         return QJsonDocument::fromJson(R"({"protocol":"vless","settings":{"vnext":[{"address":"192.0.2.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001"}]}]}})").object();
     }
 
+    static void requireNewGroupSelected(MainWindow &window) {
+        const auto *item = window.profileList_->currentItem();
+        require(window.openSubscription_ < 0 && window.profileLists_->currentIndex() == 0
+            && window.profileActions_->currentIndex() == 0 && !window.subscriptions_.last().single
+            && window.selectedSubscription() == window.subscriptions_.size() - 1
+            && item == window.profileList_->item(window.profileList_->count() - 1),
+            "import selects the new group in the main profile list");
+        require(window.focusWidget() == window.profileList_
+            && window.profileList_->viewport()->rect().contains(window.profileList_->visualItemRect(item).center()),
+            "import focuses and scrolls to the new group");
+    }
+
     static void xraySubscriptionFromAddProfile() {
         MainWindow window;
         window.core_.cancel();
@@ -120,6 +132,8 @@ struct ConnectionManagementTest {
         require(fixture.isValid(), "temporary import fixtures");
         window.store_ = ProfileStore(fixture.filePath("profiles"));
         window.subscriptions_.clear();
+        window.profileList_->setFixedHeight(90);
+        window.show();
         QJsonArray entries;
         for (int row = 0; row < 40; ++row)
             entries.append(QJsonObject{{"remarks", QString("DE - Fixture %1").arg(row)},
@@ -154,9 +168,23 @@ struct ConnectionManagementTest {
             submitPath(jsonPath);
         });
         window.addProfile();
-        require(window.subscriptions_.size() == 1 && window.subscriptionList_->count() == 40,
-            "ordinary Add profile opens all 40 subscription entries");
+        require(window.subscriptions_.size() == 1 && window.subscriptions_.first().entries.size() == 40,
+            "ordinary Add profile imports all 40 subscription entries");
+        requireNewGroupSelected(window);
+        require(!window.subscriptionHeader_->isVisible(), "group heading stays hidden after import");
+        window.openListButton_->click();
+        require(window.openSubscription_ == 0 && window.subscriptionList_->count() == 40,
+            "explicit Open list opens the imported group");
+        const auto *heading = window.subscriptionHeader_;
+        const auto headerRect = heading->geometry();
+        require(heading->isVisible() && heading->text() == window.subscriptions_.first().name
+            && heading->focusPolicy() == Qt::NoFocus && headerRect.bottom() < window.subscriptionList_->geometry().top(),
+            "group heading sits above the rows and cannot take focus");
+        window.subscriptionList_->scrollToBottom();
+        require(window.subscriptionList_->verticalScrollBar()->value() > 0 && heading->geometry() == headerRect,
+            "group heading remains fixed while the profiles scroll");
         window.closeSubscription();
+        require(!heading->isVisible(), "Back hides the group heading");
 
         QTimer::singleShot(0, &window, [&] {
             QTimer::singleShot(0, &window, [&] {
@@ -310,6 +338,14 @@ struct ConnectionManagementTest {
         require(window.openSubscription_ < 0 && window.subscriptions_.last().single
             && window.subscriptions_.last().name == "Suggested", "file object uses remarks and stays standalone");
         edit(true);
+        requireNewGroupSelected(window);
+        require(window.profileList_->verticalScrollBar()->value() > 0, "new group scrolls into view");
+        const QString longName = QStringLiteral("Second group ") + QString(230, 'x');
+        window.subscriptions_.last().name = longName;
+        window.openListButton_->click();
+        require(heading->text() == longName && heading->toolTip() == longName
+            && heading->fontMetrics().horizontalAdvance(longName) > heading->width(),
+            "opening another group replaces the full title and keeps its display bounded");
         require(window.openSubscription_ >= 0 && !window.subscriptions_.last().single
             && window.subscriptionList_->count() == 2
             && !window.subscriptionList_->item(0)->flags().testFlag(Qt::ItemIsEnabled)
@@ -348,6 +384,7 @@ struct ConnectionManagementTest {
                 });
                 confirmation.start(10);
                 require(window.importSubscription(url, true, "Candidate HTTPS"), "import candidate HTTPS source");
+                window.openListButton_->click();
                 window.subscriptionList_->setCurrentRow(1);
                 window.closeSubscription();
                 require(window.subscriptions_[0].selected == 1, "save the second candidate entry");
@@ -374,6 +411,7 @@ struct ConnectionManagementTest {
                 box->button(QMessageBox::Yes)->click();
             });
             require(window.importSubscription(sourcePath, false, "Candidate"), "import candidate file via Desktop");
+            window.openListButton_->click();
             window.subscriptionList_->setCurrentRow(0);
             window.closeSubscription();
             ProfileStore reopened(root.filePath("profiles"));
@@ -427,9 +465,12 @@ struct ConnectionManagementTest {
             });
             timer->start(10);
         };
+        window.show();
         writeResponse(QJsonArray{first, second});
         respond(QMessageBox::Yes);
         require(window.importSubscription(url, true, "Managed HTTPS"), "import over verified loopback HTTPS");
+        requireNewGroupSelected(window);
+        window.openListButton_->click();
         window.subscriptionList_->setCurrentRow(1);
         window.closeSubscription();
 
