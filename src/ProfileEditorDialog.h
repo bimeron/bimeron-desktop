@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QTextEdit>
+
 #include <QDialog>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -22,6 +24,24 @@ class QTabWidget;
 class QTimer;
 class WireGuardForm;
 
+class ProfileNameEdit final : public QTextEdit {
+    Q_OBJECT
+public:
+    explicit ProfileNameEdit(QWidget *parent = nullptr);
+    QString text() const;
+    void setText(const QString &text);
+
+protected:
+    QMimeData *createMimeDataFromSelection() const override;
+    void insertFromMimeData(const QMimeData *source) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void inputMethodEvent(QInputMethodEvent *event) override;
+
+private:
+    QString unicodeText(int start, int end) const;
+    void renderFlags();
+};
+
 class ProfileEditorDialog final : public QDialog {
     Q_OBJECT
 public:
@@ -38,6 +58,7 @@ public:
     QString wireGuardText() const;
     // Validates the Bimeron draft together with the WG/AWG draft.
     void setPairValidator(std::function<bool(const QString &, const QString &, CoreFailure *)> validator) { validatePair_ = std::move(validator); }
+    QString savedConfigText() const;
     static void highlightJson(QTextDocument *document);
     // Developer sessions may convert the access source between a link and
     // fields when Core reports access_conversion.
@@ -108,7 +129,9 @@ private:
     QLabel *nativeMode_ = nullptr;
     QCheckBox *nativeKillSwitch_ = nullptr;
     QTabWidget *tabs_ = nullptr;
-    QLineEdit *name_ = nullptr;
+    ProfileNameEdit *name_ = nullptr;
+    QString storedName_, displayedName_;
+    void setProfileDisplayName(const QString &name);
     QComboBox *keySource_ = nullptr;
     QLineEdit *key_ = nullptr;
     QLineEdit *server_ = nullptr;

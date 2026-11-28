@@ -72,7 +72,9 @@ private:
     void updateProfileActions();
     int selectedSubscription() const;
     bool xrayConnectionSupported() const;
-    bool checkSubscription(const QByteArray &payload, int entries, QString *error = nullptr) const;
+    bool xrayValidationSupported() const;
+    QJsonArray coreSubscriptionEntries(const QByteArray &payload, int entries) const;
+    bool validateSubscription(const QByteArray &payload, const QJsonArray &entries, QStringList &diagnostics, QString &error) const;
     void startSubscription(int index);
     void populateAutoConnectSelector();
     void chooseAutoConnect(int index);

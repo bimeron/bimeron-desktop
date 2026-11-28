@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 struct Profile {
     QString id;
@@ -19,6 +20,7 @@ struct Subscription {
     int selected = -1;
     QByteArray payload;
     bool single = false;
+    QStringList diagnostics;
 };
 
 struct ProfileConnectionInfo {

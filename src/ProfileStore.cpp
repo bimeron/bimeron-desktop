@@ -420,6 +420,13 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                 Subscription item{source.value("name").toString(), source.value("location").toString(),
                     source.value("remote").toBool(), XraySubscription::parse(payload, true),
                     source.value("selected").toInt(-2), payload, XraySubscription::sourceStart(payload) == '{'};
+                const auto diagnostics = source.value("diagnostics").toArray();
+                if (diagnostics.size() == item.entries.size()) {
+                    for (const auto &value : diagnostics) {
+                        const auto code = value.toString();
+                        item.diagnostics.append(code.isEmpty() ? QString{} : XraySubscription::diagnosticCode(code));
+                    }
+                }
                 if (item.name.isEmpty() || !source.value("location").isString()
                     || (item.remote && item.location.isEmpty()) || !source.value("remote").isBool()
                     || item.entries.isEmpty()
@@ -472,7 +479,8 @@ bool ProfileStore::saveSubscriptions(const QList<Subscription> &sources, QString
     QJsonArray array;
     for (const auto &source : sources)
         array.append(QJsonObject{{"name", source.name}, {"location", source.location}, {"remote", source.remote},
-            {"payload", QString::fromLatin1(source.payload.toBase64())}, {"selected", source.selected}});
+            {"payload", QString::fromLatin1(source.payload.toBase64())}, {"selected", source.selected},
+            {"diagnostics", QJsonArray::fromStringList(source.diagnostics)}});
     const auto data = QJsonDocument(QJsonObject{{"version", 1}, {"sources", array}}).toJson(QJsonDocument::Compact);
     if (!writeConfig(subscriptionsIndex_, data, error)) return false;
     subscriptionsRevision_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);

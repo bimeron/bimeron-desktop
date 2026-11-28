@@ -7,6 +7,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStackedWidget>
@@ -108,6 +109,10 @@ struct ConnectionManagementTest {
         else QSettings().remove("app/notifications");
     }
 
+    static QJsonObject fixtureVlessOutbound() {
+        return QJsonDocument::fromJson(R"({"protocol":"vless","settings":{"vnext":[{"address":"192.0.2.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001"}]}]}})").object();
+    }
+
     static void xraySubscriptionFromAddProfile() {
         MainWindow window;
         window.core_.cancel();
@@ -118,7 +123,7 @@ struct ConnectionManagementTest {
         QJsonArray entries;
         for (int row = 0; row < 40; ++row)
             entries.append(QJsonObject{{"remarks", QString("DE - Fixture %1").arg(row)},
-                {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}},
+                {"outbounds", QJsonArray{fixtureVlessOutbound()}},
                 {"fixturePadding", QString(2048, 'x')}});
         const auto writeFixture = [&](const QString &name, const QByteArray &bytes) {
             QFile file(fixture.filePath(name));
@@ -186,8 +191,10 @@ struct ConnectionManagementTest {
         window.addProfile();
         require(window.subscriptions_.size() == 1, "oversized profile creates no subscription");
 
-        const QString object = QStringLiteral("{\n  \"remarks\": \"Suggested\",\n  \"outbounds\": "
-            "[{\"protocol\":\"vless\"},{\"protocol\":\"shadowsocks\"}]\n}\n");
+        const auto ss = QJsonDocument::fromJson(R"({"protocol":"shadowsocks","settings":{
+            "address":"192.0.2.2","port":443,"method":"aes-128-gcm","password":"fixture"}})").object();
+        const QString object = QString::fromUtf8(QJsonDocument(QJsonObject{{"remarks", "Suggested"},
+            {"outbounds", QJsonArray{fixtureVlessOutbound(), ss}}}).toJson());
         const auto edit = [&](bool array) {
             QTimer::singleShot(0, &window, [&] {
                 auto *add = qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -202,13 +209,13 @@ struct ConnectionManagementTest {
                     require(editor->focusWidget() == json, "JSON editor receives initial focus");
                     auto *save = editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
                     auto *error = editor->findChild<QLabel *>("xrayProfileError");
-                    const QString invalid = "{\n invalid";
+                    const QString invalid = "{\n \"remarks\": \"Missing outbounds\"\n}";
                     json->setPlainText(invalid);
                     name->setText("Custom name");
                     save->click();
                     require(error && error->isVisible() && json->toPlainText() == invalid
                         && name->text() == "Custom name", "inline error preserves JSON and name");
-                    const auto text = array ? "[" + object + "]" : object;
+                    const auto text = array ? "[{}, " + object + "]" : object;
                     auto *clipboard = QApplication::clipboard();
                     auto *previous = new QMimeData;
                     if (const auto *current = clipboard->mimeData()) {
@@ -247,7 +254,9 @@ struct ConnectionManagementTest {
                         && name->text() == "Custom name", "remarks is a hint and does not replace the name");
                     if (array) QTimer::singleShot(0, &window, [] {
                         auto *preview = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                        require(preview && preview->button(QMessageBox::Yes), "one-entry array opens group preview");
+                        require(preview && preview->button(QMessageBox::Yes) && preview->text().contains("1")
+                            && preview->detailedText().contains("Skipped profile 1 (entry_invalid)"),
+                            "mixed group preview counts usable entries and gives a safe rejection code");
                         preview->button(QMessageBox::Yes)->click();
                     });
                     save->click();
@@ -264,17 +273,53 @@ struct ConnectionManagementTest {
             "separate name and both outbounds appear in the standalone row");
         const auto singlePath = fixture.filePath("standalone.json");
         require(ProfileStore::writeConfig(singlePath, object.toUtf8()), "write standalone JSON fixture");
-        QTimer::singleShot(0, &window, [&] { submitPath(singlePath); });
-        window.addProfile();
+        const bool nativeDialogsDisabled = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto viaPicker = [&](const QString &path, bool valid) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *add = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                require(add && add->findChild<QPushButton *>("browseProfileFile"), "ordinary Choose file");
+                QTimer::singleShot(0, &window, [&] {
+                    auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                    require(picker, "ordinary file picker opens");
+                    picker->selectFile(path);
+                    require(QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection), "select JSON in the picker");
+                });
+                add->findChild<QPushButton *>("browseProfileFile")->click();
+                require(add->findChild<QLineEdit *>("profileUri")->text() == path, "file picker returns the JSON path");
+                if (!valid) QTimer::singleShot(0, &window, [&] {
+                    auto *error = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    require(error && error->text().contains("No usable Xray JSON profiles"), "file import rejects empty configuration");
+                    QTimer::singleShot(0, &window, [&] {
+                        auto *add = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                        require(add && add->findChild<QLineEdit *>("profileUri")->text() == path, "file error preserves input path");
+                        add->reject();
+                    });
+                    error->accept();
+                });
+                add->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+            });
+            window.addProfile();
+        };
+        const auto invalidPath = fixture.filePath("empty-profile.json");
+        require(ProfileStore::writeConfig(invalidPath, "{}"), "write empty JSON fixture");
+        viaPicker(invalidPath, false);
+        require(window.subscriptions_.size() == 2, "rejected file does not change storage");
+        viaPicker(singlePath, true);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogsDisabled);
         require(window.openSubscription_ < 0 && window.subscriptions_.last().single
             && window.subscriptions_.last().name == "Suggested", "file object uses remarks and stays standalone");
         edit(true);
         require(window.openSubscription_ >= 0 && !window.subscriptions_.last().single
-            && window.subscriptionList_->count() == 1, "editor single-element array is a group");
+            && window.subscriptionList_->count() == 2
+            && !window.subscriptionList_->item(0)->flags().testFlag(Qt::ItemIsEnabled)
+            && window.subscriptionList_->item(1)->flags().testFlag(Qt::ItemIsEnabled),
+            "editor mixed array preserves usable and diagnostic rows");
         window.closeSubscription();
         ProfileStore reopened(fixture.filePath("profiles"));
         const auto restored = reopened.loadSubscriptions();
-        require(restored.size() == 4 && restored[1].name == "Custom name" && restored[1].payload == object.toUtf8(),
+        require(restored.size() == 4 && restored[1].name == "Custom name" && restored[1].payload == object.toUtf8()
+            && restored.last().diagnostics == QStringList{"entry_invalid", QString{}},
             "standalone profile name and original JSON survive reopening");
     }
 
@@ -314,16 +359,13 @@ struct ConnectionManagementTest {
         } else {
             window.store_ = ProfileStore(root.filePath("profiles"));
             window.subscriptions_.clear();
-            QByteArray payload = R"([{"remarks":"Candidate","dns":{"queryStrategy":"UseIP","servers":["https://resolver.test/dns-query"]},"outbounds":[{"protocol":"freedom","tag":"direct"}]},null])";
             const auto fixturePath = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_SOURCE");
-            if (!fixturePath.isEmpty()) {
-                QFile fixture(fixturePath);
-                require(fixture.open(QIODevice::ReadOnly), "open managed candidate source");
-                payload = fixture.readAll();
-            }
+            QFile fixture(fixturePath);
+            require(fixture.open(QIODevice::ReadOnly), "provide a managed candidate source with a runnable proxy outbound");
+            const auto payload = fixture.read(XraySubscription::MaxBytes + 1);
             const auto entries = XraySubscription::parse(payload, true);
-            require(entries.size() == 2 && window.checkSubscription(payload, 2)
-                && !window.checkSubscription("[null]", 1), "real importer accepts mixed and rejects all-unusable sources");
+            require(entries.size() == 2 && window.coreSubscriptionEntries(payload, 2).first().toObject().contains("record")
+                && !window.coreSubscriptionEntries("[null]", 1).first().toObject().contains("record"), "real importer accepts mixed and rejects all-unusable sources");
             const auto sourcePath = root.filePath("fixture.json");
             require(ProfileStore::writeConfig(sourcePath, payload), "write candidate source");
             QTimer::singleShot(0, &window, [] {
@@ -367,7 +409,7 @@ struct ConnectionManagementTest {
         MainWindow window;
         window.store_ = ProfileStore(root.filePath("profiles"));
         window.subscriptions_.clear();
-        const QJsonObject first{{"remarks", "First"}, {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
+        const QJsonObject first{{"remarks", "First"}, {"outbounds", QJsonArray{fixtureVlessOutbound()}}};
         QJsonObject second = first;
         second["remarks"] = "Second";
         const auto writeResponse = [&](const QJsonArray &entries) {
@@ -411,6 +453,46 @@ struct ConnectionManagementTest {
         require(window.subscriptions_[0].selected == -1, "ambiguous HTTPS refresh requires another choice");
     }
 
+    static void profileEditorInlineFlag() {
+        const QString encoded = "%F0%9F%87%B7%F0%9F%87%BA Encoded%20Profile";
+        ProfileEditorDialog dialog("[Profile]\nName = " + encoded
+            + "\n\n[AccessKey]\nSOCKS5 = socks5://192.0.2.1:1080\n\n[Interface]\nMode = proxy\n",
+            QJsonObject{{"proxy", true}});
+        dialog.show();
+        QApplication::processEvents();
+        auto *name = dialog.findChild<ProfileNameEdit *>("profileName");
+        auto *mode = dialog.findChild<QComboBox *>("profileMode");
+        require(name && mode && name->parentWidget() == mode->parentWidget()
+            && mode->geometry().top() - name->geometry().bottom() < 4 * name->height(),
+            "ordinary profile controls remain at the top of the general tab");
+        require(name->text() == QStringLiteral("🇷🇺 Encoded Profile")
+            && name->toPlainText().front() == QChar::ObjectReplacementCharacter
+            && dialog.savedConfigText().contains("Name = " + encoded), "encoded name stays untouched");
+        auto cursor = name->textCursor();
+        cursor.setPosition(0);
+        cursor.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor);
+        name->setTextCursor(cursor);
+        name->copy();
+        require(QApplication::clipboard()->text() == QStringLiteral("🇷🇺"), "copy returns one Unicode flag");
+        QKeyEvent remove(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+        QApplication::sendEvent(name, &remove);
+        if (name->text().startsWith(' ')) {
+            QKeyEvent space(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+            QApplication::sendEvent(name, &space);
+        }
+        require(dialog.savedConfigText().contains("Name = Encoded Profile"), "delete removes the whole flag");
+        QApplication::clipboard()->setText(QStringLiteral("🇪🇺 "));
+        name->paste();
+        require(name->text() == QStringLiteral("🇪🇺 Encoded Profile")
+            && name->toPlainText().front() == QChar::ObjectReplacementCharacter,
+            "paste renders the replacement emoji inline");
+        const auto saved = dialog.savedConfigText();
+        require(saved.contains(QStringLiteral("Name = 🇪🇺 Encoded Profile")), "replacement saves as Unicode");
+        ProfileEditorDialog reopened(saved, QJsonObject{{"proxy", true}});
+        require(reopened.findChild<ProfileNameEdit *>("profileName")->text() == name->text(),
+            "replacement survives reopening");
+    }
+
     static void xraySubscriptionSummaryFlags() {
         MainWindow window;
         window.core_.cancel();
@@ -422,7 +504,7 @@ struct ConnectionManagementTest {
         const QStringList rawNames{QStringLiteral("🇪🇺 EU - Europe"), "%F0%9F%87%A9%F0%9F%87%AA Germany", "QA Synthetic Profile"};
         const QStringList displayNames{"EU - Europe", "Germany", "QA Synthetic Profile"};
         for (const auto &name : rawNames) entries.append(QJsonObject{{"remarks", name},
-            {"outbounds", QJsonArray{QJsonObject{{"protocol", "vless"}}}}});
+            {"outbounds", QJsonArray{fixtureVlessOutbound()}}});
         const int row = window.profiles_.size();
         const auto payload = QJsonDocument(entries).toJson() + "  \n";
         window.subscriptions_.append({QStringLiteral("🇪🇺 Group"), root.filePath("source.json"), false, entries, -1, payload});
@@ -486,7 +568,7 @@ struct ConnectionManagementTest {
             && window.profileList_->item(0)->text().startsWith("DE - Local example\n"),
             "local list strips prefix without changing the stored name");
         const QJsonObject entry{{"remarks", QStringLiteral("🇪🇺 EU - ⚠ Inactive subscription ⚠")}, {"outbounds",
-            QJsonArray{QJsonObject{{"protocol", "vless"}}}}};
+            QJsonArray{fixtureVlessOutbound()}}};
         const QJsonArray duplicates{entry, entry};
         window.subscriptions_.append({"Synthetic", normal.filePath("demo.json"), false, duplicates,
             -1, QJsonDocument(duplicates).toJson()});
@@ -1912,9 +1994,7 @@ struct ConnectionManagementTest {
         require(window.prepareSharedGeoData(second, &error) && read(second).contains(ip.toUtf8()), "second profile reuses shared file");
         const QByteArray secondSaved = read(second);
         ProfileEditorDialog editor(QString::fromUtf8(read(first)), window.capabilities_, nullptr, {}, core, first);
-        auto *name = editor.findChild<QLineEdit *>("profileName");
-        // The field need not have an object name in older editor layouts.
-        if (!name) for (auto *field : editor.findChildren<QLineEdit *>()) if (field->text() == "Shared") { name = field; break; }
+        auto *name = editor.findChild<ProfileNameEdit *>("profileName");
         require(name, "editor name field"); name->setText("Unsaved unrelated name");
         require(selection->apply({{"geoip", updated}}, core, profiles, &error), "update shared path");
         require(name->text() == "Unsaved unrelated name" && read(second) == secondSaved, "global Apply preserves unsaved controls and inactive files");
@@ -4027,7 +4107,7 @@ struct ConnectionManagementTest {
                             cancelling = true;
                             QTimer::singleShot(0, editor, [editor] { editor->reject(); });
                         } else {
-                            editor->findChild<QLineEdit *>("profileName")->setText(scenario == 1 ? "fixture-reject" : "Native fixture");
+                            editor->findChild<ProfileNameEdit *>("profileName")->setText(scenario == 1 ? "fixture-reject" : "Native fixture");
                             editor->findChild<QLineEdit *>("windowsProfile")->setText("Fixture");
                             editor->findChild<QLineEdit *>("nativeServerName")->setText("vpn.invalid");
                             submitted = true;
@@ -4056,7 +4136,7 @@ struct ConnectionManagementTest {
             QTimer::singleShot(0, [&] {
                 auto *editor = qobject_cast<ProfileEditorDialog *>(QApplication::activeModalWidget());
                 require(editor && editor->findChild<QLineEdit *>("windowsProfile")->text() == "Fixture", "reopen native profile");
-                editor->findChild<QLineEdit *>("profileName")->setText("Renamed native fixture");
+                editor->findChild<ProfileNameEdit *>("profileName")->setText("Renamed native fixture");
                 editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
             });
             window.editProfile(0);

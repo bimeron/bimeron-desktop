@@ -27,15 +27,52 @@ inline QByteArray coreSource(const QByteArray &bytes) {
     return "[" + bytes.mid(offset) + "]";
 }
 
-inline bool validEntries(const QJsonArray &entries) {
-    if (entries.isEmpty()) return false;
-    for (const auto &entry : entries) {
-        const auto outbounds = entry.toObject().value("outbounds").toArray();
-        if (outbounds.isEmpty()) return false;
-        for (const auto &outbound : outbounds)
-            if (outbound.toObject().value("protocol").toString().isEmpty()) return false;
+inline bool utilityProtocol(const QString &protocol) {
+    static const QSet<QString> utility{"direct", "block", "dns", "freedom", "blackhole", "loopback"};
+    return utility.contains(protocol);
+}
+
+inline bool usableEntry(const QJsonValue &entry) {
+    const auto endpoint = [](const QJsonObject &server) {
+        const int port = server.value("port").toInt();
+        return !server.value("address").toString().trimmed().isEmpty() && port > 0 && port <= 65535;
+    };
+    bool proxy = false;
+    for (const auto &value : entry.toObject().value("outbounds").toArray()) {
+        const auto outbound = value.toObject();
+        const auto protocol = outbound.value("protocol").toString().trimmed().toLower();
+        if (protocol.isEmpty()) return false;
+        if (utilityProtocol(protocol)) continue;
+        proxy = true;
+        const auto settings = outbound.value("settings").toObject();
+        if (protocol == "hysteria") {
+            if (!endpoint(settings) || outbound.value("streamSettings").toObject().value("hysteriaSettings")
+                .toObject().value("auth").toString().isEmpty()) return false;
+        } else if (protocol == "vless" || protocol == "vmess") {
+            const auto targets = settings.value("vnext").toArray();
+            if (targets.isEmpty()) {
+                if (!endpoint(settings) || settings.value("id").toString().isEmpty()) return false;
+            }
+            for (const auto &target : targets) {
+                const auto server = target.toObject();
+                const auto users = server.value("users").toArray();
+                if (!endpoint(server) || users.isEmpty()) return false;
+                for (const auto &user : users)
+                    if (user.toObject().value("id").toString().isEmpty()) return false;
+            }
+        } else if (protocol == "shadowsocks" || protocol == "trojan" || protocol == "socks" || protocol == "http") {
+            const auto usableServer = [&](const QJsonObject &server) {
+                return endpoint(server) && ((protocol != "trojan" && protocol != "shadowsocks")
+                    || !server.value("password").toString().isEmpty())
+                    && (protocol != "shadowsocks" || !server.value("method").toString().isEmpty());
+            };
+            const auto servers = settings.value("servers").toArray();
+            if (servers.isEmpty() && !usableServer(settings)) return false;
+            for (const auto &server : servers)
+                if (!usableServer(server.toObject())) return false;
+        }
     }
-    return true;
+    return proxy;
 }
 
 inline QJsonArray parse(const QByteArray &bytes, bool mixed = false) {
@@ -43,7 +80,16 @@ inline QJsonArray parse(const QByteArray &bytes, bool mixed = false) {
         || (sourceStart(bytes) == '{' && !bytes.startsWith("\xef\xbb\xbf") && bytes.size() > MaxBytes - 2)) return {};
     const auto document = QJsonDocument::fromJson(bytes);
     const auto entries = document.isObject() ? QJsonArray{document.object()} : document.array();
-    return mixed || validEntries(entries) ? entries : QJsonArray{};
+    if (mixed) return entries;
+    for (const auto &entry : entries)
+        if (usableEntry(entry)) return entries;
+    return {};
+}
+
+inline QString diagnosticCode(const QString &code) {
+    static const QSet<QString> allowed{"entry_invalid", "duplicate_key", "unsupported_xray_feature",
+        "unresolved_outbound_tag", "missing_geodata"};
+    return allowed.contains(code) ? code : QStringLiteral("entry_invalid");
 }
 
 inline QJsonArray importedEntries(const QByteArray &output, int count) {
@@ -108,11 +154,10 @@ inline QString protocolLabel(const QJsonValue &entry) {
         {"socks", "SOCKS5"}, {"http", "HTTP"}, {"wireguard", "WireGuard"},
         {"tuic", "TUIC"}, {"ssh", "SSH"}
     };
-    static const QSet<QString> utility{"freedom", "blackhole", "dns", "loopback"};
     QStringList protocols;
     for (const auto &outbound : entry.toObject().value("outbounds").toArray()) {
         const QString protocol = outbound.toObject().value("protocol").toString().toLower();
-        if (utility.contains(protocol)) continue;
+        if (utilityProtocol(protocol)) continue;
         const QString label = labels.value(protocol, QObject::tr("Unknown protocol"));
         if (!protocols.contains(label)) protocols.append(label);
     }

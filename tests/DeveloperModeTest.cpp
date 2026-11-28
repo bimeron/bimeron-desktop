@@ -808,6 +808,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::xraySubscriptionFromAddProfile();
     ConnectionManagementTest::xraySubscriptionNavigation();
     ConnectionManagementTest::xraySubscriptionSummaryFlags();
+    ConnectionManagementTest::profileEditorInlineFlag();
     ConnectionManagementTest::xrayManagedHttps();
     ConnectionManagementTest::geoDataDefaults();
     ConnectionManagementTest::geoDataRoutingNotice();

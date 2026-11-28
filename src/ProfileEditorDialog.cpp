@@ -1,6 +1,10 @@
 #include "ProfileEditorDialog.h"
 #include "ProfileTextEdit.h"
 #include "RoutingCompatibility.h"
+#include "ProfileFlag.h"
+#include <QInputMethodEvent>
+#include <QMimeData>
+#include <QTextImageFormat>
 #include "HiDpiCheckBox.h"
 #include "FormRowVisibility.h"
 #include "HiDpiComboBox.h"
@@ -403,6 +407,101 @@ QString vmessHostField(const QString &network) {
 }
 }
 
+ProfileNameEdit::ProfileNameEdit(QWidget *parent) : QTextEdit(parent) {
+    QLineEdit reference(parent);
+    setFixedHeight(reference.sizeHint().height());
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAcceptRichText(false);
+    setLineWrapMode(QTextEdit::NoWrap);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setTabChangesFocus(true);
+    document()->setDocumentMargin(3);
+}
+
+QString ProfileNameEdit::unicodeText(int start, int end) const {
+    const auto plain = document()->toRawText();
+    QString result;
+    QTextCursor cursor(document());
+    for (int i = start; i < end; ++i) {
+        if (plain[i] != QChar::ObjectReplacementCharacter) {
+            result += plain[i];
+            continue;
+        }
+        cursor.setPosition(i + 1);
+        const auto format = cursor.charFormat();
+        if (format.isImageFormat()) result += format.toImageFormat().name();
+    }
+    return result;
+}
+
+QString ProfileNameEdit::text() const {
+    return unicodeText(0, document()->characterCount() - 1);
+}
+
+void ProfileNameEdit::setText(const QString &text) {
+    setPlainText(text);
+    renderFlags();
+    document()->clearUndoRedoStacks();
+}
+
+QMimeData *ProfileNameEdit::createMimeDataFromSelection() const {
+    const auto cursor = textCursor();
+    auto *mime = new QMimeData;
+    mime->setText(unicodeText(cursor.selectionStart(), cursor.selectionEnd()));
+    return mime;
+}
+
+void ProfileNameEdit::insertFromMimeData(const QMimeData *source) {
+    if (!source->hasText()) return;
+    QString text = source->text();
+    text.replace(QRegularExpression(R"([\r\n\x{2028}\x{2029}]+)"), " ");
+    auto cursor = textCursor();
+    cursor.beginEditBlock();
+    cursor.insertText(text, QTextCharFormat{});
+    setTextCursor(cursor);
+    renderFlags();
+    cursor.endEditBlock();
+}
+
+void ProfileNameEdit::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        event->ignore();
+        return;
+    }
+    QTextEdit::keyPressEvent(event);
+    if (!event->text().isEmpty() && event->text().at(0).isHighSurrogate()) renderFlags();
+}
+
+void ProfileNameEdit::inputMethodEvent(QInputMethodEvent *event) {
+    QTextEdit::inputMethodEvent(event);
+    if (!event->commitString().isEmpty()) renderFlags();
+}
+
+void ProfileNameEdit::renderFlags() {
+    static const QRegularExpression flags(QStringLiteral(R"([\x{1F1E6}-\x{1F1FF}]{2}\x{FE0F}?)"));
+    const QString text = document()->toRawText();
+    auto matches = flags.globalMatch(text);
+    QTextCursor editor(document());
+    int removed = 0;
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        const auto flag = ProfileFlag::fromName(match.captured(), false);
+        if (flag.icon.isNull()) continue;
+        const QUrl resource(match.captured());
+        document()->addResource(QTextDocument::ImageResource, resource, flag.icon.pixmap(32, 22).toImage());
+        QTextImageFormat image;
+        image.setName(match.captured());
+        image.setWidth(16);
+        image.setHeight(11);
+        const int start = match.capturedStart() - removed;
+        editor.setPosition(start);
+        editor.setPosition(start + match.capturedLength(), QTextCursor::KeepAnchor);
+        editor.insertImage(image);
+        removed += match.capturedLength() - 1;
+    }
+}
+
 ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject &capabilities, QWidget *parent,
                                          std::function<bool(const QString &, CoreFailure *)> validateRaw,
                                          const QString &coreExecutable, const QString &profilePath, bool create,
@@ -426,7 +525,8 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
 
     auto *general = new QWidget;
     auto *generalForm = new QFormLayout(general);
-    name_ = new QLineEdit;
+    generalForm->setFormAlignment(Qt::AlignTop);
+    name_ = new ProfileNameEdit;
     name_->setObjectName("profileName");
     keySource_ = new HiDpiComboBox(this);
     keySource_->setObjectName("keySource");
@@ -536,6 +636,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     prefix_ = new QLineEdit;
     prefix_->setObjectName("prefix");
     mode_ = new HiDpiComboBox;
+    mode_->setObjectName("profileMode");
     if (creating_ || capabilities.value("vpn").toBool()) mode_->addItem(tr("System VPN"), "vpn");
     if (creating_ || capabilities.value("proxy").toBool()) mode_->addItem(tr("Local SOCKS5"), "proxy");
     listen_ = new QLineEdit;
@@ -691,7 +792,6 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
         auto *nativeGeneralScroll = new QScrollArea;
         nativeGeneralScroll->setWidgetResizable(true);
         nativeGeneralScroll->setFrameShape(QFrame::NoFrame);
-        generalForm->setFormAlignment(Qt::AlignTop);
         nativeGeneralScroll->setWidget(general);
         general->setAutoFillBackground(false);
         nativeGeneralScroll->viewport()->setAutoFillBackground(false);
@@ -1691,7 +1791,7 @@ void ProfileEditorDialog::loadText(const QString &text) {
     rawOnly_ = !inspection.value("fields_error").toString().isEmpty();
     for (auto it = documentFields_.constBegin(); it != documentFields_.constEnd(); ++it)
         if (it.value().toString().contains('\n') || it.value().toString().contains('\r')) rawOnly_ = true;
-    name_->setText(fieldValue("Profile", "Name"));
+    setProfileDisplayName(fieldValue("Profile", "Name"));
     QString source = "SS", value = fieldValue("AccessKey", "SS");
     if (value.isEmpty()) { source = "SSConf"; value = fieldValue("AccessKey", "SSConf"); }
     if (value.isEmpty()) { source = "SOCKS5"; value = fieldValue("AccessKey", "SOCKS5"); }
@@ -1796,9 +1896,23 @@ void ProfileEditorDialog::loadText(const QString &text) {
     if (source == "ExplicitVLESS" && fieldValue("AccessKey", "Encryption") != "none")
         rawOnly_ = true;
     const QString configuredMode = fieldValue("Interface", "Mode");
-    const int modeIndex = mode_->findData(configuredMode);
-    if (!native_ && !configuredMode.isEmpty() && modeIndex < 0) hasUnknownSettings_ = true;
-    mode_->setCurrentIndex(qMax(0, modeIndex));
+    {
+        const QSignalBlocker blocker(mode_);
+        auto *model = qobject_cast<QStandardItemModel *>(mode_->model());
+        if (mode_->count() && !model->item(mode_->count() - 1)->isEnabled())
+            mode_->removeItem(mode_->count() - 1);
+        int modeIndex = mode_->findData(configuredMode);
+        if (!configuredMode.isEmpty() && modeIndex < 0) {
+            if (configuredMode == "vpn" || configuredMode == "proxy") {
+                modeIndex = mode_->count();
+                mode_->addItem(configuredMode == "vpn" ? tr("System VPN") : tr("Local SOCKS5"), configuredMode);
+                model->item(modeIndex)->setEnabled(false);
+            } else if (!native_) {
+                hasUnknownSettings_ = true;
+            }
+        }
+        mode_->setCurrentIndex(qMax(0, modeIndex));
+    }
     listen_->setText(fieldValue("Interface", "Listen").isEmpty() ? "127.0.0.1:1080" : fieldValue("Interface", "Listen"));
     interfaceName_->setText(fieldValue("Interface", "Name").isEmpty() ? "Bimeron" : fieldValue("Interface", "Name"));
     const int mtu = fieldValue("Interface", "MTU").toInt();
@@ -2011,8 +2125,9 @@ void ProfileEditorDialog::moveRule(int delta) {
 }
 
 QString ProfileEditorDialog::buildText() const {
+    const QString name = name_->text() == displayedName_ ? storedName_ : name_->text();
     if (native_) {
-        QString text = "[Profile]\nVersion = 1\nName = " + name_->text()
+        QString text = "[Profile]\nVersion = 1\nName = " + name
             + "\n\n[IKEv2]\nWindowsProfile = " + windowsProfile_->text()
             + "\nServerName = " + nativeServerName_->text();
         if (nativeKillSwitch_->isChecked() || !valueFor(loadedText_, "IKEv2", "KillSwitch").isEmpty())
@@ -2101,9 +2216,10 @@ QString ProfileEditorDialog::buildText() const {
         if (!sshKnownHosts_->text().isEmpty()) accessKey += "\nKnownHostsFile = " + sshKnownHosts_->text();
     }
     accessKey += "\n\n" + ProfileTextEdit::shadowBlock(shadowTls_->isChecked(), shadowName_->text(), shadowPassword_->text(), "\n");
-    QString text = "[Profile]\nVersion = 1\nName = " + name_->text()
+    const auto selectedMode = mode_->currentData().toString();
+    QString text = "[Profile]\nVersion = 1\nName = " + name
         + "\n\n[AccessKey]\n" + accessKey
-        + "\n\n[Interface]\nMode = " + mode_->currentData().toString()
+        + "\n\n[Interface]" + (selectedMode.isEmpty() ? QString() : "\nMode = " + selectedMode)
         + "\nName = " + interfaceName_->text()
         + "\nMTU = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "MTU") : QString::number(mtu_->value()))
         + "\nDNS = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "DNS") : dns_->text())
@@ -2348,8 +2464,23 @@ void ProfileEditorDialog::syncRaw() {
     raw_->setPlainText(text);
 }
 
+void ProfileEditorDialog::setProfileDisplayName(const QString &name) {
+    storedName_ = name;
+    displayedName_ = name;
+    const auto display = ProfileFlag::fromName(name);
+    if (display.encoded) {
+        displayedName_.replace(display.offset, display.length, display.emoji);
+        displayedName_.replace("%20", " ");
+    }
+    name_->setText(displayedName_);
+}
+
 void ProfileEditorDialog::highlightJson(QTextDocument *document) {
     new ConfigHighlighter(document, true);
+}
+
+QString ProfileEditorDialog::savedConfigText() const {
+    return ProfileTextEdit::formatSections(configText());
 }
 
 QString ProfileEditorDialog::configText() const {
