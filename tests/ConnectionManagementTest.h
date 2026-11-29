@@ -1319,7 +1319,8 @@ struct ConnectionManagementTest {
             auto *manager = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             require(manager && manager->objectName() == "sharedGeoDataDialog", "defaults manager");
             require(waitFor([&] { QApplication::processEvents(); return !selection->catalogsBusy()
-                && manager->findChild<QLabel *>("geositeStatus")->property("status").toString() == "Checked"; }), "defaults checked");
+                && manager->findChild<QLabel *>("geositeStatus")->property("status").toString() == "Checked"
+                && manager->findChild<QLabel *>("geoipStatus")->property("status").toString() == "Checked"; }), "defaults checked");
             auto *status = manager->findChild<QLabel *>("geoipStatus");
             require(status->property("line").toString() == "Loyalsoldier · 01.01.2026" && status->text() == "01.01.2026"
                 && manager->findChild<QLabel *>("geoipSource")->text() == "Loyalsoldier ·", "Loyalsoldier status line");
@@ -4371,7 +4372,28 @@ struct ConnectionManagementTest {
                     const bool written = waitFor([&] {
                         if (QApplication::clipboard()->text() == text) return true;
                         if (timer.elapsed() - lastWrite >= 250) {
-                            QApplication::clipboard()->setText(text);
+#ifdef Q_OS_WIN
+                            if (QApplication::platformName() == "windows") {
+                                // Another native application would publish CF_UNICODETEXT.
+                                // Avoid using Qt's OLE delayed-rendering write path as the fixture.
+                                const auto owner = reinterpret_cast<HWND>(dialog->winId());
+                                if (OpenClipboard(owner)) {
+                                    const auto bytes = (text.size() + 1) * sizeof(char16_t);
+                                    const auto buffer = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                                    if (buffer) {
+                                        auto *data = GlobalLock(buffer);
+                                        if (data) {
+                                            std::memcpy(data, text.utf16(), bytes);
+                                            GlobalUnlock(buffer);
+                                        }
+                                        if (!data || !EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, buffer))
+                                            GlobalFree(buffer);
+                                    }
+                                    CloseClipboard();
+                                }
+                            } else
+#endif
+                                QApplication::clipboard()->setText(text);
                             lastWrite = timer.elapsed();
                         }
                         return false;

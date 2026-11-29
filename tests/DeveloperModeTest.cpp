@@ -604,6 +604,10 @@ int main(int argc, char **argv) {
         state.write(std::strcmp(argv[2], "start") == 0 ? "4" : "1");
         return 0;
     }
+#ifdef Q_OS_WIN
+    if (qgetenv("QT_QPA_PLATFORM") == "offscreen" && qEnvironmentVariableIsEmpty("QT_QPA_FONTDIR"))
+        qputenv("QT_QPA_FONTDIR", QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts").toUtf8());
+#endif
     if (!QtPlatformPreflight::requestedPlatformAvailable()) return 1;
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
