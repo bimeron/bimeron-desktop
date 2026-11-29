@@ -1132,7 +1132,6 @@
   "Refresh subscription": "Обновить подписку",
   "Subscription": "Подписка",
   "Subscription %1": "Подписка %1",
-  "Country flags: %1, MIT": "Флаги стран: %1, MIT",
   "This build lacks the Core interface required to connect Xray JSON profiles.": "Подключение профилей Xray JSON недоступно: в этой сборке нет необходимого интерфейса Core.",
   "Remove source": "Удалить источник",
   "Remove source “%1” from Desktop?": "Удалить источник «%1» из Desktop?",

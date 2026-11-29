@@ -1377,11 +1377,6 @@ QWidget *MainWindow::aboutPage() {
     geoData->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
     geoData->setWordWrap(true);
     layout->addWidget(geoData);
-    auto *flags = new QLabel(tr("Country flags: %1, MIT")
-        .arg(QStringLiteral("<a href=\"https://github.com/lipis/flag-icons/blob/fe15c16e7463d0c66d6c5730e9d0e832438d98e1/LICENSE\">flag-icons</a>")));
-    flags->setOpenExternalLinks(true);
-    flags->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
-    layout->addWidget(flags);
     layout->addStretch();
     return page;
 }

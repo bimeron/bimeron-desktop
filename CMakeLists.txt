@@ -340,6 +340,23 @@ set(BIMERON_CORE_DIR "${BIMERON_CORE_ROOT}/${BIMERON_CORE_PLATFORM}-${BIMERON_PA
 set(BIMERON_CORE_EXECUTABLE "${BIMERON_CORE_DIR}/${BIMERON_CORE_EXECUTABLE_${BIMERON_CORE_PLATFORM}}")
 set(BIMERON_CORE_LICENSE "${BIMERON_CORE_DIR}/${BIMERON_CORE_LICENSE_FILE}")
 set(BIMERON_THIRD_PARTY_NOTICES "${BIMERON_CORE_DIR}/${BIMERON_CORE_NOTICES_FILE}")
+set(flag_license "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/flag-icons.LICENSE")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${flag_license}")
+file(READ "${flag_license}" flag_notice)
+set(third_party_notices "")
+if(EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BIMERON_THIRD_PARTY_NOTICES}")
+    file(READ "${BIMERON_THIRD_PARTY_NOTICES}" third_party_notices)
+    string(APPEND third_party_notices "\n\n")
+endif()
+string(APPEND third_party_notices "flag-icons v7.3.2 (Desktop country flags)\n\n${flag_notice}")
+set(desktop_notices "${CMAKE_CURRENT_BINARY_DIR}/notices/${BIMERON_CORE_NOTICES_FILE}")
+file(CONFIGURE OUTPUT "${desktop_notices}" CONTENT "@third_party_notices@" @ONLY NEWLINE_STYLE UNIX)
+add_custom_target(bundle-desktop-notices ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${desktop_notices}" "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_NOTICES_FILE}"
+    DEPENDS bimeron-desktop "${desktop_notices}"
+    VERBATIM)
 set(BIMERON_XRAY_WORKER_NAME "bimeron-xray-worker${CMAKE_EXECUTABLE_SUFFIX}")
 set(BIMERON_XRAY_WORKER "${BIMERON_CORE_DIR}/${BIMERON_XRAY_WORKER_NAME}")
 set(BIMERON_XRAY_LICENSE "${BIMERON_CORE_DIR}/XRAY-LICENSE.txt")
@@ -554,13 +571,7 @@ if(EXISTS "${BIMERON_CORE_EXECUTABLE}")
                 "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_WINTUN_LICENSE_FILE}"
             VERBATIM)
     endif()
-    if(WIN32 AND EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
-        add_custom_command(TARGET bundle-bimeron-core POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${BIMERON_THIRD_PARTY_NOTICES}"
-                "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_NOTICES_FILE}"
-            VERBATIM)
-    endif()
+
 endif()
 
 if(WIN32)
@@ -616,11 +627,9 @@ else()
         DESTINATION share/icons/hicolor/64x64/apps
         RENAME bimeron.png
         PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-    if(EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
-        install(FILES "${BIMERON_THIRD_PARTY_NOTICES}"
-            DESTINATION share/doc/bimeron-desktop
-            PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-    endif()
+    install(FILES "${desktop_notices}"
+        DESTINATION share/doc/bimeron-desktop
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     if(EXISTS "${BIMERON_CORE_LICENSE}")
         install(FILES "${BIMERON_CORE_LICENSE}"
             DESTINATION share/doc/bimeron-desktop

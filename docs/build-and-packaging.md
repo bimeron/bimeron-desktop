@@ -68,6 +68,14 @@ When core is present, the build bundles it as `bimeron-core.exe` on Windows or `
 
 The fetch script checks cached archive hashes on every run, downloads missing or changed archives, verifies the pinned SHA-256, extracts them, and checks required files. A clean checkout needs access to GitHub. With verified archives already in `.tools/core`, the fetch step can run offline. The installer does not download core. Separately, a GUI built with a trusted production release key can download signed core updates at runtime; see [Signed core service updates](core-updates.md).
 
+## Third-party notices
+
+`THIRD_PARTY_NOTICES.txt` combines the bundled Core notices (when available) with
+the full flag-icons v7.3.2 MIT license and copyright. The file is beside the GUI
+in the Windows MSI and portable build output and under
+`/usr/share/doc/bimeron-desktop/` in the DEB. The flags have no separate license
+file in the distributed payload.
+
 ## Default country and site databases
 
 Packages ship Loyalsoldier's `v2ray-rules-dat` `geoip.dat` and `geosite.dat` as the default selection. Bimeron does not author them; they are GPL-3.0 data used unmodified. `cmake/geodata-release.cmake` pins the release tag and one SHA-256 per file; update the tag and both values together from the release's `*.dat.sha256sum` assets, never from a floating `latest` URL. `scripts/fetch-geodata.cmake` downloads both files into `.tools/geodata/<tag>/`, verifies them against the pins (a verified cache works offline), and writes `release.json` (`{"tag":"<tag>"}`) and `SOURCE.txt` (author, release, source URL and license). The upstream `LICENSE` is vendored in `third_party/loyalsoldier-v2ray-rules-dat/LICENSE` from commit `9a1fbf47e0a1f673eac87ebe90178db5ecd7d21c` (Git blob `f288702d2fa16d3cdf0035b15a9fcbc552cd88e7`).
