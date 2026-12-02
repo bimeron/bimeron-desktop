@@ -676,6 +676,8 @@ int main(int argc, char **argv) {
         DevelopmentRecoveryTest::healthyService(restored, false);
     }
     DevelopmentRecoveryTest::typedInspection(temporary.filePath("must-not-execute"));
+    const int examples = app.arguments().indexOf("--diagnostic-examples");
+    if (examples >= 0) return ConnectionManagementTest::diagnosticExamples(app.arguments().value(examples + 1));
     const int recoveryGeometry = app.arguments().indexOf("--recovery-geometry");
     if (recoveryGeometry >= 0)
         return ConnectionManagementTest::recoveryGeometry(app, app.arguments().value(recoveryGeometry + 1));
@@ -761,8 +763,8 @@ int main(int argc, char **argv) {
     }
     if (app.arguments().contains("--development")) {
         MainWindow window;
-        require(window.findChild<QStackedWidget *>()->count() == 5, "restart must expose development tab");
-        require(window.findChild<QStackedWidget *>()->currentIndex() == 4, "restart must select development tab");
+        require(window.findChild<QStackedWidget *>("mainPages")->count() == 5, "restart must expose development tab");
+        require(window.findChild<QStackedWidget *>("mainPages")->currentIndex() == 4, "restart must select development tab");
         const QString screenshot = qEnvironmentVariable("BIMERON_TEST_SCREENSHOT");
         if (!screenshot.isEmpty()) {
             window.show();
@@ -857,7 +859,7 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     window.setProperty("developmentRestartWithoutElevation", true);
 #endif
-    auto *pages = window.findChild<QStackedWidget *>();
+    auto *pages = window.findChild<QStackedWidget *>("mainPages");
     require(pages && pages->count() == 4, "ordinary launch must hide development");
     auto *label = window.findChild<QLabel *>("desktopVersion");
     require(label && label->cursor().shape() == Qt::ArrowCursor && label->toolTip().isEmpty(), "activation must have no affordance");

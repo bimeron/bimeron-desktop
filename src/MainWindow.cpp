@@ -34,6 +34,7 @@
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QTabWidget>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
@@ -447,6 +448,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
     navigation->addStretch();
 
     pages_ = new QStackedWidget;
+    pages_->setObjectName("mainPages");
     pages_->addWidget(profilesPage());
     pages_->addWidget(settingsPage());
     pages_->addWidget(logPage());
@@ -630,7 +632,15 @@ QWidget *MainWindow::profilesPage() {
     layout->setSpacing(10);
     auto *title = new QLabel(tr("Profiles"));
     title->setStyleSheet("font-size: 17px; font-weight: 700");
+#ifdef Q_OS_WIN
+    auto *titleRow = new QHBoxLayout;
+    titleRow->addWidget(title, 1);
+    auto *diagnostics = new QPushButton(tr("Diagnostics"));
+    titleRow->addWidget(diagnostics);
+    layout->addLayout(titleRow);
+#else
     layout->addWidget(title);
+#endif
     connectionLabel_ = new QLabel(tr("Disconnected"));
     connectionLabel_->setStyleSheet(themedStyle("color: #66768a"));
     auto *statusRow = new QHBoxLayout;
@@ -659,14 +669,31 @@ QWidget *MainWindow::profilesPage() {
     reconnectCountdown_ = new QTimer(this);
     reconnectCountdown_->setInterval(1000);
     connect(reconnectCountdown_, &QTimer::timeout, this, &MainWindow::renderReconnectView);
-    trafficLabel_ = new QLabel(tr("Traffic: ↑ 0 B  ↓ 0 B"));
-    trafficLabel_->setStyleSheet(themedStyle("color: #66768a"));
-    layout->addWidget(trafficLabel_);
-    sessionStatsLabel_ = new QLabel(tr("Connections: —"));
-    sessionStatsLabel_->setStyleSheet(themedStyle("color: #66768a"));
+    trafficLabel_ = new QLabel(tr("Traffic: —"));
+    sessionStatsLabel_ = new QLabel(tr("Unavailable"));
     sessionStatsLabel_->setWordWrap(true);
+#ifdef Q_OS_WIN
+    auto *dialog = new QDialog(this);
+    dialog->setWindowTitle(tr("Diagnostics"));
+    dialog->setWindowModality(Qt::WindowModal);
+    auto *dialogLayout = new QVBoxLayout(dialog);
+    auto *tabs = new QTabWidget(dialog);
+    dialogLayout->addWidget(tabs);
+    auto *statistics = new QWidget;
+    auto *statisticsLayout = new QVBoxLayout(statistics);
+    statisticsLayout->addWidget(sessionStatsLabel_);
+    statisticsLayout->addWidget(trafficLabel_);
+    tabs->addTab(statistics, tr("Statistics"));
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    close->button(QDialogButtonBox::Close)->setText(tr("Close"));
+    dialogLayout->addWidget(close);
+    connect(close, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(diagnostics, &QPushButton::clicked, dialog, &QDialog::open);
+#else
+    layout->addWidget(trafficLabel_);
     sessionStatsLabel_->setVisible(QSettings().value("app/showDetailedStats", false).toBool());
     layout->addWidget(sessionStatsLabel_);
+#endif
     profileList_ = new QListWidget;
     profileList_->setItemDelegate(new ProfileRowDelegate(profileList_));
 #ifdef Q_OS_WIN
@@ -912,6 +939,7 @@ QWidget *MainWindow::settingsPage() {
     notifications->setChecked(QSettings().value("app/notifications", true).toBool());
     connect(notifications, &QCheckBox::toggled, this, [](bool checked) { QSettings().setValue("app/notifications", checked); });
     general->addWidget(notifications);
+#ifndef Q_OS_WIN
     auto *detailedStats = new HiDpiCheckBox(tr("Show detailed connection statistics"));
     detailedStats->setChecked(QSettings().value("app/showDetailedStats", false).toBool());
     connect(detailedStats, &QCheckBox::toggled, this, [this](bool checked) {
@@ -919,6 +947,7 @@ QWidget *MainWindow::settingsPage() {
         sessionStatsLabel_->setVisible(checked);
     });
     general->addWidget(detailedStats);
+#endif
     addDivider();
 #if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
 #ifdef Q_OS_WIN
@@ -2534,9 +2563,9 @@ void MainWindow::updateCoreIdentity() {
 void MainWindow::resetMeasurements() {
     statsClock_.invalidate();
     previousUp_ = previousDown_ = 0;
-    trafficLabel_->setText(tr("Traffic: —"));
-    sessionStatsLabel_->setText(tr("Connections: —"));
-    trayTraffic_ = trafficLabel_->text();
+    trayTraffic_ = tr("Traffic: —");
+    trafficLabel_->setText(trayTraffic_);
+    sessionStatsLabel_->setText(tr("Unavailable"));
     if (trayTrafficAction_) trayTrafficAction_->setText(trayTraffic_);
 }
 
@@ -2929,7 +2958,7 @@ void MainWindow::poll() {
         core_.request("events", {{"after", static_cast<qint64>(eventCursor_)}});
     } else if (state_ == "connected" && !nativeSession_ && now >= nextStats_) {
         nextStats_ = now + 1000;
-        core_.request("stats");
+        core_.request(sessionBoundStats_ ? "stats_snapshot" : "stats");
     }
 }
 
@@ -2974,6 +3003,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         statusNeeded_ = true;
         retryCount_ = 0;
         capabilities_ = response.value("capabilities").toObject();
+        sessionBoundStats_ = response.value("session_bound_stats").toBool();
         daemonSessionGuards_ = response.value("daemon_session_guards").toBool();
         runtimeIdentity_ = coreIdentity(response.value("core").toObject());
         ipcObservedAt_ = QDateTime::currentMSecsSinceEpoch();
@@ -3013,6 +3043,11 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         nextStatus_ = pollClock_.elapsed() + 2000;
     }
     if (!error.isEmpty()) {
+        if (command == "stats" || command == "stats_snapshot") {
+            resetMeasurements();
+            if (error == "unknown_command") sessionBoundStats_ = false;
+            return;
+        }
         if (command == "start" || command == "stop") {
             const bool geoDataReconnect = !geoDataReconnectProfileId_.isEmpty();
             const bool staleGeoDataStop = geoDataReconnect && command == "stop"
@@ -3095,31 +3130,52 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         if (!starting) finishGeoDataReconnect(cleanDisconnected()
             ? tr("GeoData reconnection failed while preparing the updated profile")
             : tr("GeoData reconnection canceled because VPN cleanup was not confirmed"));
-    } else if (command == "stats" && state_ == "connected" && !nativeSession_) {
+    } else if ((command == "stats" || command == "stats_snapshot") && state_ == "connected" && !nativeSession_) {
         if (sessionId_ != previousSession) { resetMeasurements(); return; }
-        const auto stats = response.value("stats").toObject();
-        if (stats.value("unavailable").toBool() || !stats.value("bytes_up").isDouble()
-            || !stats.value("bytes_down").isDouble()) { resetMeasurements(); return; }
+        const auto snapshot = response.value("stats_snapshot").toObject();
+        if (command == "stats_snapshot" && (sessionId_.isEmpty() || snapshot.value("status").toObject() != status)) {
+            resetMeasurements();
+            return;
+        }
+        const auto stats = command == "stats_snapshot" ? snapshot.value("counters").toObject()
+                                                      : response.value("stats").toObject();
+        if (stats.isEmpty() || stats.value("unavailable").toBool()) { resetMeasurements(); return; }
         const qint64 up = stats.value("bytes_up").toInteger(-1);
         const qint64 down = stats.value("bytes_down").toInteger(-1);
-        if (up < 0 || down < 0) { resetMeasurements(); return; }
-        const bool baseline = statsClock_.isValid() && up >= previousUp_ && down >= previousDown_;
-        const double seconds = statsClock_.isValid() ? statsClock_.restart() / 1000.0 : 0;
-        if (!statsClock_.isValid()) statsClock_.start();
-        const double rate = baseline && seconds > 0
-            ? ((double(up) - previousUp_) + (double(down) - previousDown_)) / seconds : 0;
-        previousUp_ = up; previousDown_ = down;
-        const QString speed = baseline && seconds > 0
-            ? humanBytes(static_cast<qint64>(qMin(rate, double(std::numeric_limits<qint64>::max() / 2)))) + "/s" : QStringLiteral("—");
-        trafficLabel_->setText(tr("Traffic: ↑ %1  ↓ %2  ·  %3").arg(humanBytes(up), humanBytes(down), speed));
-        sessionStatsLabel_->setText((activeProxyMode()
-            ? tr("TCP: %1 active / %2 total / %3 errors  ·  UDP: %4 / %5 / %6  ·  DNS: %7 requests / %8 errors  ·  Routes: proxy %9, direct %10, blocked %11")
-            : tr("TCP: %1 active / %2 total / %3 errors  ·  UDP: %4 / %5 / %6  ·  DNS: %7 requests / %8 errors  ·  Routes: VPN %9, direct %10, blocked %11"))
-            .arg(stats.value("tcp_active").toInteger()).arg(stats.value("tcp_total").toInteger()).arg(stats.value("tcp_failed").toInteger())
-            .arg(stats.value("udp_active").toInteger()).arg(stats.value("udp_total").toInteger()).arg(stats.value("udp_failed").toInteger())
-            .arg(stats.value("dns_queries").toInteger()).arg(stats.value("dns_failed").toInteger())
-            .arg(stats.value("routed_proxy").toInteger()).arg(stats.value("routed_direct").toInteger()).arg(stats.value("routed_block").toInteger()));
-        trayTraffic_ = trafficLabel_->text();
+        const bool complete = up >= 0 && down >= 0;
+        const bool baseline = complete && statsClock_.isValid() && up >= previousUp_ && down >= previousDown_;
+        const double seconds = baseline ? statsClock_.elapsed() / 1000.0 : 0;
+        QString speed = tr("Unavailable");
+        if (seconds > 0) {
+            const double rate = ((double(up) - previousUp_) + (double(down) - previousDown_)) / seconds;
+            speed = humanBytes(static_cast<qint64>(qMin(rate, double(std::numeric_limits<qint64>::max() / 2)))) + "/s";
+        }
+        if (complete) statsClock_.start();
+        else statsClock_.invalidate();
+        previousUp_ = up;
+        previousDown_ = down;
+        trayTraffic_ = tr("Traffic: ↑ %1  ↓ %2  ·  %3").arg(up >= 0 ? humanBytes(up) : tr("Unavailable"),
+            down >= 0 ? humanBytes(down) : tr("Unavailable"), speed);
+        trafficLabel_->setText(trayTraffic_);
+        const auto count = [&stats, this](const char *key) {
+            const qint64 value = stats.value(key).toInteger(-1);
+            return value < 0 ? tr("Unavailable") : QString::number(value);
+        };
+        const auto row = [&](const QString &protocol, const char *active, const char *total, const char *failed) {
+            return QStringLiteral("<tr><th>%1</th><td>%2</td><td>%3</td><td>%4</td></tr>")
+                .arg(protocol, count(active), count(total), count(failed));
+        };
+        const auto profile = status.value("Session").toObject().value("profile_name").toString(tr("Unavailable")).toHtmlEscaped();
+        sessionStatsLabel_->setText(tr("Current session: %1").arg(profile)
+            + QStringLiteral("<table cellspacing='6'><tr><th></th><th>%1</th><th>%2</th><th>%3</th></tr>")
+                  .arg(tr("Active now"), tr("Total"), tr("Errors"))
+            + row("TCP", "tcp_active", "tcp_total", "tcp_failed")
+            + row("UDP", "udp_active", "udp_total", "udp_failed") + QStringLiteral("</table>")
+            + tr("DNS: %1 requests / %2 errors").arg(count("dns_queries"), count("dns_failed"))
+            + QStringLiteral("<br>") + (activeProxyMode()
+                ? tr("Routes: proxy %1, direct %2, blocked %3")
+                : tr("Routes: VPN %1, direct %2, blocked %3"))
+                .arg(count("routed_proxy"), count("routed_direct"), count("routed_block")));
         if (trayTrafficAction_)
             trayTrafficAction_->setText(trayTraffic_);
     } else if (command == "events") {
@@ -3201,6 +3257,9 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         connectionAttempted_ = true;
     else if (state_ == "disconnected")
         connectionAttempted_ = false;
+    const int attempt = status.value("Attempt").toInt();
+    if (statsAttempt_ != attempt) statsClock_.invalidate();
+    statsAttempt_ = attempt;
     const auto session = status.value("Session").toObject();
     sessionActive_ = session.value("active").toBool();
     sessionMode_ = session.value("mode").toString();

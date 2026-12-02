@@ -46,6 +46,32 @@
 // Uses only temporary profiles/settings, a private pipe/socket and this test's
 // validate subcommand. Never reaches a system endpoint or privileged helper.
 struct ConnectionManagementTest {
+    static int diagnosticExamples(const QString &path) {
+        QFile file(path);
+        require(file.open(QIODevice::ReadOnly), "open Core contract examples");
+        const auto examples = QJsonDocument::fromJson(file.readAll()).array();
+        require(!examples.isEmpty(), "Core contract examples must be a nonempty array");
+        MainWindow window;
+        window.core_.cancel();
+        for (const auto &item : examples) {
+            const auto example = item.toObject();
+            const auto request = example.value("request").toObject();
+            const auto response = example.value("response").toObject();
+            const QString command = request.value("command").toString();
+            require(!command.isEmpty() && response.value("version") == QJsonValue(1)
+                    && !request.value("id").toString().isEmpty() && request.value("id") == response.value("id"),
+                    "Core response must match its v1 request");
+            window.instance_ = response.value("instance").toString();
+            window.helloReady_ = true;
+            window.handleReply(command, response);
+            require(window.helloReady_ && window.state_ == response.value("status").toObject().value("State").toString(),
+                    "Desktop must accept the response status");
+            if (command == "events")
+                require(window.statusNeeded_, "lost history must schedule resynchronization");
+        }
+        return 0;
+    }
+
     static void captivePortalHint() {
         const QVariant previousNotifications = QSettings().value("app/notifications");
         QSettings().setValue("app/notifications", false);
@@ -3778,6 +3804,9 @@ struct ConnectionManagementTest {
                 } else if (command == "events") {
                     extra = {{"cursor", 12}, {"dropped", dropped}};
                     if (invalidCursor) extra.insert("error", "invalid_cursor");
+                } else if (command == "stats_snapshot") {
+                    extra.insert("stats_snapshot", QJsonObject{{"status", status}, {"counters",
+                        QJsonObject{{"bytes_up", bytes}, {"bytes_down", bytes}, {"dns_queries", 17}}}});
                 } else if (command == "stats") {
                     extra.insert("stats", QJsonObject{{"bytes_up", bytes}, {"bytes_down", bytes}});
                 }
@@ -3839,6 +3868,10 @@ struct ConnectionManagementTest {
         require(requests - requestBaseline <= 8, "frequent ticks must coalesce background work without a request storm");
         request("stats");
         require(window.statsClock_.isValid(), "stats must establish monotonic baseline");
+        request("stats_snapshot");
+        require(window.sessionStatsLabel_->text().contains("17") && window.sessionStatsLabel_->text().contains("Unavailable"),
+                "snapshot must preserve available and missing counters independently");
+        require(window.trayTraffic_.contains("↑"), "closed statistics dialog must still update tray traffic");
         bytes = 10;
         request("stats");
         require(!window.trafficLabel_->text().contains("/s"), "counter decrease must reset rate");

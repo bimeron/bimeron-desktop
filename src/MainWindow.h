@@ -305,6 +305,8 @@ private:
     class GeoDataUpdater *geoDataUpdater_ = nullptr;
     bool automaticStart_ = false;
     QString instance_;
+    int statsAttempt_ = 0;
+    bool sessionBoundStats_ = false;
     QString sessionId_;
     QJsonObject capabilities_;
     bool autoConnectAttempted_ = false;

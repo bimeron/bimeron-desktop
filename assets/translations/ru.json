@@ -1,4 +1,12 @@
 {
+  "Current session: %1": "Текущий сеанс: %1",
+  "Statistics": "Статистика",
+  "Active now": "Активно сейчас",
+  "Total": "Всего",
+  "Errors": "Ошибок",
+  "DNS: %1 requests / %2 errors": "DNS: запросов %1 / ошибок %2",
+  "Routes: proxy %1, direct %2, blocked %3": "Маршруты: прокси %1, напрямую %2, заблокировано %3",
+  "Routes: VPN %1, direct %2, blocked %3": "Маршруты: VPN %1, напрямую %2, заблокировано %3",
   "Client public key": "Публичный ключ клиента",
   "Copy": "Копировать",
   "Generate preshared key": "Сгенерировать предварительно согласованный ключ",
