@@ -3872,6 +3872,28 @@ struct ConnectionManagementTest {
         require(window.sessionStatsLabel_->text().contains("17") && window.sessionStatsLabel_->text().contains("Unavailable"),
                 "snapshot must preserve available and missing counters independently");
         require(window.trayTraffic_.contains("↑"), "closed statistics dialog must still update tray traffic");
+        const auto originalSession = status.value("Session").toObject();
+        auto proxySession = originalSession;
+        proxySession.insert("mode", "proxy");
+        status.insert("Session", proxySession);
+        request("stats_snapshot");
+        require(window.sessionStatsLabel_->text().contains("Routes: proxy")
+                && window.sessionStatsLabel_->text().contains("direct")
+                && window.sessionStatsLabel_->text().contains("blocked"), "proxy route labels survive migration");
+        const auto originalAttempt = status.value("Attempt");
+        status.insert("Attempt", originalAttempt.toInt() + 1);
+        request("stats_snapshot");
+        require(!window.trayTraffic_.contains("/s"), "a new attempt must start a fresh speed baseline");
+        auto nativeStatsSession = originalSession;
+        nativeStatsSession.insert("backend", "ikev2");
+        nativeStatsSession.insert("stats_unavailable", true);
+        status.insert("Session", nativeStatsSession);
+        request("stats_snapshot");
+        require(!window.statsClock_.isValid() && window.sessionStatsLabel_->text() == "Unavailable"
+                && window.trayTraffic_ == "Traffic: —", "native backend must clear previous counters and tray");
+        status.insert("Session", originalSession);
+        status.insert("Attempt", originalAttempt);
+        request("stats");
         bytes = 10;
         request("stats");
         require(!window.trafficLabel_->text().contains("/s"), "counter decrease must reset rate");
