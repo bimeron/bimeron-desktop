@@ -3425,6 +3425,8 @@ void MainWindow::startSubscription(int index) {
                 connectionLabel_->setText(tr("Could not save the private Xray JSON record."));
             } else {
                 startReadyXray_ = true;
+                startReadyResume_ = {};
+                startWireGuardData_.clear();
                 startUsesGeoData_ = false;
                 operation_ = "start";
             }
@@ -4260,11 +4262,13 @@ void MainWindow::updateConnectionButton() {
         const bool enabled = supported && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
             && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
             && (active || (choice && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")));
-        const bool warnDisconnect = supported && active && reconnectView_.disconnectVpn;
+        const bool warnDisconnect = supported && active && reconnectView_.warnDisconnect;
         const QString hint = !supported ? tr("This build lacks the Core interface required to connect Xray JSON profiles.")
             : !active && !choice ? tr("Choose a profile before connecting again.")
             : warnDisconnect ? tr("Internet will work without VPN protection.") : QString();
-        button->setText(warnDisconnect ? tr("Disconnect VPN") : supported && active ? tr("Disconnect") : tr("Connect"));
+        button->setText(!operation_.isEmpty() ? tr("Please wait…")
+            : state_ == "stopping" ? tr("Disconnecting…")
+            : supported && active ? tr("Disconnect") : tr("Connect"));
         button->setToolTip(hint);
         button->parentWidget()->setToolTip(enabled ? QString{} : hint);
         button->setAttribute(Qt::WA_TransparentForMouseEvents, !enabled && !hint.isEmpty());
