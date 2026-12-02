@@ -353,6 +353,8 @@ GitHub Actions `Desktop CI` runs on pushes, pull requests and manual dispatch. I
 
 `developer-mode-test` checks session activation/restart, local IPC routing and peer-process rejection, canceled requests, and invalid executable handling. It uses isolated settings and the offscreen platform on Linux, never elevates or changes the installed service. On Windows its Add-profile Paste fixture writes the real session clipboard: it retries the write for up to 5 seconds, restores the previous clipboard content, and fails with `Fixture could not write the system clipboard` when another process keeps the clipboard open, separately from a dialog that does not react. Real elevated daemon switching still requires integration checks. The session-only Development tab accepts a local Core executable at runtime without changing the bundled package payload; see [developer mode](developer-mode.md).
 
+MSVC builds `developer-mode-test` with `/bigobj` to accommodate the combined
+connection, profile and subscription fixtures on ARM64.
 The same executable includes `ConnectionManagementTest.h` fixtures for authoritative
 startup state, profile stop/cleanup/start ordering, ambiguous start and stop
 timeouts, instance and session changes, dropped events, cursor recovery, monotonic

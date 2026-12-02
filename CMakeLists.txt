@@ -184,6 +184,9 @@ if(BUILD_TESTING)
         PREFIX "/icons" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons" FILES ${BIMERON_ICON_FILES})
     target_include_directories(developer-mode-test PRIVATE src)
     target_link_libraries(developer-mode-test PRIVATE Qt6::Widgets Qt6::Network core-update)
+    if(MSVC)
+        target_compile_options(developer-mode-test PRIVATE /bigobj)
+    endif()
     target_compile_definitions(developer-mode-test PRIVATE
         NATIVE_IKEV2_TRANSPORT_TESTING
         BIMERON_CONTROL_FIXTURE_ENDPOINTS

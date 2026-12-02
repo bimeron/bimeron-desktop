@@ -69,8 +69,8 @@ GUI, CLI and broker bytes, repair, private profile and selection persistence,
 service Hello before Connect. Verify managed TCP, UDP and DNS through the
 connected session, then Stop and check restoration against the saved network
 state. Test Windows quiet deferral for a distinct running Core with the
-existing preflight and use the supported interactive servicing path for the
-upgrade. Run the Debian 12 ARM64 case in isolation from the host's SSH,
+existing preflight, service Core separately with the reviewed local payload,
+and retry the MSI after verifying the running Core image. Run the Debian 12 ARM64 case in isolation from the host's SSH,
 management and default routes and existing server connections.
 
 Release enablement requires both sanitized arrays (5 and 40 entries) to match Xray behavior on Windows and Linux, including HTTP/TLS sniffing with `routeOnly=false`, DNS, routing and balancing. Desktop Connect still requires v1 capability from both the CLI and the live service.
