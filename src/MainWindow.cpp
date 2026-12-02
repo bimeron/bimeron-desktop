@@ -636,6 +636,7 @@ QWidget *MainWindow::profilesPage() {
     auto *titleRow = new QHBoxLayout;
     titleRow->addWidget(title, 1);
     auto *diagnostics = new QPushButton(tr("Diagnostics"));
+    diagnostics->setObjectName("openDiagnostics");
     titleRow->addWidget(diagnostics);
     layout->addLayout(titleRow);
 #else

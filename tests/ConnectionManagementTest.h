@@ -1959,6 +1959,35 @@ struct ConnectionManagementTest {
         QSettings().setValue("app/theme", app.arguments().contains("--preview-dark") ? "dark" : "light");
         applyThemePalette(app);
         MainWindow window;
+#ifdef Q_OS_WIN
+        if (app.arguments().contains("--statistics-preview")) {
+            window.core_.cancel();
+            for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+            window.helloReady_ = true;
+            window.instance_ = "fixture";
+            const QJsonObject session{{"id", "fixture-session"}, {"profile_name", "Example VPN"},
+                                      {"active", true}, {"mode", "vpn"}};
+            const QJsonObject status{{"State", "connected"}, {"Attempt", 1}, {"Session", session}};
+            QJsonObject response{{"instance", "fixture"}, {"status", status}};
+            window.handleReply("status", response);
+            const QJsonObject counters{{"tcp_active", 3}, {"tcp_total", 1250}, {"tcp_failed", 9},
+                {"udp_active", 1}, {"udp_total", 204}, {"udp_failed", 0}, {"dns_queries", 112},
+                {"dns_failed", 2}, {"routed_proxy", 810}, {"routed_direct", 260}, {"routed_block", 4},
+                {"bytes_up", 730000}, {"bytes_down", 1340000}};
+            response.insert("stats_snapshot", QJsonObject{{"status", status}, {"counters", counters}});
+            window.handleReply("stats_snapshot", response);
+            window.resize(720, 600);
+            window.show();
+            auto *open = window.findChild<QPushButton *>("openDiagnostics");
+            require(open && open->isVisible(), "profile header must expose diagnostics");
+            open->click();
+            app.processEvents();
+            auto *dialog = qobject_cast<QDialog *>(window.sessionStatsLabel_->window());
+            require(dialog && dialog->isVisible() && dialog->isModal(), "statistics must open in a modal dialog");
+            require(dialog->grab().save(destination), "save session statistics");
+            return 0;
+        }
+#endif
         if (app.arguments().contains("--shadowtls-preview")) {
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
