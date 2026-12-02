@@ -648,7 +648,9 @@ static void wireGuardEditor(const QString &directory) {
         require(draft.isWireGuard() && tabs(draft)->isTabVisible(tabIndex(draft, "WireGuard")));
         require(!draft.findChild<QLineEdit *>("wireGuardClientPublicKey") && !draft.findChild<QPushButton *>("wireGuardGeneratePsk"));
         require(draft.findChild<QLineEdit *>("wireGuardInterface_PrivateKey")->text().isEmpty());
-        draft.findChild<QLineEdit *>("profileName")->setText("Created");
+        auto *name = draft.findChild<ProfileNameEdit *>("profileName");
+        require(name);
+        name->setText("Created");
         draft.findChild<QLineEdit *>("wireGuardInterface_PrivateKey")->setText(privateKey);
         draft.findChild<QLineEdit *>("wireGuardPeer_Endpoint")->setText("vpn.example:51820");
         const QString created = draft.wireGuardText();

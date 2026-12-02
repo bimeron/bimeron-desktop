@@ -290,9 +290,6 @@ WireGuardForm::WireGuardForm(QFormLayout *networkForm, const QString &coreExecut
             emit edited();
         });
     }
-    setTabOrder(edits_.value("Peer/PersistentKeepalive"), reservedBytes_.front());
-    setTabOrder(reservedBytes_[0], reservedBytes_[1]);
-    setTabOrder(reservedBytes_[1], reservedBytes_[2]);
     QLabel *reservedProblem = nullptr;
     auto *reservedRow = problemRow(reserved, &reservedProblem);
     rows_.insert(reservedField(), reservedRow);
@@ -310,6 +307,9 @@ WireGuardForm::WireGuardForm(QFormLayout *networkForm, const QString &coreExecut
     amneziaToggle_->setIconSize(QSize(16, 16));
     amneziaToggle_->setAutoRaise(true);
     layout->addWidget(amneziaToggle_, 0, Qt::AlignLeft);
+    setTabOrder(edits_.value("Peer/PersistentKeepalive"), reservedBytes_.front());
+    setTabOrder(reservedBytes_[0], reservedBytes_[1]);
+    setTabOrder(reservedBytes_[1], reservedBytes_[2]);
     setTabOrder(reservedBytes_.back(), amneziaToggle_);
     amneziaBody_ = new QWidget;
     amneziaBody_->setObjectName("amneziaParameters");

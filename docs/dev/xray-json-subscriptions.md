@@ -54,6 +54,25 @@ Run CTest with `BIMERON_XRAY_JSONC_CORE` set to the checksum-verified syntax-cap
 
 ## Desktop adapter acceptance
 
+For Desktop #103 integration, keep the published Core pins in the tracked tree.
+Build the local Desktop 0.4.2 qualification packages from a source snapshot
+with a recorded version and Core pin diff. Verify the candidate archive and
+every extracted file before assembly. Record the exact Desktop and Core source
+revisions, build flags, package hashes, extracted payload and repair hashes,
+and the running service identity. A local candidate does not establish a
+published Core release pin.
+
+For each installed runtime target, exercise a clean install and an upgrade
+from the signed Desktop 0.4.1 release with bundled Core v0.4.0. Verify installed
+GUI, CLI and broker bytes, repair, private profile and selection persistence,
+5-entry and 40-entry file and HTTPS imports, safe errors, and an authenticated
+service Hello before Connect. Verify managed TCP, UDP and DNS through the
+connected session, then Stop and check restoration against the saved network
+state. Test Windows quiet deferral for a distinct running Core with the
+existing preflight and use the supported interactive servicing path for the
+upgrade. Run the Debian 12 ARM64 case in isolation from the host's SSH,
+management and default routes and existing server connections.
+
 Release enablement requires both sanitized arrays (5 and 40 entries) to match Xray behavior on Windows and Linux, including HTTP/TLS sniffing with `routeOnly=false`, DNS, routing and balancing. Desktop Connect still requires v1 capability from both the CLI and the live service.
 
 Run `developer-mode-test --xray-candidate` only against an idle, isolated Core test service. Set `BIMERON_XRAY_CANDIDATE_SOURCE` to a synthetic mixed array with a runnable proxy in the first entry. The test imports the file, restores the saved selection, starts from a private record and disconnects. A managed traffic harness can set `BIMERON_XRAY_CANDIDATE_TRAFFIC_DONE` to a fresh marker path. In that case the test disconnects after the harness creates the marker.
