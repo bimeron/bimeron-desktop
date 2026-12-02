@@ -24,14 +24,24 @@ int main(int argc, char **argv) {
     }
     using MsiHandoff::Outcome;
     using MsiHandoff::select;
-    if (select(std::nullopt, false, true, false) != Outcome::Waiting ||
-        select(0, false, true, false) != Outcome::LaunchNew ||
-        select(1603, true, false, false) != Outcome::LaunchOld ||
-        select(1603, false, true, false) != Outcome::Recovery ||
-        select(0, true, true, false) != Outcome::Recovery ||
-        select(0, false, true, true) != Outcome::Recovery ||
-        select(3010, false, true, false) != Outcome::WaitForReboot ||
-        select(1641, false, true, true) != Outcome::WaitForReboot) return 26;
+    if (select(std::nullopt, false, true, false, true) != Outcome::Waiting ||
+        select(0, false, true, false, true) != Outcome::LaunchNew ||
+        select(0, false, true, false, false) != Outcome::Recovery ||
+        select(1603, true, false, false, false) != Outcome::LaunchOld ||
+        select(1603, false, true, false, true) != Outcome::Recovery ||
+        select(0, true, true, false, false) != Outcome::Recovery ||
+        select(0, false, true, true, true) != Outcome::Recovery ||
+        select(3010, false, true, false, true) != Outcome::WaitForReboot ||
+        select(1641, false, true, true, true) != Outcome::WaitForReboot) return 26;
+    using MsiHandoff::MsiResult;
+    using MsiHandoff::terminalResult;
+    if (terminalResult(1603, true, true, false) != MsiResult::Failure ||
+        terminalResult(0, true, true, false) != MsiResult::Success ||
+        terminalResult(0, false, true, false) != MsiResult::Unverifiable ||
+        terminalResult(0, true, true, true) != MsiResult::Unverifiable ||
+        terminalResult(3010, true, true, false) != MsiResult::Unverifiable ||
+        terminalResult(1641, true, true, false) != MsiResult::Unverifiable ||
+        terminalResult(std::nullopt, true, true, false) != MsiResult::Unverifiable) return 27;
     using InstallerCore::older;
     const QString h1(64, 'a'), h2(64, 'b'), r1(40, 'a'), r2(40, 'b');
     const struct {QString a,b,r,s; bool differs;} identities[]={
@@ -161,12 +171,12 @@ int main(int argc, char **argv) {
     if (!delayed.waitForStarted(3000)) return 27;
     const InstallerPreflight::FileHandle client(OpenProcess(
         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(delayed.processId())));
-    if (!client || select(MsiHandoff::observedExit(client.get()), false, true, false) != Outcome::Waiting)
+    if (!client || select(MsiHandoff::observedExit(client.get()), false, true, false, true) != Outcome::Waiting)
         return 28;
     if (delayed.write("x", 1) != 1) return 29;
     delayed.closeWriteChannel();
     if (!delayed.waitForFinished(3000) ||
-        select(MsiHandoff::observedExit(client.get()), false, true, false) != Outcome::LaunchNew)
+        select(MsiHandoff::observedExit(client.get()), false, true, false, true) != Outcome::LaunchNew)
         return 29;
 
     const InstallerPreflight::FileHandle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));

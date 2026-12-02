@@ -2,3 +2,4 @@
 # Hash-verified shared fixtures must keep exact bytes on every checkout.
 tests/fixtures/ikev2-error-*.json -text
 packaging/linux/postinst text eol=lf
+tests/data/msi-core-update-role-v1.json -text

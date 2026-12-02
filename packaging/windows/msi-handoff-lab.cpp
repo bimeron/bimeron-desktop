@@ -151,6 +151,14 @@ bool installedMatches(const Identity &expected) {
         QDir::toNativeSeparators(expected.path), Qt::CaseInsensitive) == 0
         && matchesFile(registeredPath, expected.digest);
 }
+// A mismatched package, unreadable registration or changed GUI is not evidence of removal.
+bool machineProductAbsent(const Identity &identity) {
+    DWORD length = 0;
+    return MsiGetProductInfoExW(identity.product.toStdWString().c_str(), nullptr,
+                                MSIINSTALLCONTEXT_MACHINE, L"PackageCode", nullptr, &length)
+        == ERROR_UNKNOWN_PRODUCT;
+}
+
 #ifdef BIMERON_MSI_HANDOFF_LAB_EXECUTION
 bool unelevatedInteractiveSession() {
     DWORD session = 0;
@@ -275,7 +283,7 @@ int runLab(const QJsonObject &receipt, const Identity &old, const Identity &next
     operation.setStaleLockTime(0);
     const auto origin = MsiHandoff::inheritedHandle(originValue);
     if (!operation.tryLock(0) || !authenticatedDesktop(origin.get(), old)
-        || !installedMatches(old) || installedMatches(next) || rebootPending()) return 5;
+        || !installedMatches(old) || !machineProductAbsent(next) || rebootPending()) return 5;
     static const QRegularExpression pipeName(QStringLiteral(R"(\ABimeronDesktopHandoffLab-[0-9a-f-]{36}\z)"));
     if (!pipeName.match(channel).hasMatch()) return 5;
     QLocalSocket socket;
@@ -289,7 +297,7 @@ int runLab(const QJsonObject &receipt, const Identity &old, const Identity &next
         || socket.read(1) != "C") return 5;
     socket.disconnectFromServer();
     if (WaitForSingleObject(origin.get(), 15000) != WAIT_OBJECT_0 || !InstallerPreflight::desktopIsClosed()
-        || !installedMatches(old) || installedMatches(next) || rebootPending()) {
+        || !installedMatches(old) || !machineProductAbsent(next) || rebootPending()) {
         return labRecoveryRequired();
     }
     QElapsedTimer elapsed;
@@ -309,7 +317,7 @@ int runLab(const QJsonObject &receipt, const Identity &old, const Identity &next
                     *result, startedUtc.constData(), terminalUtc.constData(), static_cast<long long>(elapsed.elapsed()),
                     int(oldVerified), int(newVerified), int(pending));
     }
-    const auto outcome = MsiHandoff::select(result, oldVerified, newVerified, pending);
+    const auto outcome = MsiHandoff::select(result, oldVerified, newVerified, pending, machineProductAbsent(old));
     if (outcome == MsiHandoff::Outcome::WaitForReboot) {
         std::puts("lab_wait_reboot");
         return 7;
@@ -319,7 +327,7 @@ int runLab(const QJsonObject &receipt, const Identity &old, const Identity &next
         const auto &expected = launchNew ? next : old;
         const auto relaunched = launchDesktop(expected, mode);
         if (relaunched && authenticatedDesktop(relaunched.get(), expected)
-            && MsiHandoff::select(result, installedMatches(old), installedMatches(next), rebootPending()) == outcome) {
+            && MsiHandoff::select(result, installedMatches(old), installedMatches(next), rebootPending(), machineProductAbsent(old)) == outcome) {
             std::puts(launchNew ? "lab_new_gui_acknowledged" : "lab_old_gui_acknowledged");
             return 0;
         }

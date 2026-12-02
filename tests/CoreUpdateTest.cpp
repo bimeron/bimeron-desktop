@@ -1,6 +1,7 @@
 #include "../src/DesktopHandoffDirective.h"
 #include "CoreUpdate.h"
 #include "DesktopMsiManifest.h"
+#include "MsiCoreUpdateRole.h"
 #include "CoreUpdater.h"
 #include "TrustedCore.h"
 #include "RepairBootstrap.h"
@@ -38,6 +39,23 @@ int main(int argc, char **argv) {
         QJsonArray received;
         for (int i = 3; i < argc; ++i) received.append(QString::fromLocal8Bit(argv[i]));
         return record.open(QIODevice::WriteOnly) && record.write(QJsonDocument(received).toJson()) > 0 ? 0 : 1;
+    }
+    QFile roleFixture(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("data/msi-core-update-role-v1.json"));
+    require(roleFixture.open(QIODevice::ReadOnly), "open shared role fixture");
+    const auto fixtureBytes = roleFixture.readAll();
+    require(QCryptographicHash::hash(fixtureBytes, QCryptographicHash::Sha256).toHex() ==
+            "0aa3a265f3e8862e88a79085aa60739f5f457366669d115a702698a1cf976157", "shared fixture digest");
+    const auto fixture = QJsonDocument::fromJson(fixtureBytes).object();
+    const auto vectors = fixture.value("vectors").toArray();
+    require(vectors.size() == 17, "shared role vector count");
+    for (const auto &entry : vectors) {
+        const auto v = entry.toObject();
+        const auto role = v.value("role").toString();
+        const auto key = QByteArray::fromBase64(fixture.value("public_keys").toObject().value(role).toString().toLatin1());
+        const auto expected = fixture.value("expected").toObject().value(role).toObject();
+        const bool accepted = MsiCoreUpdateRole::verify(v.value("manifest").toString().toUtf8(),
+            v.value("signature").toString().toLatin1(), key, v.value("floor").toInteger(), expected);
+        require(accepted == v.value("accept").toBool(), qPrintable(v.value("name").toString()));
     }
     require(!RepairBootstrap::available(), "test binary must not embed privileged payload");
     require(!RepairBootstrap::authenticatedChild(0, 0), "bootstrap rejects absent parent/process identity");
