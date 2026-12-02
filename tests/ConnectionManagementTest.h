@@ -707,8 +707,25 @@ struct ConnectionManagementTest {
         const auto encodedGroup = ProfileFlag::fromName(encoded, false);
         require(encodedProfile.name == "RU%20Node" && encodedProfile.icon.cacheKey() == russian.icon.cacheKey()
             && encodedGroup.name == encoded && encodedGroup.icon.isNull(), "only profiles decode the flag token");
+        const auto decodedSpaces = ProfileFlag::fromName(encoded, true, true);
+        require(decodedSpaces.name == "RU Node" && decodedSpaces.encoded && decodedSpaces.offset == 0
+            && decodedSpaces.length == 24, "encoded extraction retains the token span and decodes display spaces");
         const auto keycap = ProfileFlag::fromName(QStringLiteral("7️⃣ 🇷🇺 RU Node"));
         require(keycap.icon.isNull(), "a preceding keycap counts as emoji");
+        for (const auto &prefix : {QStringLiteral("\u00A9"), QStringLiteral("\U0001F1E6"),
+                                  QStringLiteral("#\u20E3"), QStringLiteral("\U0001F1FF\U0001F1FF")}) {
+            const auto literalName = prefix + QStringLiteral(" 🇷🇺 RU Node");
+            const auto encodedName = prefix + ' ' + encoded;
+            for (const auto &name : {literalName, encodedName}) {
+                const auto flag = ProfileFlag::fromName(name);
+                require(flag.name == name && flag.icon.isNull(), "only a supported first emoji flag is extracted");
+            }
+            const auto group = ProfileFlag::fromName(literalName, false);
+            require(group.name == literalName && group.icon.isNull(), "earlier emoji also block group flags");
+        }
+        const auto literalGroup = ProfileFlag::fromName(encoded + QStringLiteral(" 🇷🇺"), false);
+        require(literalGroup.name == encoded && literalGroup.icon.cacheKey() == russian.icon.cacheKey(),
+            "group titles skip encoded flags and extract literal flags");
 
         QTemporaryDir normal;
         require(normal.isValid(), "temporary normal profile root");

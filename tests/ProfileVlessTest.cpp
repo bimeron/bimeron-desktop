@@ -13,6 +13,7 @@
 
 #include <QApplication>
 #include <QAccessible>
+#include <QAction>
 #include <QScrollArea>
 #include <QAction>
 #include <QMenu>
