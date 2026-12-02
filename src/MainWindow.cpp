@@ -2957,8 +2957,6 @@ void MainWindow::removeProfile() {
         profileList_->setFocus();
         return;
     }
-    QFile::remove(profiles_[row].path);
-    profiles_.removeAt(row);
     QString error;
     if (!ProfileStore::removeProfileFiles(profiles_[row].path, &error)) {
         QMessageBox::warning(this, tr("Delete profile"), error);
