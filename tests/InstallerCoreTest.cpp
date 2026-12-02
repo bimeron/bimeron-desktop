@@ -1,11 +1,37 @@
 #include "InstallerCore.h"
+#include "../packaging/windows/msi-handoff-outcome.h"
 #include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#include "../packaging/windows/installer-preflight-digest.h"
+#include "../packaging/windows/installer-preflight-process.h"
+#include "../packaging/windows/msi-handoff-lab-ack.h"
+#include <QDir>
+#include <QThread>
+#endif
 int main(int argc, char **argv) {
     QCoreApplication app(argc,argv);
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--fake-delayed-success"))
+        return std::getchar() == 'x' ? 0 : 1;
+    if (app.arguments().contains("--fake-desktop-process")) {
+        QThread::sleep(10);
+        return 0;
+    }
+#endif
     if(app.arguments().contains("--fake-failure")) return 7;
     if(app.arguments().contains("--fake-version")) {
         printf("{\"version\":\"0.2.0-beta.1\"}"); return 0;
     }
+    using MsiHandoff::Outcome;
+    using MsiHandoff::select;
+    if (select(std::nullopt, false, true, false) != Outcome::Waiting ||
+        select(0, false, true, false) != Outcome::LaunchNew ||
+        select(1603, true, false, false) != Outcome::LaunchOld ||
+        select(1603, false, true, false) != Outcome::Recovery ||
+        select(0, true, true, false) != Outcome::Recovery ||
+        select(0, false, true, true) != Outcome::Recovery ||
+        select(3010, false, true, false) != Outcome::WaitForReboot ||
+        select(1641, false, true, true) != Outcome::WaitForReboot) return 26;
     using InstallerCore::older;
     const QString h1(64, 'a'), h2(64, 'b'), r1(40, 'a'), r2(40, 'b');
     const struct {QString a,b,r,s; bool differs;} identities[]={
@@ -35,6 +61,125 @@ int main(int argc, char **argv) {
     fixture.close();
     if(InstallerCore::digest(fixture.fileName())!="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ||
        !InstallerCore::digest(dir.filePath("missing")).isEmpty()) return 16;
+#ifdef Q_OS_WIN
+    // Exercise the actual native preflight digest check without querying or
+    // changing any service registration on the test host.
+    constexpr auto pinned = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const auto native = QDir::toNativeSeparators(fixture.fileName()).toStdWString();
+    {
+        const auto pinnedFile = InstallerPreflight::openPinnedFile(native, pinned);
+        if (!pinnedFile || fixture.open(QIODevice::Append)) return 17;
+    }
+    using InstallerPreflight::canRetainRunningCore;
+    SERVICE_STATUS_PROCESS live{};
+    live.dwProcessId = GetCurrentProcessId();
+    live.dwCurrentState = SERVICE_RUNNING;
+    const auto self = app.applicationFilePath();
+    const auto selfPath = QDir::toNativeSeparators(self).toStdWString();
+    const auto selfHash = InstallerCore::digest(self).toStdString();
+    const auto stable = [&](SERVICE_STATUS_PROCESS &result) { result = live; return true; };
+    const auto changed = [&](SERVICE_STATUS_PROCESS &result) { result = live; ++result.dwProcessId; return true; };
+    if (!canRetainRunningCore(selfPath, selfHash, live, L"2", stable)
+        || canRetainRunningCore(native, pinned, live, L"2", stable)
+        || canRetainRunningCore(selfPath, selfHash, live, L"2", changed)
+        || canRetainRunningCore(selfPath, selfHash, live, L"2", [](auto &) { return false; })
+        || canRetainRunningCore(selfPath, selfHash, live, L"5", stable)) return 36;
+    using InstallerPreflight::canRetainBundledCore;
+    if (!canRetainBundledCore(selfPath, selfHash, live, L"2", stable)
+        || canRetainBundledCore(native, pinned, live, L"2", stable)
+        || canRetainBundledCore(selfPath, selfHash, live, L"", stable)
+        || canRetainBundledCore(selfPath, selfHash, live, L"2", changed)) return 46;
+    for (const DWORD state : {SERVICE_STOPPED, SERVICE_STOP_PENDING}) {
+        live.dwCurrentState = state;
+        if (canRetainRunningCore(selfPath, selfHash, live, L"2", stable)) return 45;
+    }
+    live.dwCurrentState = SERVICE_RUNNING;
+    SERVICE_STATUS_PROCESS stopped{};
+    stopped.dwCurrentState = SERVICE_STOPPED;
+    const auto staysStopped = [&](SERVICE_STATUS_PROCESS &result) { result = stopped; return true; };
+    if (!canRetainBundledCore(selfPath, selfHash, stopped, L"2", staysStopped)
+        || canRetainBundledCore(selfPath, selfHash, stopped, L"2", stable)
+        || canRetainBundledCore(selfPath, selfHash, live, L"2", staysStopped)) return 47;
+    for (const DWORD state : {SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_PAUSED,
+                              SERVICE_PAUSE_PENDING, SERVICE_CONTINUE_PENDING}) {
+        auto transitional = stopped;
+        transitional.dwCurrentState = state;
+        if (canRetainBundledCore(selfPath, selfHash, transitional, L"2", stable)) return 48;
+    }
+    // Replace the name of a hard link to the running image with a byte-identical
+    // copy. The configured path and digest stay constant; the file object changes.
+    QTemporaryDir links(QFileInfo(self).absolutePath() + "/retained-image-XXXXXX");
+    if (!links.isValid() || !QDir(links.path()).mkdir("slot")) return 41;
+    const QString replacement = links.filePath("slot/replacement.exe");
+    const auto alias = QDir::toNativeSeparators(replacement).toStdWString();
+    if (!CreateHardLinkW(alias.c_str(), selfPath.c_str(), nullptr)) return 42;
+    if (!canRetainRunningCore(alias, selfHash, live, L"2", stable)) return 43;
+    if (!QDir(links.path()).rename("slot", "previous") || !QDir(links.path()).mkdir("slot")) return 44;
+    if (!QFile::copy(self, replacement) || canRetainRunningCore(alias, selfHash, live, L"2", stable)
+        || canRetainBundledCore(alias, selfHash, live, L"2", stable)) return 37;
+    HANDLE restricted = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &restricted,
+                         SYNCHRONIZE, FALSE, 0)) return 38;
+    InstallerPreflight::FileHandle limited(restricted);
+    const auto ownImage = InstallerPreflight::openPinnedFile(selfPath, selfHash, GENERIC_READ | FILE_EXECUTE);
+    if (!ownImage || InstallerPreflight::processMapsFile(limited.get(), ownImage.get())) return 39;
+    if (!InstallerPreflight::matchesPinnedDigest(native, pinned)) return 30;
+    if (InstallerPreflight::matchesPinnedDigest(native, "") ||
+        InstallerPreflight::matchesPinnedDigest(native, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") ||
+        InstallerPreflight::matchesPinnedDigest(QDir::toNativeSeparators(dir.filePath("missing")).toStdWString(), pinned) ||
+        InstallerPreflight::matchesPinnedDigest(QDir::toNativeSeparators(dir.path()).toStdWString(), pinned))
+        return 18;
+    if (!fixture.open(QIODevice::Append) || fixture.write("d") != 1) return 19;
+    fixture.close();
+    if (InstallerPreflight::matchesPinnedDigest(native, pinned)) return 20;
+    if (!fixture.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 21;
+    fixture.close();
+    if (InstallerPreflight::matchesPinnedDigest(native, pinned)) return 22;
+    const QString fakeDesktop = dir.filePath("bimeron-desktop.exe");
+    if (!QFile::copy(app.applicationFilePath(), fakeDesktop)) return 23;
+    QProcess process;
+    process.start(fakeDesktop, {"--fake-desktop-process"});
+    if (!process.waitForStarted(3000)) return 24;
+    const bool refusedWhileRunning = !InstallerPreflight::desktopIsClosed()
+        && process.state() == QProcess::Running;
+    live.dwProcessId = static_cast<DWORD>(process.processId());
+    const auto childPath = QDir::toNativeSeparators(fakeDesktop).toStdWString();
+    if (canRetainRunningCore(childPath, selfHash, live, L"2", [&](SERVICE_STATUS_PROCESS &result) {
+            result = live;
+            process.kill();
+            process.waitForFinished();
+            // Even a stale/recycled matching numeric PID cannot revive the original handle.
+            return true;
+        })) return 40;
+
+    if (!refusedWhileRunning) return 25;
+
+    // A registration that looks ready during an installer invocation must not
+    // authorize a launch until the retained client process handle is signaled.
+    QProcess delayed;
+    delayed.start(app.applicationFilePath(), {"--fake-delayed-success"});
+    if (!delayed.waitForStarted(3000)) return 27;
+    const InstallerPreflight::FileHandle client(OpenProcess(
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(delayed.processId())));
+    if (!client || select(MsiHandoff::observedExit(client.get()), false, true, false) != Outcome::Waiting)
+        return 28;
+    if (delayed.write("x", 1) != 1) return 29;
+    delayed.closeWriteChannel();
+    if (!delayed.waitForFinished(3000) ||
+        select(MsiHandoff::observedExit(client.get()), false, true, false) != Outcome::LaunchNew)
+        return 29;
+
+    const InstallerPreflight::FileHandle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    HANDLE acknowledgement = nullptr;
+    if (!ready || WaitForSingleObject(ready.get(), 0) != WAIT_TIMEOUT
+        || !DuplicateHandle(GetCurrentProcess(), ready.get(), GetCurrentProcess(), &acknowledgement,
+                            0, FALSE, DUPLICATE_SAME_ACCESS))
+        return 31;
+    if (MsiHandoff::signalLabReady(QString::number(quintptr(acknowledgement))) != 0
+        || WaitForSingleObject(ready.get(), 0) != WAIT_OBJECT_0
+        || WaitForSingleObject(ready.get(), 0) != WAIT_TIMEOUT)
+        return 32;
+#endif
     const struct {const char *a,*b;bool want;} cases[]={
         {"0.2.0-beta.1","0.4.0-beta.1",true},
         {"0.4.0-beta.1","0.4.0",true},

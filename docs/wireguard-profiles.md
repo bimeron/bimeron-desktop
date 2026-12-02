@@ -262,3 +262,7 @@ capabilities. Set `BIMERON_WIREGUARD_LEGACY_CORE` to a document bridge build wit
 the Reserved capability to also check read-only handling for the saved pair.
 [Core #208](https://github.com/bimeron/bimeron-core/issues/208) tracks runtime support.
 Successful document editing verifies the CLI path. Transport requires a separate check.
+## Routing layout acceptance criteria
+
+Show the complete AllowedIPs value when it fits within two wrapped lines at the current width. For longer lists, show the network count and a Show all button. Its screen-bounded dialog lists one selectable, copyable CIDR per line and returns focus to Show all when closed. The network list must leave the rules and Save controls accessible. The AmneziaWG disclosure uses a compact, vertically centered chevron with a gap before its label and visible keyboard focus in both states.
+The routing table takes the remaining height and scrolls its rows independently of the header and action buttons. Start WG editors within the available screen height. Keep rule guidance collapsed initially and place routing limitations and database management together.

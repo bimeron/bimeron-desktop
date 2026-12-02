@@ -2,6 +2,8 @@
 #include <QDesktopServices>
 #include "MainWindow.h"
 #include "CoreUpdatePrompt.h"
+#include "CoreUpdateResume.h"
+#include "CoreUpdateStaging.h"
 #include "ElevationOwner.h"
 #include "WindowsTheme.h"
 #include "HiDpiCheckBox.h"
@@ -1087,8 +1089,9 @@ QWidget *MainWindow::settingsPage() {
     connect(serviceStartButton_, &QPushButton::clicked, this, &MainWindow::requestServiceStart);
     connect(serviceStopButton_, &QPushButton::clicked, this, [this] { runServiceCommand({"service", "stop"}, tr("Stopping service")); });
     connect(serviceUpdateButton_, &QPushButton::clicked, this, [this] {
-        if (!coreUpdatePrerequisite()) return;
-        updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+        // A postponed update installs directly, without downloading it again.
+        if (updater_.hasStaged()) offerCoreUpdate();
+        else checkCoreUpdate();
     });
     connect(serviceUninstallButton_, &QPushButton::clicked, this, [this] {
         if (QMessageBox::warning(this, tr("Remove service"), tr("The service must be stopped before removal. Remove the installed service and its files?"),
@@ -1103,46 +1106,14 @@ QWidget *MainWindow::settingsPage() {
     coreUpdateLabel_->setWordWrap(true);
     managementLayout->addWidget(coreUpdateLabel_);
     connect(&updater_, &CoreUpdater::statusChanged, coreUpdateLabel_, &QLabel::setText);
-    connect(&updater_, &CoreUpdater::ready, this, [this](const QString &version, const QString &path, const QString &digest) {
-        if (!coreUpdatePrerequisite()) { updater_.discardStaged(); return; }
-        if (!helloReady_ || statusNeeded_ || !operation_.isEmpty() || state_ == "stopping" || cleanupBlocked_) {
-            updater_.discardStaged();
-            return;
-        }
-        const QString confirmedInstance = instance_;
-        const QString confirmedSession = sessionId_;
-        // A held failed run counts as active: the update stops it and the profile starts again.
-        const auto prompt = CoreUpdatePrompt::prompt(version, state_, reconnect_, activeProxyMode());
-        const bool sessionActive = prompt.reconnect;
-        if (QMessageBox::question(this, tr("Core update ready"), prompt.text,
-                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
-            updater_.discardStaged();
-            return;
-        }
-        if (!helloReady_ || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_
-            || instance_ != confirmedInstance || sessionId_ != confirmedSession) {
-            updater_.discardStaged();
-            return;
-        }
-        autoConnectAttempted_ = true;
-        reconnectProfileAfterUpdate_ = sessionActive ? activeProfileId_ : QString{};
-        expectedCoreVersionAfterUpdate_ = version;
-        updater_.setInstalling(true);
-        coreUpdateCommand_ = true;
-        const QStringList arguments = TrustedCore::updateArguments(path, version, digest);
-        if (arguments.isEmpty() || !runServiceCommand(arguments, tr("Updating service"))) {
-            coreUpdateCommand_ = false;
-            reconnectProfileAfterUpdate_.clear();
-            expectedCoreVersionAfterUpdate_.clear();
-            updater_.setInstalling(false);
-            updater_.discardStaged();
-            if (coreUpdateLabel_->text() != tr("Update the GUI package to enable safe core updates") &&
-                coreUpdateLabel_->text() != tr("Core updates require a protected system installation of the GUI package"))
-                coreUpdateLabel_->setText(tr("Core update canceled or could not start"));
-        }
+    connect(&updater_, &CoreUpdater::ready, this, &MainWindow::offerCoreUpdate);
+    connect(&updater_, &CoreUpdater::stagedChanged, this, [this] {
+        serviceUpdateButton_->setText(updater_.hasStaged() ? tr("Install Core %1").arg(updater_.stagedVersion())
+                                                           : tr("Check for core update"));
     });
     QSettings().remove("app/coreBetaUpdates");
     betaUpdatesCheck_ = new HiDpiCheckBox(tr("Include beta core updates"));
+    connect(betaUpdatesCheck_, &QCheckBox::toggled, this, [this](bool on) { updater_.applyBetaSetting(on); });
     managementLayout->addWidget(betaUpdatesCheck_);
     coreUpdateLabel_->hide();
     betaUpdatesCheck_->hide();
@@ -2563,6 +2534,8 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     startReadyPath_.clear();
     startWireGuardData_.clear();
     stopRequested_ = false;
+    updateResidual_ = {};
+    startReadyResume_ = {};
     retryNowRequested_ = false;
     reconnect_ = {};
     reconnectView_ = {};
@@ -2655,8 +2628,9 @@ void MainWindow::toggleConnection() {
     }
 }
 
-bool MainWindow::startProfile(int row) {
-    if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_
+bool MainWindow::startProfile(int row, QJsonObject resume) {
+    if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty()
+        || (cleanupBlocked_ && (resume.isEmpty() || resume != updateResidual_))
         || nativeSession_ || sessionActive_ || (state_ != "disconnected" && state_ != "failed")) return false;
     if (row < 0 || row >= profiles_.size())
         return false;
@@ -2734,6 +2708,8 @@ bool MainWindow::startProfile(int row) {
         return false;
     }
     const QString mode = routingInterfaceValue(profileText, "Mode", "vpn");
+    if (!resume.isEmpty() && (mode != "vpn" ||
+        routingInterfaceValue(profileText, "KillSwitch", "false") != "true")) return false;
     const bool onlyAllowedIPs = routingAllowedIPsOnly(profileText);
     const QString routingConflict = routingCompatibilityError(profileText, capabilities_);
     if (!routingConflict.isEmpty()) {
@@ -2774,7 +2750,7 @@ bool MainWindow::startProfile(int row) {
     connect(process, &QProcess::readyReadStandardError, this, [process] { process->readAllStandardError(); });
     const auto sharedPaths = GeoDataSelection::instance()->paths();
     const auto finished = [this, process, path, generation, profileBytes, geoValidation, sharedPaths,
-                           wireGuardFile, wireGuardData, keyReference](int code, QProcess::ExitStatus status) {
+                           wireGuardFile, wireGuardData, keyReference, resume](int code, QProcess::ExitStatus status) {
         if (validationProcess_ != process || generation != connectionGeneration_) return;
         validationProcess_ = nullptr;
         process->deleteLater();
@@ -2792,11 +2768,13 @@ bool MainWindow::startProfile(int row) {
                 reportCoreUpdateResult(tr("Core was updated, but profile validation failed; reconnection was canceled"));
             reconnectResultProfileId_.clear();
         } else if (unchanged && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
-                   && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
+                   && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_)
+                   && (state_ == "disconnected" || state_ == "failed")) {
             for (const auto &profile : profiles_) {
                 if (QFileInfo(profile.path).absoluteFilePath() == path && QFileInfo::exists(path)) {
                     startReadyPath_ = path;
                     startWireGuardData_ = wireGuardFile ? wireGuardData : QByteArray();
+                    startReadyResume_ = resume;
                     startUsesGeoData_ = geoValidation; startSharedPaths_ = sharedPaths;
                     operation_ = "start";
                     break;
@@ -2877,6 +2855,8 @@ void MainWindow::poll() {
     if (!startReadyPath_.isEmpty()) {
         const QString path = startReadyPath_;
         startReadyPath_.clear();
+        QJsonObject resume;
+        resume.swap(startReadyResume_);
         QFile file(path);
         const QString profileText = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(64 * 1024 + 1)) : QString();
         const auto info = ProfileStore::connectionInfo(profileText);
@@ -2884,7 +2864,7 @@ void MainWindow::poll() {
         const auto wireGuardData = std::exchange(startWireGuardData_, QByteArray());
         const bool sameKey = wireGuardData.isEmpty()
             || (ProfileStore::readKeyFile(path, ProfileStore::keyFileReference(profileText), &currentKey) && currentKey == wireGuardData);
-        if (!controlBlocked() && !cleanupBlocked_ && !sessionActive_ && !nativeSession_
+        if (!controlBlocked() && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_) && !sessionActive_ && !nativeSession_
             && sameKey
             && (!startUsesGeoData_ || startSharedPaths_ == GeoDataSelection::instance()->paths())
             && (state_ == "disconnected" || state_ == "failed")
@@ -2892,10 +2872,16 @@ void MainWindow::poll() {
             if (!QSettings().value("logs/keepPrevious", true).toBool()) log_->clear();
             // With the kill switch, start returns after protection is installed and a
             // handover waits for the previous cleanup; Core recommends 2 minutes.
-            QJsonObject request{{"config", path}};
-            if (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty())
-                request.insert("instance", instance_);
-            core_.request("start", request, 120000);
+            if (resume.isEmpty()) {
+                QJsonObject request{{"config", path}};
+                if (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty())
+                    request.insert("instance", instance_);
+                core_.request("start", request, 120000);
+            } else {
+                attemptedResumeProfile_ = resume.value("residual_profile").toString();
+                resume.insert("config", path);
+                core_.request("resume_update", resume, 120000);
+            }
         } else {
             operation_.clear();
             finishGeoDataReconnect(tr("GeoData reconnection canceled before starting the updated profile"));
@@ -2980,20 +2966,31 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         runningCoreVersion_ = runtimeIdentity_.value("version").toString();
         const QString version = runningCoreVersion_;
         updateCoreIdentity();
+        // A staged update applies only to the service instance and Core version it was prepared for.
+        if (!runningCoreVersion_.isEmpty())
+            updater_.discardStagedUnless(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked());
         if (!coreUpdateCheckStarted_ && !version.isEmpty() && updater_.available()) {
             coreUpdateCheckStarted_ = true;
             QTimer::singleShot(3000, this, [this] {
-                if (coreUpdatePrerequisite()) updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+                checkCoreUpdate();
             });
             auto *updateTimer = new QTimer(this);
             updateTimer->setInterval(24 * 60 * 60 * 1000);
             connect(updateTimer, &QTimer::timeout, this, [this] {
-                if (coreUpdatePrerequisite()) updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+                checkCoreUpdate();
             });
             updateTimer->start();
         }
     }
     handleStatus(status);
+    if (command == "resume_update") {
+        operation_.clear();
+        statusNeeded_ = true;
+        if (!error.isEmpty()) appendLog(tr("Core did not accept the protected VPN resume. Checking service state."));
+        updateConnectionButton();
+        QTimer::singleShot(0, this, &MainWindow::poll);
+        return;
+    }
     if (command == "auth_pending" || command == "auth_reply") {
         if (error == "unknown_command") {
             sshAuthSupported_ = false;
@@ -3142,14 +3139,27 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
 }
 
 void MainWindow::completeSynchronization() {
+#ifdef Q_OS_WIN
+    if (!attemptedResumeProfile_.isEmpty() && sessionActive_ && activeProfileId_ == attemptedResumeProfile_
+        && reconnect_.sessionProtected && !reconnect_.recoveryRequired) {
+        cleanupBlocked_ = false;
+        attemptedResumeProfile_.clear();
+        if (serviceRecoveryButton_) serviceRecoveryButton_->hide();
+    }
+#endif
     if (coreUpdateAwaitingResult_ && !coreUpdateCommand_ && !expectedCoreVersionAfterUpdate_.isEmpty()) {
         const QString profileId = reconnectProfileAfterUpdate_;
+        const QString version = expectedCoreVersionAfterUpdate_;
         reconnectResultProfileId_.clear();
         const bool verified = runningCoreVersion_ == expectedCoreVersionAfterUpdate_ && cleanDisconnected();
         coreUpdateAwaitingResult_ = false;
         expectedCoreVersionAfterUpdate_.clear();
         reconnectProfileAfterUpdate_.clear();
-        if (!verified) {
+        if (!updateResidual_.isEmpty()) {
+            reportCoreUpdateResult(runningCoreVersion_ == version
+                ? tr("Core %1 installed and verified; checking protected VPN resume").arg(runningCoreVersion_)
+                : tr("Core update could not be verified; checking protected VPN resume"));
+        } else if (!verified) {
             reportCoreUpdateResult(activeProxyMode() ? tr("Core update could not be verified; proxy was not reconnected") : tr("Core update could not be verified; VPN was not reconnected"));
         } else if (profileId.isEmpty()) {
             reportCoreUpdateResult(tr("Core %1 installed and verified; connection remains disconnected").arg(runningCoreVersion_));
@@ -3173,6 +3183,20 @@ void MainWindow::completeSynchronization() {
         }
     }
     if (startupPreparationPending_) advanceStartupPreparation();
+#ifdef Q_OS_WIN
+    if (!updateResidual_.isEmpty() && !controlBlocked() && operation_.isEmpty() && !sessionActive_) {
+        const QString profile = updateResidual_.value("residual_profile").toString();
+        int match = -1;
+        for (int row = 0; row < profiles_.size(); ++row) {
+            if (!packetProfile(row) || CoreUpdateResume::windowsProfileIdentity(profiles_[row].path) != profile) continue;
+            if (match >= 0) { match = -1; break; }
+            match = row;
+        }
+        if (match >= 0 && CoreUpdateResume::claim(
+                QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation), updateResidual_))
+            startProfile(match, updateResidual_);
+    }
+#endif
     if (!autoConnectAttempted_ && !startupPreparationPending_) {
         autoConnectAttempted_ = true;
         if (cleanDisconnected() && QSettings().value("app/autoConnect", false).toBool()) {
@@ -3220,6 +3244,11 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         if (serviceRecoveryButton_) serviceRecoveryButton_->show();
     }
     activeProfileId_ = session.value("profile_id").toString();
+    updateResidual_ = {};
+#ifdef Q_OS_WIN
+    if (helloReady_ && !development_->local())
+        updateResidual_ = CoreUpdateResume::guard(status, capabilities_, instance_);
+#endif
     if (!reconnectResultProfileId_.isEmpty()) {
         if (state_ == "connected" && activeProfileId_ == reconnectResultProfileId_) {
             reconnectResultProfileId_.clear();
@@ -3363,12 +3392,11 @@ void MainWindow::updateConnectionButton() {
     }
     const bool switchProfile = !held && active && selected && profiles_[row].id != activeProfileId_
         && packetProfile(row) && !cleanupBlocked_;
-    const bool disconnectVpn = reconnectView_.disconnectVpn && active && !switchProfile;
+    const bool warnDisconnect = reconnectView_.warnDisconnect && active && !switchProfile;
     connectButton_->setToolTip(nativeSelected ? nativeUnavailableReason()
-        : disconnectVpn ? tr("Internet will work without VPN protection.") : QString{});
+        : warnDisconnect ? tr("Internet will work without VPN protection.") : QString{});
     connectButton_->setText(!operation_.isEmpty() ? tr("Please wait…")
         : state_ == "stopping" ? tr("Disconnecting…")
-        : disconnectVpn ? tr("Disconnect VPN")
         : active && !switchProfile ? tr("Disconnect") : tr("Connect"));
     const QString mode = active && !switchProfile ? "disconnect" : "connect";
     if (connectButton_->property("mode").toString() != mode) {
@@ -3637,6 +3665,10 @@ void MainWindow::initTray() {
     tray_->show();
 }
 
+#ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
+bool beginDesktopHandoffLab(bool tray);
+#endif
+
 void MainWindow::rebuildTrayMenu() {
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
@@ -3661,6 +3693,19 @@ void MainWindow::rebuildTrayMenu() {
     trayMenu_->addSeparator();
     auto *open = trayMenu_->addAction(tr("Open Bimeron"));
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
+#ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
+    auto *labUpdate = trayMenu_->addAction(tr("Update Desktop (lab)"));
+    connect(labUpdate, &QAction::triggered, this, [this] {
+        if (!controlBlocked() && !development_->local() && !nativeSession_
+            && helloReady_ && !statusNeeded_ && operation_.isEmpty() && !cleanupBlocked_
+            && beginDesktopHandoffLab(!isVisible())) {
+            core_.cancel();
+            QCoreApplication::exit(0); // The service owns the VPN session.
+        } else {
+            QMessageBox::warning(this, tr("Desktop update"), tr("The verified lab handoff is unavailable."));
+        }
+    });
+#endif
     auto *quit = trayMenu_->addAction(tr("Quit Bimeron"));
     connect(quit, &QAction::triggered, this, &MainWindow::requestShutdown);
 }
@@ -3827,23 +3872,133 @@ void MainWindow::saveDiagnostics() {
     QMessageBox::information(this, tr("Diagnostics"), tr("The report has been saved. It contains no keys, IP addresses, or profile paths."));
 }
 
-bool MainWindow::coreUpdatePrerequisite() {
-    if (nativeSession_ || nativeOwnerBlocked_ || development_->local() || development_->busy() || development_->failed()) return false;
+MainWindow::CoreUpdateGate MainWindow::coreUpdateGate() {
+    if (nativeSession_ || nativeOwnerBlocked_ || development_->local() || development_->busy() || development_->failed())
+        return CoreUpdateGate::Busy;
     if (!updater_.available()) {
         coreUpdateLabel_->setText(tr("Signed updates are not available yet"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
     const QString bundled = coreExecutablePath();
     if (!TrustedCore::protectedExecutable(QCoreApplication::applicationFilePath()) ||
         !TrustedCore::protectedExecutable(bundled)) {
         coreUpdateLabel_->setText(tr("Core updates require a protected system installation of the GUI package"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
     if (!TrustedCore::supportsSourceUpdate(bundled)) {
         coreUpdateLabel_->setText(tr("Update the GUI package to enable safe core updates"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
-    return true;
+    return CoreUpdateGate::Allowed;
+}
+
+bool MainWindow::coreUpdatePrerequisite() { return coreUpdateGate() == CoreUpdateGate::Allowed; }
+
+void MainWindow::checkCoreUpdate() {
+    // The confirmation dialog runs a nested event loop; a check must not replace
+    // the staged file it describes.
+    if (coreUpdatePrompting_ || !coreUpdatePrerequisite()) return;
+    updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked(), instance_);
+}
+
+QString MainWindow::withStagedCoreUpdate(const QString &message) const {
+    if (!updater_.hasStaged()) return message;
+    return message + QLatin1Char('\n') + tr("Core %1 is ready to install").arg(updater_.stagedVersion());
+}
+
+// Offers the staged Core update. Answering No or any temporary block postpones it:
+// the verified file stays staged and About offers "Install Core <version>".
+// CoreUpdateStaging decides each step; the file is discarded only when it no
+// longer applies or fails its re-check.
+void MainWindow::offerCoreUpdate() {
+    using CoreUpdateStaging::Action;
+    if (!updater_.hasStaged() || updater_.busy() || coreUpdatePrompting_ || coreUpdateCommand_ || coreUpdateAwaitingResult_)
+        return;
+    const QString version = updater_.stagedVersion();
+    const auto connectionBusy = [this] {
+        return !helloReady_ || statusNeeded_ || !operation_.isEmpty() || state_ == "stopping" || cleanupBlocked_;
+    };
+    const auto applies = [this] {
+        return updater_.stagedApplies(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked());
+    };
+    const auto discard = [this] {
+        if (!updater_.discardStagedUnless(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked()))
+            updater_.discardStaged();
+    };
+    // Prerequisites can fail only temporarily here (a staged file implies they held
+    // for its check, and the -source probe can time out); keep the file either way.
+    const CoreUpdateGate gate = coreUpdateGate();
+    switch (CoreUpdateStaging::beforePrompt(gate == CoreUpdateGate::Allowed, connectionBusy(), applies())) {
+    case Action::Discard:
+        discard();
+        return;
+    case Action::Postpone:
+        coreUpdateLabel_->setText(gate == CoreUpdateGate::Unsupported ? withStagedCoreUpdate(coreUpdateLabel_->text())
+            : tr("Core %1 is ready to install, but it cannot be installed right now. Try again later").arg(version));
+        return;
+    case Action::Proceed:
+        break;
+    }
+    const auto supportsHold = [this] {
+#ifdef BIMERON_PINNED_CORE_UPDATE_HELPER_SHA256
+        return updater_.stagedSupportsUpdateHold()
+            && CoreUpdateResume::supported(capabilities_)
+            && TrustedCore::supportsUpdateHold(coreExecutablePath(), BIMERON_PINNED_CORE_UPDATE_HELPER_SHA256);
+#else
+        return false;
+#endif
+    };
+    const bool keepProtection = supportsHold();
+    const QString confirmedInstance = instance_;
+    const QString confirmedSession = sessionId_;
+    const bool confirmedProtected = reconnect_.sessionProtected;
+    // A held failed run counts as active: the update stops it and the profile starts again.
+    const auto prompt = CoreUpdatePrompt::prompt(version, state_, reconnect_, activeProxyMode(), keepProtection);
+    const bool sessionActive = prompt.reconnect;
+    coreUpdatePrompting_ = true;
+    const bool confirmed = QMessageBox::question(this, tr("Core update ready"), prompt.text,
+                                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    coreUpdatePrompting_ = false;
+    // The staged file may have been discarded while the dialog was open; the updater reported why.
+    if (!updater_.hasStaged() || updater_.stagedVersion() != version) return;
+    const bool busy = connectionBusy();
+    switch (CoreUpdateStaging::afterPrompt(confirmed, busy, !busy && applies(),
+                                           instance_ == confirmedInstance && sessionId_ == confirmedSession
+                                           && reconnect_.sessionProtected == confirmedProtected
+                                           && (!confirmed || keepProtection == supportsHold()))) {
+    case Action::Discard:
+        discard();
+        return;
+    case Action::Postpone:
+        coreUpdateLabel_->setText(confirmed
+            ? tr("The connection changed during confirmation. Core %1 is still ready to install").arg(version)
+            : tr("Core %1 is ready to install").arg(version));
+        return;
+    case Action::Proceed:
+        break;
+    }
+    QString path, digest;
+    if (!updater_.verifyStaged(&path, &digest)) return;
+    autoConnectAttempted_ = true;
+    reconnectProfileAfterUpdate_ = sessionActive ? activeProfileId_ : QString{};
+    expectedCoreVersionAfterUpdate_ = version;
+    updater_.setInstalling(true);
+    coreUpdateCommand_ = true;
+    // runServiceCommand repeats the prerequisite and busy checks before elevating.
+    QStringList arguments = TrustedCore::updateArguments(path, version, digest);
+    if (keepProtection && !arguments.isEmpty()) arguments.append("-keep-kill-switch");
+    if (arguments.isEmpty() || !runServiceCommand(arguments, tr("Updating service"))) {
+        coreUpdateCommand_ = false;
+        reconnectProfileAfterUpdate_.clear();
+        expectedCoreVersionAfterUpdate_.clear();
+        updater_.setInstalling(false);
+        if (CoreUpdateStaging::afterStartFailure(!arguments.isEmpty()) == Action::Discard) updater_.discardStaged();
+        const QString label = coreUpdateLabel_->text();
+        coreUpdateLabel_->setText(withStagedCoreUpdate(
+            label == tr("Update the GUI package to enable safe core updates") ||
+            label == tr("Core updates require a protected system installation of the GUI package")
+                ? label : tr("Core update canceled or could not start")));
+    }
 }
 
 void MainWindow::startRepairSession() {
@@ -4283,7 +4438,17 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
     recoveryCommand_ = false;
     const bool finishedCoreUpdate = coreUpdateCommand_;
     coreUpdateCommand_ = false;
-    if (finishedCoreUpdate) { updater_.setInstalling(false); updater_.discardStaged(); }
+    if (finishedCoreUpdate) {
+        refreshCoreAfterUpdate();
+        updater_.setInstalling(false);
+#ifdef Q_OS_LINUX
+        constexpr bool linuxHelper = true;
+#else
+        constexpr bool linuxHelper = false;
+#endif
+        if (CoreUpdateStaging::afterHelper(exitCode, linuxHelper) == CoreUpdateStaging::Action::Discard)
+            updater_.discardStaged();
+    }
     if (finishedCoreUpdate && exitCode != 0) {
         reconnectProfileAfterUpdate_.clear();
         expectedCoreVersionAfterUpdate_.clear();
@@ -4298,7 +4463,7 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
         serviceStatusLabel_->setText(tr("Service: action canceled"));
         serviceStatusLabel_->setStyleSheet(themedStyle("color: #b54708"));
         appendLog(serviceCommandDescription_ + tr(": action canceled"));
-        if (finishedCoreUpdate) coreUpdateLabel_->setText(tr("Core update canceled"));
+        if (finishedCoreUpdate) coreUpdateLabel_->setText(withStagedCoreUpdate(tr("Core update canceled")));
         refreshServiceStatus();
         return;
     }
@@ -4331,14 +4496,12 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
             coreUpdateLabel_->setText(tr("Core service updated; verifying version and connection state…"));
         }
     }
-    if (finishedCoreUpdate)
-        QTimer::singleShot(500, this, &MainWindow::refreshCoreAfterUpdate);
 }
 
 void MainWindow::refreshCoreAfterUpdate() {
     if (nativeOwnerBlocked_) return;
-    if (core_.busy()) QTimer::singleShot(250, this, &MainWindow::refreshCoreAfterUpdate);
-    else { invalidateConnection(); core_.request("hello"); }
+    invalidateConnection();
+    QTimer::singleShot(0, this, &MainWindow::poll);
 }
 
 void MainWindow::reportCoreUpdateResult(const QString &message) {
