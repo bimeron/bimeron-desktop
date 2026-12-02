@@ -620,6 +620,12 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    const bool packagedImport = app.arguments().contains("--xray-packaged-import");
+    if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
+        require(app.arguments().contains("--visual-check"), "packaged import requires isolated visual-check mode");
+        ConnectionManagementTest::xrayPackagedImport(packagedImport);
+        return 0;
+    }
     if (app.arguments().contains("--xray-jsonc-candidate")) {
         require(!qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE").isEmpty(), "provide the syntax-capable Core CLI");
         ConnectionManagementTest::xrayJsoncCandidate();

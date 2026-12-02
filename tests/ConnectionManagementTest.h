@@ -555,6 +555,81 @@ struct ConnectionManagementTest {
             "legacy path rejects comments instead of reparsing or changing the source");
     }
 
+    static void xrayPackagedImport(bool includeHttps) {
+        const QString core = qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE");
+        const QDir fixtures(qEnvironmentVariable("BIMERON_XRAY_BENCHMARK_DIR"));
+        const QString https = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
+        require(QFileInfo(core).isFile() && (!includeHttps || !https.isEmpty()), "provide packaged Core and, for HTTPS, a trusted loopback base URL");
+        QTemporaryDir root;
+        require(root.isValid(), "temporary packaged-import store");
+        qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", root.filePath("profiles").toUtf8());
+        MainWindow window;
+        window.core_.cancel();
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        window.validationExecutable_ = core;
+        window.probeXrayCapabilities();
+        require(waitFor([&] { return window.xraySourceSyntaxSupported(); }), "discover installed Core preview");
+        window.show();
+        for (bool remote : {false, true}) {
+            if (remote && !includeHttps) break;
+            for (int count : {5, 40}) {
+                QFile fixture(fixtures.filePath(QString("profiles-%1.json").arg(count)));
+                require(fixture.open(QIODevice::ReadOnly), "open approved source fixture");
+                const auto original = fixture.readAll();
+                const int accepted = count == 5 ? 5 : 38;
+                QTimer confirm;
+                QObject::connect(&confirm, &QTimer::timeout, &window, [&] {
+                    auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    if (!box) return;
+                    confirm.stop();
+                    require(box->text() == window.tr("Import %1 profiles?").arg(accepted),
+                        "installed Core yields the expected import count");
+                    require(box->button(QMessageBox::Yes), "preview offers to accept the source");
+                    box->button(QMessageBox::Yes)->click();
+                });
+                confirm.start(10);
+                QString feedback;
+                const QString source = remote ? https + (count == 5 ? "/five" : "/forty") : fixture.fileName();
+                require(window.importSubscription(source, remote, {}, {}, &feedback), "packaged file or HTTPS import succeeds");
+                const auto &saved = window.subscriptions_.last();
+                require(saved.payload == original && saved.remote == remote && saved.entries.size() == count,
+                    "Desktop retains the exact original array");
+                for (int i = 0; i < count; ++i) {
+                    const QString expected = i == 31 || i == 32 ? QStringLiteral("unsupported_xray_feature") : QString{};
+                    require(saved.diagnostics.value(i) == expected, "only the known unsupported entries are rejected");
+                }
+                std::printf("Packaged Desktop %s import: %d/%d\n", remote ? "HTTPS" : "file", accepted, count);
+            }
+        }
+        const int selectedSource = window.subscriptions_.size() - 1;
+        window.openSubscription(selectedSource);
+        window.subscriptionList_->setCurrentRow(1);
+        window.closeSubscription();
+        window.openSubscription(selectedSource);
+        require(window.subscriptionList_->currentRow() == 1
+            && window.subscriptionList_->currentItem()->text().contains("Profile 122"), "Profile 122 is restored after reopening");
+        window.closeSubscription();
+        const auto storedBytes = [&] {
+            QFile index(root.filePath("subscriptions.json"));
+            require(index.open(QIODevice::ReadOnly), "open saved source index");
+            return index.readAll();
+        };
+        const auto before = storedBytes();
+        QString feedback;
+        const bool imported = includeHttps
+            ? window.importSubscription(https + "/malformed", true, {}, {}, &feedback)
+            : window.importSubscription({}, false, {}, "{ invalid", &feedback);
+        require(!imported
+            && feedback == window.tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).")
+            && window.subscriptions_.size() == selectedSource + 1
+            && window.subscriptions_[selectedSource].selected == 1
+            && storedBytes() == before, "malformed input preserves live and persisted sources and selection");
+        ProfileStore reopened(root.filePath("profiles"));
+        require(reopened.loadSubscriptions().value(selectedSource).selected == 1, "Profile 122 selection survives a fresh store load");
+        std::puts("Profile 122 reopen and malformed model/store preservation passed");
+    }
+
     static void xrayManagedHttps() {
         const QString url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
         if (url.isEmpty()) return;

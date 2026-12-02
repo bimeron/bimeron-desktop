@@ -52,6 +52,19 @@ Preview v1 provides the original shape, normalized strict JSON and indexed diagn
 
 Run CTest with `BIMERON_XRAY_JSONC_CORE` set to the checksum-verified syntax-capable CLI to exercise the editor, ordinary file input, duplicate diagnostics and private storage. Optionally set `BIMERON_XRAY_STRICT_CORE` to a verified legacy v1 CLI to exercise the original importer. Run `developer-mode-test --visual-check --xray-jsonc-candidate` for only this offline scenario.
 
+To verify the packaged Core and GeoSite layout against the sanitized 5/40 inputs,
+run `developer-mode-test --visual-check --xray-packaged-import` with
+`BIMERON_XRAY_JSONC_CORE` pointing to the installed CLI and
+`BIMERON_XRAY_BENCHMARK_DIR` pointing to the original fixture files. Set
+`BIMERON_XRAY_HTTPS_FIXTURE_URL` to a trusted loopback base URL serving those exact
+files at `/five` and `/forty`, and invalid JSON at `/malformed`. The test drives
+Desktop's import and selection code with its own Qt widgets and temporary store.
+It checks the 5/38 acceptance counts, Profile 122 on reopening, and preservation
+of both the model and stored bytes after malformed HTTPS. It does not exercise
+an interactive installation or the service data plane.
+Use `--xray-packaged-file` in place of `--xray-packaged-import` to check
+the files and malformed JSON locally without an HTTPS fixture.
+
 ## Desktop adapter acceptance
 
 For Desktop #103 integration, keep the published Core pins in the tracked tree.
