@@ -46,6 +46,46 @@
 // Uses only temporary profiles/settings, a private pipe/socket and this test's
 // validate subcommand. Never reaches a system endpoint or privileged helper.
 struct ConnectionManagementTest {
+#ifdef Q_OS_WIN
+    static void serviceDiagnostics() {
+        MainWindow window;
+        auto *button = window.findChild<QPushButton *>("serviceDiagnosticsButton");
+        auto *result = window.findChild<QLabel *>("serviceDiagnosticsResult");
+        require(button && result, "service diagnostics accessible from Settings");
+        auto *client = button->findChild<CoreClient *>();
+        const QString endpoint = "diagnostics-" + QUuid::createUuid().toString(QUuid::Id128);
+        client->setEndpoint(endpoint);
+        QLocalServer server;
+        require(server.listen(endpoint), "private diagnostic server");
+        QJsonObject status;
+        int requests = 0;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                if (!socket->canReadLine()) return;
+                const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                require(request.size() == 3 && request.value("command") == "status", "only read-only status");
+                ++requests;
+                QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"status", status}};
+                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            });
+        });
+        const auto check = [&](QString expected) {
+            button->click();
+            require(waitFor([&] { return button->isEnabled(); }) && result->text().contains(expected),
+                    "service diagnostic result");
+        };
+        status = {{"State", "connected"}, {"KillSwitch", "active"}};
+        check("VPN: connected. Kill switch: active.");
+        status = {{"State", "disconnected"}};
+        check("VPN: disconnected. Kill switch: unknown.");
+        status = {{"State", false}, {"KillSwitch", "future-value"}};
+        check("VPN: unknown. Kill switch: unknown.");
+        server.close();
+        check("VPN and kill switch: unknown.");
+        require(requests == 3, "no follow-up commands");
+    }
+#endif
     static void reconnectProgress() {
         const QVariant previousLanguage = QSettings().value("app/language");
         const QVariant previousNotifications = QSettings().value("app/notifications");

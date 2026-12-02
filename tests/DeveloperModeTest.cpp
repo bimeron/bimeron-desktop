@@ -616,6 +616,12 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--service-diagnostics")) {
+        ConnectionManagementTest::serviceDiagnostics();
+        return 0;
+    }
+#endif
     if (app.arguments().contains("--wireguard-routing")) {
         ConnectionManagementTest::wireGuardRouting(qEnvironmentVariable("BIMERON_WIREGUARD_CORE"));
         return 0;
@@ -801,6 +807,9 @@ int main(int argc, char **argv) {
     NativeIKEv2TransportTest::run();
     NativeIKEv2SessionTest::run();
     ConnectionManagementTest::profileGeometry(app, temporary.filePath("profile-geometry.png"));
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::serviceDiagnostics();
+#endif
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
     ConnectionManagementTest::serviceDialogPlacement();

@@ -1003,6 +1003,41 @@ QWidget *MainWindow::settingsPage() {
     auto *manage = new QPushButton(tr("Open"));
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
+#ifdef Q_OS_WIN
+    auto *checkStatus = new QPushButton(tr("Check service and VPN status"));
+    checkStatus->setObjectName("serviceDiagnosticsButton");
+    auto *snapshot = new QLabel;
+    snapshot->setObjectName("serviceDiagnosticsResult");
+    snapshot->setTextFormat(Qt::PlainText);
+    snapshot->setWordWrap(true);
+    snapshot->hide();
+    service->addWidget(checkStatus);
+    service->addWidget(snapshot);
+    auto *diagnosticClient = new CoreClient(checkStatus);
+    connect(checkStatus, &QPushButton::clicked, this, [=] {
+        checkStatus->setEnabled(false);
+        snapshot->setText(tr("Checking service status…"));
+        snapshot->show();
+        diagnosticClient->request("status");
+    });
+    connect(diagnosticClient, &CoreClient::failed, this, [=](const QString &, CoreClient::Failure, const QString &error) {
+        snapshot->setText(tr("Service status unavailable: %1. VPN and kill switch: unknown.").arg(error));
+        checkStatus->setEnabled(true);
+    });
+    connect(diagnosticClient, &CoreClient::replied, this, [=](const QString &, const QJsonObject &reply) {
+        const auto error = reply.value("error");
+        const bool valid = error.isUndefined() || error.isNull() || error == QJsonValue("");
+        const auto status = valid ? reply.value("status").toObject() : QJsonObject{};
+        const auto state = status.value("State").toString();
+        const auto protection = status.value("KillSwitch").toString();
+        const QStringList states{"connected", "connecting", "disconnected", "stopping", "reconnecting", "failed"};
+        const QStringList protections{"active", "holding", "residual"};
+        snapshot->setText(tr("Last check — service responded. VPN: %1. Kill switch: %2.")
+            .arg(states.contains(state) ? state : tr("unknown"),
+                 protections.contains(protection) ? protection : tr("unknown")));
+        checkStatus->setEnabled(true);
+    });
+#endif
     layout->addWidget(serviceCard);
     coreManagement_ = new QDialog(this);
     coreManagement_->setWindowTitle(tr("Bimeron service"));
