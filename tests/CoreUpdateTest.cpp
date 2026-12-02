@@ -2,6 +2,7 @@
 #include "CoreUpdate.h"
 #include "DesktopMsiManifest.h"
 #include "MsiCoreUpdateRole.h"
+#include "MsiUpdateWire.h"
 #include "CoreUpdater.h"
 #include "TrustedCore.h"
 #include "RepairBootstrap.h"
@@ -56,6 +57,39 @@ int main(int argc, char **argv) {
         const bool accepted = MsiCoreUpdateRole::verify(v.value("manifest").toString().toUtf8(),
             v.value("signature").toString().toLatin1(), key, v.value("floor").toInteger(), expected);
         require(accepted == v.value("accept").toBool(), qPrintable(v.value("name").toString()));
+    }
+    {
+        using MsiUpdateWire::GuiRequest;
+        using MsiUpdateWire::guiFrame;
+        const QString id(32, 'a'), operation(32, 'b'), instance(32, 'c');
+        const auto query = guiFrame(GuiRequest::Query, id, operation, instance, false);
+        const auto apply = guiFrame(GuiRequest::Apply, id, operation, instance, true);
+        require(query.endsWith('\n') && query.count('\n') == 1 && apply.endsWith('\n'), "one LF frame");
+        const QJsonObject expectedQuery{{"contract", 1}, {"command", "query_msi_core_update"}, {"id", id},
+            {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
+        require(QJsonDocument::fromJson(query).object() == expectedQuery, "exact query request");
+        auto confirmed = expectedQuery;
+        confirmed["command"] = "apply_msi_core_update";
+        confirmed["payload"] = QJsonObject{{"consent", true}};
+        require(QJsonDocument::fromJson(apply).object() == confirmed, "exact apply request");
+        require(guiFrame(GuiRequest::Apply, id, operation, instance, false).isEmpty() &&
+                guiFrame(GuiRequest::Query, id, operation, instance, true).isEmpty() &&
+                guiFrame(GuiRequest::Query, id, operation, instance.toUpper(), false).isEmpty(),
+                "invalid GUI request produces no frame");
+        std::array<MsiUpdateWire::SignedDocument, 4> documents;
+        QByteArray expected;
+        for (size_t i = 0; i < documents.size(); ++i) {
+            documents[i].bytes = QByteArray(i < 2 ? 65536 : 4096, char('a' + i));
+            documents[i].signature = QByteArray(64, char(i)).toBase64() + '\n';
+            expected += documents[i].bytes + documents[i].signature;
+        }
+        require(expected.size() == 139620 && MsiUpdateWire::prepareDocuments(documents) == expected,
+                "prepare document boundaries and interleaved signatures");
+        documents.back().bytes += 'x';
+        require(MsiUpdateWire::prepareDocuments(documents).isEmpty(), "oversized final role sends no body");
+        documents.back().bytes = "{}\n";
+        documents.back().signature.chop(1);
+        require(MsiUpdateWire::prepareDocuments(documents).isEmpty(), "truncated signature sends no body");
     }
     require(!RepairBootstrap::available(), "test binary must not embed privileged payload");
     require(!RepairBootstrap::authenticatedChild(0, 0), "bootstrap rejects absent parent/process identity");
