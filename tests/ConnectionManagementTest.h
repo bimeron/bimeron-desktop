@@ -72,6 +72,63 @@ struct ConnectionManagementTest {
         return 0;
     }
 
+    static void diagnosticContract() {
+        const auto load = [](const QString &name, const QByteArray &digest) {
+            QFile file(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("fixtures/" + name));
+            require(file.open(QIODevice::ReadOnly), "open shared diagnostic fixture");
+            const auto data = file.readAll();
+            require(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() == digest,
+                    "shared diagnostic fixture hash");
+            return QJsonDocument::fromJson(data).array();
+        };
+        const auto base = load("windows-vpn-diagnostics-v1.json", "bba75ed32bd083bce312cee20795d8266a7608d1fa5aefbd597af0d0c1cea7c6");
+        const auto detail = load("windows-vpn-diagnostics-details-v1.json", "d6c4cf95b02a13ebeff0c1beafa5171892f19055e6d1c20d486b06fb2ad99c89");
+        require(base.size() == 21 && detail.size() == 9, "complete shared diagnostic examples");
+        VpnDiagnostics pages;
+        for (const auto &set : {base, detail}) {
+            for (const auto &item : set) {
+                const auto example = item.toObject();
+                const auto request = example.value("request").toObject();
+                const auto response = example.value("response").toObject();
+                const auto name = example.value("name").toString();
+                require(request.value("id") == response.value("id") && !request.value("command").toString().isEmpty(),
+                        "match each fixture to its request");
+                VpnDiagnostics model;
+                model.binding = VpnDiagnostics::generation(response.value("instance").toString(), response.value("status").toObject());
+                const auto job = response.value("diagnostic").toObject();
+                if (!job.isEmpty() && model.matches(job)) {
+                    require(model.acceptJob(job) && !model.acceptJob(job), "accept only the first copy of a job revision");
+                    auto stale = job;
+                    stale.insert("attempt", -1);
+                    require(!model.acceptJob(stale), "ignore stale generation");
+                }
+                if (response.contains("ping")) require(model.acceptPing(response.value("ping").toObject()), "accept typed ping");
+                if (response.contains("report")) require(pages.acceptPage(response.value("report").toObject()), "accept bound report page");
+                if (name == "report_page_1") require(pages.report.isEmpty() && !pages.reportCursor.isEmpty(), "first page is incomplete");
+                if (name == "report_page_2") require(pages.report.contains("series_started") && pages.report.contains("series_partial"),
+                                                      "publish one complete report");
+                if (name == "late_sample") require(response.value("error").toString() == "slot_expired", "late sample remains late");
+                if (name == "expired_report_cursor") require(response.value("error").toString() == "stale_cursor", "stale cursor is explicit");
+            }
+        }
+        QFile catalogue(":/diagnostics/windows-vpn-dns-catalogue-v1.json");
+        VpnDiagnostics warning;
+        warning.binding = {{"instance", "core"}, {"session", "vpn"}, {"attempt", 2}};
+        warning.report = "previous report";
+        auto fact = warning.binding;
+        fact.insert("code", "bind_10055_confirmed");
+        fact.insert("observed_at", "2026-12-01T00:00:00Z");
+        warning.acceptWarning(fact);
+        require(warning.bindWarning && !warning.active() && warning.report == "previous report", "warning is separate from the job and report");
+        fact.insert("attempt", 1);
+        warning.acceptWarning(fact);
+        require(!warning.bindWarning, "previous generation cannot raise a warning");
+        require(catalogue.open(QIODevice::ReadOnly), "open embedded DNS catalogue");
+        const auto data = catalogue.readAll();
+        require(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex()
+                    == "83dca40e2837bf5494ec438feb66ceb1502dd8c96212d535832fa0e5a363f116", "DNS catalogue revision");
+    }
+
     static void captivePortalHint() {
         const QVariant previousNotifications = QSettings().value("app/notifications");
         QSettings().setValue("app/notifications", false);
@@ -1981,6 +2038,7 @@ struct ConnectionManagementTest {
             auto *open = window.findChild<QPushButton *>("openDiagnostics");
             require(open && open->isVisible(), "profile header must expose diagnostics");
             open->click();
+            window.diagnosticTabs_->setCurrentIndex(2);
             app.processEvents();
             auto *dialog = qobject_cast<QDialog *>(window.sessionStatsLabel_->window());
             require(dialog && dialog->isVisible() && dialog->isModal(), "statistics must open in a modal dialog");

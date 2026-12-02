@@ -3,6 +3,7 @@
 #include <QHash>
 
 #include "CoreClient.h"
+#include "VpnDiagnostics.h"
 #include "CoreProblems.h"
 #include "ConnectionRepair.h"
 #include "CoreUpdater.h"
@@ -20,6 +21,8 @@
 #include <QJsonArray>
 #include <QDialog>
 
+class QProgressBar;
+class QTabWidget;
 class QLabel;
 class QAction;
 class QCheckBox;
@@ -126,6 +129,12 @@ private:
     void invalidateConnection(bool preserveServiceProbe = false);
     quint64 serviceProbeGeneration_ = 0;
     void resetMeasurements();
+    void refreshDiagnostics();
+    void measureDiagnosticSlot();
+    void queueDiagnostic(const QString &command, const QString &kind = {});
+    bool pollDiagnostics(qint64 now);
+    void diagnosticReply(const QString &command, const QJsonObject &response);
+    void handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response);
     void connectionFailure(const QString &command, CoreClient::Failure reason, const QString &message);
     void completeSynchronization();
     void probeValidationCli();
@@ -306,6 +315,28 @@ private:
     bool automaticStart_ = false;
     QString instance_;
     int statsAttempt_ = 0;
+    VpnDiagnostics diagnostics_;
+    QString diagnosticCommand_;
+    QJsonObject diagnosticArguments_;
+    bool diagnosticSent_ = false;
+    bool diagnosticHelloNeeded_ = false;
+    bool diagnosticEligible_ = false;
+    QJsonObject diagnosticSample_;
+    qint64 diagnosticSampleDeadline_ = 0;
+    qint64 nextDiagnostic_ = 0;
+    QString diagnosticMessage_;
+    QString diagnosticEndpoint_;
+    QDialog *diagnosticDialog_ = nullptr;
+    QTabWidget *diagnosticTabs_ = nullptr;
+    QLabel *diagnosticSummary_ = nullptr;
+    QLabel *diagnosticStatus_ = nullptr;
+    QPushButton *diagnosticPing_ = nullptr;
+    QPushButton *diagnosticFix_ = nullptr;
+    QMap<QString, QPushButton *> diagnosticButtons_;
+    QProgressBar *diagnosticProgress_ = nullptr;
+    QTextEdit *diagnosticReport_ = nullptr;
+    QPushButton *copyReport_ = nullptr;
+    QPushButton *saveReport_ = nullptr;
     bool sessionBoundStats_ = false;
     QString sessionId_;
     QJsonObject capabilities_;

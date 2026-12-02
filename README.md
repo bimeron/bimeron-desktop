@@ -67,6 +67,11 @@ on Windows from an administrator command prompt in `C:\Program Files\Bimeron`, o
   explains the last error.
 - **Service repair.** One dialog diagnoses the Core service, restores it and exports a
   diagnostic report.
+- **Windows VPN diagnostics.** With a compatible Core service and a connected packet VPN,
+  open Diagnostics to check the connection or run a five-minute DNS series. You can close
+  the dialog and reopen it to see progress. The series counts the first outcome in each
+  of 16 slots. All 16 must return an IPv4 address to pass. Details lets you copy or save
+  the report, and Statistics shows traffic for the current connection.
 - **Signed Core updates.** The app checks GitHub Releases for a newer compatible Core, verifies
   its signature and asks before replacing the running service. Beta Core releases are offered
   only after you enable them.

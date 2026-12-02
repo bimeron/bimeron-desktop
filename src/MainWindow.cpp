@@ -1,3 +1,5 @@
+#include <QCryptographicHash>
+#include "DiagnosticDns.h"
 #include "RepairBootstrap.h"
 #include <QDesktopServices>
 #include "MainWindow.h"
@@ -84,6 +86,7 @@
 #include <QTextEdit>
 #include <QTimer>
 #include <QTime>
+#include <QTimeZone>
 #include <QToolButton>
 #include <QUrl>
 #include <QUrlQuery>
@@ -637,6 +640,8 @@ QWidget *MainWindow::profilesPage() {
     titleRow->addWidget(title, 1);
     auto *diagnostics = new QPushButton(tr("Diagnostics"));
     diagnostics->setObjectName("openDiagnostics");
+    diagnosticSummary_ = new QLabel;
+    titleRow->addWidget(diagnosticSummary_);
     titleRow->addWidget(diagnostics);
     layout->addLayout(titleRow);
 #else
@@ -673,13 +678,72 @@ QWidget *MainWindow::profilesPage() {
     trafficLabel_ = new QLabel(tr("Traffic: —"));
     sessionStatsLabel_ = new QLabel(tr("Unavailable"));
     sessionStatsLabel_->setWordWrap(true);
+    sessionStatsLabel_->setToolTip(tr("Core counts TCP and UDP setup failures over the session. Active shows connections open now."));
 #ifdef Q_OS_WIN
-    auto *dialog = new QDialog(this);
+    diagnosticPing_ = new QPushButton(tr("Ping"));
+    diagnosticPing_->hide();
+    statusRow->addWidget(diagnosticPing_);
+    connect(diagnosticPing_, &QPushButton::clicked, this, [this] { queueDiagnostic("diagnostic_ping"); });
+    diagnosticFix_ = new QPushButton(tr("Fix"));
+    diagnosticFix_->hide();
+    statusRow->addWidget(diagnosticFix_);
+    diagnosticDialog_ = new QDialog(this);
+    auto *dialog = diagnosticDialog_;
     dialog->setWindowTitle(tr("Diagnostics"));
     dialog->setWindowModality(Qt::WindowModal);
+    dialog->resize(620, 350);
     auto *dialogLayout = new QVBoxLayout(dialog);
     auto *tabs = new QTabWidget(dialog);
+    diagnosticTabs_ = tabs;
     dialogLayout->addWidget(tabs);
+    auto *check = new QWidget;
+    auto *checkLayout = new QVBoxLayout(check);
+    diagnosticStatus_ = new QLabel;
+    diagnosticStatus_->setTextFormat(Qt::PlainText);
+    diagnosticStatus_->setWordWrap(true);
+    checkLayout->addWidget(diagnosticStatus_);
+    diagnosticProgress_ = new QProgressBar;
+    checkLayout->addWidget(diagnosticProgress_);
+    checkLayout->addStretch();
+    auto *controls = new QHBoxLayout;
+    checkLayout->addLayout(controls);
+    const QList<QPair<QString, QString>> choices{{"quick", tr("Quick check")}, {"dns_series", tr("Check for five minutes")},
+                                                 {"repair", tr("Fix")}, {"stop", tr("Stop")}};
+    for (const auto &choice : choices) {
+        auto *button = new QPushButton(choice.second);
+        diagnosticButtons_.insert(choice.first, button);
+        controls->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, kind = choice.first] {
+            if (kind == "stop") queueDiagnostic("diagnostic_stop");
+            else queueDiagnostic("diagnostic_start", kind);
+        });
+    }
+    tabs->addTab(check, tr("Check"));
+    auto *details = new QWidget;
+    auto *detailsLayout = new QVBoxLayout(details);
+    diagnosticReport_ = new QTextEdit;
+    diagnosticReport_->setReadOnly(true);
+    detailsLayout->addWidget(diagnosticReport_);
+    auto *exportRow = new QHBoxLayout;
+    detailsLayout->addLayout(exportRow);
+    copyReport_ = new QPushButton(tr("Copy"));
+    saveReport_ = new QPushButton(tr("Save as…"));
+    exportRow->addWidget(copyReport_);
+    exportRow->addWidget(saveReport_);
+    connect(copyReport_, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(diagnostics_.report); });
+    connect(saveReport_, &QPushButton::clicked, this, [this] {
+        const QString text = diagnostics_.report;
+        const auto path = QFileDialog::getSaveFileName(diagnosticDialog_, tr("Save diagnostic report"), "diagnostics.txt");
+        if (path.isEmpty()) return;
+        QSaveFile file(path);
+        const auto bytes = text.toUtf8();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            QMessageBox::warning(diagnosticDialog_, tr("Diagnostics"), tr("Cannot save the diagnostic report."));
+    });
+    tabs->addTab(details, tr("Details"));
+    connect(tabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index == 1) queueDiagnostic("diagnostic_report");
+    });
     auto *statistics = new QWidget;
     auto *statisticsLayout = new QVBoxLayout(statistics);
     statisticsLayout->addWidget(sessionStatsLabel_);
@@ -689,7 +753,17 @@ QWidget *MainWindow::profilesPage() {
     close->button(QDialogButtonBox::Close)->setText(tr("Close"));
     dialogLayout->addWidget(close);
     connect(close, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(diagnostics, &QPushButton::clicked, dialog, &QDialog::open);
+    connect(diagnostics, &QPushButton::clicked, this, [this] {
+        nextDiagnostic_ = 0;
+        refreshDiagnostics();
+        diagnosticDialog_->open();
+    });
+    connect(diagnosticFix_, &QPushButton::clicked, this, [this] {
+        diagnosticTabs_->setCurrentIndex(0);
+        diagnosticDialog_->open();
+        queueDiagnostic("diagnostic_start", "repair");
+    });
+    refreshDiagnostics();
 #else
     layout->addWidget(trafficLabel_);
     sessionStatsLabel_->setVisible(QSettings().value("app/showDetailedStats", false).toBool());
@@ -1224,6 +1298,7 @@ QWidget *MainWindow::logPage() {
     });
     layout->addWidget(keepPrevious);
     log_ = new QTextEdit;
+    log_->setObjectName("journalLog");
     log_->setReadOnly(true);
     layout->addWidget(log_);
     auto *logButtons = new QHBoxLayout;
@@ -2601,6 +2676,10 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     helloReady_ = false;
     statusNeeded_ = true;
     capabilities_ = {};
+    diagnostics_.advertise({});
+    diagnosticSent_ = false;
+    if (diagnosticCommand_ != "diagnostic_start") diagnosticCommand_.clear();
+    refreshDiagnostics();
     daemonSessionGuards_ = false;
     runtimeIdentity_ = {};
     runningCoreVersion_.clear();
@@ -2951,6 +3030,7 @@ void MainWindow::poll() {
         core_.request("auth_pending");
         return;
     }
+    if (pollDiagnostics(now)) return;
     if (now >= nextStatus_) {
         nextStatus_ = now + 2000;
         core_.request("status");
@@ -2963,6 +3043,249 @@ void MainWindow::poll() {
     }
 }
 
+void MainWindow::handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response) {
+    if (!diagnosticDialog_) return;
+    const auto binding = VpnDiagnostics::generation(instance_, status);
+    const bool eligible = !development_->local() && !nativeSession_ && sessionActive_ && sessionMode_ == "vpn"
+        && state_ == "connected";
+    const bool becameEligible = eligible && !diagnosticEligible_;
+    diagnosticEligible_ = eligible;
+    if (binding != diagnostics_.binding) {
+        const bool interrupted = diagnostics_.active();
+        diagnostics_ = {};
+        diagnostics_.binding = binding;
+        diagnosticArguments_ = {};
+        diagnosticCommand_.clear();
+        diagnosticSent_ = false;
+        diagnosticMessage_ = interrupted ? tr("The connection changed. The previous check was interrupted.") : QString();
+        diagnosticHelloNeeded_ = command != "hello" && eligible;
+        diagnosticSample_ = {};
+        nextDiagnostic_ = 0;
+    }
+    if (becameEligible && command != "hello") diagnosticHelloNeeded_ = true;
+    if (!eligible) diagnostics_.advertise({});
+    if (command == "hello") {
+        diagnosticHelloNeeded_ = false;
+        diagnostics_.archivedJob = !development_->local() && response.value("diagnostic_report_available").toBool()
+            ? response.value("diagnostic_report_job_id").toString() : QString();
+        diagnostics_.advertise(eligible ? response.value("diagnostics").toObject() : QJsonObject());
+    }
+    if (diagnostics_.available && !response.value("diagnostic").toObject().isEmpty())
+        diagnostics_.acceptJob(response.value("diagnostic").toObject());
+    if (command == "diagnostic_snapshot" && response.value("error").toString().isEmpty()) {
+        diagnostics_.acceptWarning(response.value("diagnostic_warning").toObject());
+    }
+    measureDiagnosticSlot();
+    refreshDiagnostics();
+}
+
+void MainWindow::measureDiagnosticSlot() {
+    if (!diagnostics_.available || !diagnostics_.active()) return;
+    const auto job = diagnostics_.job;
+    const auto slot = job.value("slot").toObject();
+    const auto slotId = slot.value("slot_id").toString();
+    const auto id = job.value("job_id").toString();
+    const auto deadline = QDateTime::fromString(slot.value("deadline").toString(), Qt::ISODateWithMs).toMSecsSinceEpoch();
+    if (id.isEmpty() || id.size() > 128 || slotId.isEmpty() || slotId.size() > 64
+        || deadline <= QDateTime::currentMSecsSinceEpoch() || slot.value("record_type").toString() != "A") return;
+    if (deadline > QDateTime::currentMSecsSinceEpoch() + 5000) return;
+    QSettings settings;
+    settings.beginGroup("diagnostics/probe");
+    const QString token = instance_ + "/" + id;
+    auto claimed = settings.value("job").toString() == token ? settings.value("slots").toStringList() : QStringList();
+    if (claimed.contains(slotId) || claimed.size() >= 16) return;
+    claimed.append(slotId);
+    settings.setValue("job", token);
+    settings.setValue("slots", claimed);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) return;
+    const auto binding = diagnostics_.binding;
+    QPointer<MainWindow> self(this);
+    // Each slot has an exclusive catalogue pair. Claim before lookup so reopening cannot repeat the first query.
+    QThreadPool::globalInstance()->start([self, slot, id, deadline, binding] {
+        const auto result = DiagnosticDns::measure(slot, {});
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, result, id, deadline, binding] {
+            if (!self || !self->diagnostics_.active() || self->diagnostics_.binding != binding
+                || self->diagnostics_.job.value("job_id").toString() != id
+                || QDateTime::currentMSecsSinceEpoch() >= deadline) return;
+            self->diagnosticSample_ = result;
+            self->diagnosticSample_.insert("job_id", id);
+            self->diagnosticSample_.insert("instance", self->instance_);
+            self->diagnosticSampleDeadline_ = deadline;
+            self->poll();
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::queueDiagnostic(const QString &command, const QString &kind) {
+    const bool archivedReport = command == "diagnostic_report" && !diagnostics_.archivedJob.isEmpty();
+    if ((!diagnostics_.available && !archivedReport) || !diagnosticCommand_.isEmpty()) return;
+    QJsonObject arguments{{"instance", instance_}};
+    if (command == "diagnostic_start") {
+        if (!diagnostics_.actions.contains(kind) || diagnostics_.active()) return;
+        arguments = diagnostics_.binding;
+        arguments.insert("kind", kind);
+        arguments.insert("retry_key", QUuid::createUuid().toString(QUuid::Id128));
+    } else if (command == "diagnostic_ping") {
+        if (!diagnostics_.actions.contains("ping")) return;
+        arguments = diagnostics_.binding;
+    } else if (command == "diagnostic_stop") {
+        if (!diagnostics_.active()) return;
+        arguments.insert("job_id", diagnostics_.job.value("job_id"));
+    } else if (command == "diagnostic_report") {
+        diagnostics_.resetPages();
+        if (diagnostics_.available && diagnostics_.job.contains("job_id")
+            && !(archivedReport && diagnostics_.job.value("phase").toString() == "interrupted"))
+            arguments.insert("job_id", diagnostics_.job.value("job_id"));
+    } else return;
+    diagnosticArguments_ = arguments;
+    diagnosticCommand_ = command;
+    diagnosticMessage_.clear();
+    refreshDiagnostics();
+    poll();
+}
+
+bool MainWindow::pollDiagnostics(qint64 now) {
+    if (!diagnosticDialog_) return false;
+    if (diagnosticHelloNeeded_) {
+        diagnosticHelloNeeded_ = false;
+        return core_.request("hello");
+    }
+    if (!diagnostics_.available && (diagnosticCommand_ != "diagnostic_report" || diagnostics_.archivedJob.isEmpty())) return false;
+    if (!diagnosticSample_.isEmpty()) {
+        const auto arguments = std::exchange(diagnosticSample_, QJsonObject());
+        if (QDateTime::currentMSecsSinceEpoch() < diagnosticSampleDeadline_
+            && core_.request("diagnostic_sample", arguments)) return true;
+    }
+    if (!diagnosticCommand_.isEmpty() && !diagnosticSent_) {
+        diagnosticSent_ = true;
+        if (core_.request(diagnosticCommand_, diagnosticArguments_)) return true;
+        diagnosticSent_ = false;
+    }
+    if (now >= nextDiagnostic_ && now < nextStatus_ && now < nextEvents_ && now < nextStats_) {
+        nextDiagnostic_ = now + (diagnostics_.active() ? 500 : 3000);
+        return core_.request("diagnostic_snapshot", {{"instance", instance_}});
+    }
+    return false;
+}
+
+void MainWindow::diagnosticReply(const QString &command, const QJsonObject &response) {
+    const auto error = response.value("error").toString();
+    const bool requested = command == diagnosticCommand_;
+    if (requested) {
+        diagnosticSent_ = false;
+        diagnosticCommand_.clear();
+        diagnosticArguments_ = {};
+    }
+    if (!error.isEmpty()) {
+        if (error == "owner_denied") {
+            diagnostics_ = {};
+            diagnosticMessage_ = tr("Access to Core was denied");
+        } else if (error == "stale_binding" || error == "stale_instance") {
+            statusNeeded_ = true;
+            diagnosticMessage_ = tr("The connection changed. The previous check was interrupted.");
+        } else if (error == "stale_cursor" && !diagnostics_.reportCursor.isEmpty()) {
+            queueDiagnostic("diagnostic_report");
+        } else if (error == "unknown_command") {
+            diagnostics_.advertise({});
+        } else {
+            diagnosticMessage_ = tr("The requested action could not be completed.");
+        }
+    } else if (command == "diagnostic_ping") {
+        diagnostics_.acceptPing(response.value("ping").toObject());
+    } else if (command == "diagnostic_report") {
+        if (!diagnostics_.acceptPage(response.value("report").toObject())) {
+            diagnostics_.resetPages();
+            diagnosticMessage_ = tr("The report could not be read.");
+        } else if (diagnostics_.reportCursor.isEmpty()) {
+            const QString header = tr("Desktop %1 · %2 · %3").arg(QCoreApplication::applicationVersion(),
+                QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture());
+            diagnostics_.report.prepend(header + "\n");
+        } else {
+            diagnosticCommand_ = command;
+            diagnosticArguments_ = {{"instance", instance_}, {"job_id", diagnostics_.reportJob},
+                                    {"cursor", diagnostics_.reportCursor}};
+        }
+    }
+    refreshDiagnostics();
+}
+
+void MainWindow::refreshDiagnostics() {
+    if (!diagnosticStatus_) return;
+    const auto &job = diagnostics_.job;
+    const QString phase = job.value("phase").toString();
+    const QString step = job.value("step").toString();
+    const bool active = diagnostics_.available && diagnostics_.active();
+    const bool pending = !diagnosticCommand_.isEmpty();
+    const QMap<QString, QString> steps{
+        {"quick", tr("Checking the connection…")}, {"dns_series", tr("Checking DNS over five minutes…")},
+        {"dns_nodata", tr("DNS returned no IPv4 address.")}, {"dns_nxdomain", tr("The DNS name does not exist.")},
+        {"dns_timeout", tr("The DNS request timed out.")}, {"dns_error", tr("The DNS request failed.")},
+        {"check_incomplete", tr("The DNS check is incomplete.")},
+        {"system_address_received", tr("Windows received an IPv4 address.")},
+        {"no_applicable_repair", tr("No applicable repair was found.")},
+        {"bind_10055_confirmed", tr("Windows could not allocate a local port.")},
+        {"owner_unconfirmed", tr("The service responsible could not be confirmed.")},
+        {"udp_only_timeout", tr("The UDP DNS query timed out.")}, {"site_tls_failure", tr("The TLS connection failed.")},
+        {"repair", tr("Repair in progress…")}, {"service_start_failed", tr("The service could not be restarted.")},
+        {"interval_passed", tr("The DNS check passed for the full interval.")},
+        {"slots_missed", tr("The DNS check is incomplete.")}, {"dns_failure", tr("Some DNS requests failed.")},
+        {"interval_with_nodata", tr("The interval completed with addressless DNS replies.")},
+        {"profile_changed", tr("The active profile changed.")}, {"service_restarted", tr("Core restarted.")}};
+    QString summary = steps.value(step);
+    if (phase == "stopping") summary = tr("Stopping…");
+    if (phase == "stopped") summary = tr("Stopped");
+    if (!job.isEmpty() && summary.isEmpty()) summary = tr("Diagnostic details are unavailable.");
+    diagnosticSummary_->setText(summary);
+    diagnosticSummary_->setVisible(!summary.isEmpty());
+    diagnosticStatus_->setText(!diagnosticMessage_.isEmpty() ? diagnosticMessage_ : !summary.isEmpty() ? summary :
+        diagnostics_.available ? tr("Ready to check the connection.") : tr("Diagnostics are unavailable for this connection."));
+    const auto outcomes = job.value("outcomes").toObject();
+    if (!outcomes.isEmpty()) {
+        const auto count = [&](const char *key) {
+            const auto n = outcomes.value(key).toInteger(-1);
+            return n >= 0 ? QString::number(n) : tr("Unavailable");
+        };
+        diagnosticStatus_->setText(diagnosticStatus_->text() + "\n"
+            + tr("Address %1 · No address %2 · NXDOMAIN %3 · Timeout %4 · Error %5 · Missed %6")
+                .arg(count("address"), count("nodata"), count("nxdomain"), count("timeout"), count("error"), count("missed")));
+    }
+    if (auto *close = diagnosticDialog_->findChild<QDialogButtonBox *>())
+        close->button(QDialogButtonBox::Close)->setText(active ? tr("Run in background") : tr("Close"));
+    for (auto it = diagnosticButtons_.begin(); it != diagnosticButtons_.end(); ++it) {
+        const bool visible = it.key() == "stop" ? active : diagnostics_.actions.contains(it.key()) && !active;
+        it.value()->setVisible(visible);
+        it.value()->setEnabled(!pending && phase != "stopping");
+    }
+    if (diagnostics_.bindWarning)
+        diagnosticStatus_->setText(diagnosticStatus_->text() + "\n" + steps.value("bind_10055_confirmed"));
+    const bool confirmed = diagnostics_.bindWarning || step == "bind_10055_confirmed";
+    diagnosticFix_->setVisible(confirmed && !active && diagnostics_.actions.contains("repair"));
+    diagnosticFix_->setEnabled(!pending);
+    const int total = job.value("total_slots").toInt();
+    diagnosticProgress_->setVisible(active || diagnosticCommand_ == "diagnostic_start");
+    diagnosticProgress_->setRange(0, qMax(0, total));
+    diagnosticProgress_->setValue(job.value("completed_slots").toInt());
+    diagnosticPing_->setVisible(diagnostics_.actions.contains("ping"));
+    diagnosticPing_->setEnabled(!pending);
+    const QString outcome = diagnostics_.ping.value("outcome").toString();
+    const QString ping = diagnosticCommand_ == "diagnostic_ping" ? tr("Measuring…")
+        : outcome == "measured" ? tr("Ping %1 ms").arg(diagnostics_.ping.value("elapsed_ms").toInteger())
+        : outcome == "timeout" ? tr("Ping timed out") : outcome == "unavailable" ? tr("Ping unavailable") : tr("Ping");
+    diagnosticPing_->setText(ping);
+    const QString target = diagnostics_.ping.value("node").toString();
+    const QString method = diagnostics_.ping.value("method").toString();
+    const QString description = outcome == "unavailable" && method.isEmpty() ? tr("TCP latency measurement is unavailable for this transport.")
+        : target.isEmpty() && !diagnosticEndpoint_.isEmpty() ? tr("Measure TCP connection time to %1").arg(diagnosticEndpoint_)
+        : target.isEmpty() ? tr("Measure latency to the active VPN endpoint")
+        : tr("Latency to %1 using %2").arg(target, method);
+    diagnosticPing_->setAccessibleName(description);
+    diagnosticPing_->setToolTip(description);
+    if (diagnosticReport_->toPlainText() != diagnostics_.report) diagnosticReport_->setPlainText(diagnostics_.report);
+    copyReport_->setEnabled(!diagnostics_.report.isEmpty());
+    saveReport_->setEnabled(!diagnostics_.report.isEmpty());
+}
+
 void MainWindow::handleReply(const QString &command, const QJsonObject &response) {
     if (nativeOwnerBlocked_) return;
     const bool wasReady = helloReady_ && !statusNeeded_ && operation_.isEmpty();
@@ -2970,6 +3293,11 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     const QString newInstance = response.value("instance").toString();
     if (newInstance.isEmpty()) {
         connectionFailure(command, CoreClient::Failure::InvalidResponse, tr("Incompatible response from core"));
+        return;
+    }
+    if (!instance_.isEmpty() && newInstance != instance_ && command.startsWith("diagnostic_")) {
+        diagnosticSent_ = false;
+        statusNeeded_ = true;
         return;
     }
     if (!instance_.isEmpty() && newInstance != instance_) {
@@ -3024,7 +3352,21 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
             updateTimer->start();
         }
     }
+    if (command.startsWith("diagnostic_") && !diagnostics_.binding.isEmpty()
+        && diagnostics_.binding != VpnDiagnostics::generation(instance_, status)) {
+        diagnosticCommand_.clear();
+        diagnosticArguments_ = {};
+        diagnosticSent_ = false;
+        statusNeeded_ = true;
+        refreshDiagnostics();
+        return;
+    }
     handleStatus(status);
+    handleDiagnosticGeneration(command, status, response);
+    if (command.startsWith("diagnostic_")) {
+        diagnosticReply(command, response);
+        return;
+    }
     if (command == "auth_pending" || command == "auth_reply") {
         if (error == "unknown_command") {
             sshAuthSupported_ = false;
@@ -3183,11 +3525,13 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         const qint64 cursor = response.value("cursor").toInteger();
         if (cursor >= 0) eventCursor_ = static_cast<quint64>(cursor);
         if (response.value("dropped").toBool()) {
+            nextDiagnostic_ = 0;
             appendLog(tr("Some events were missed; reloading state from Core"));
             statusNeeded_ = true;
         }
         for (const auto &item : response.value("events").toArray()) {
             const auto event = item.toObject().value("event").toObject();
+            if (event.value("Code").toString() == "diagnostic_changed") nextDiagnostic_ = 0;
             appendLog(safeCoreEvent(event.value("Code").toString(), event.value("Message").toString()));
         }
     }
@@ -3318,6 +3662,7 @@ void MainWindow::handleStatus(const QJsonObject &status) {
     connectionLabel_->setToolTip((state_ == "reconnecting" || state_ == "failed")
         ? coreConnectionProblemText(errorCatalog(), status.value("LastError").toString()) : QString());
 
+    diagnosticEndpoint_.clear();
     if (state_ != "connected" || nativeSession_) resetMeasurements();
     if (state_ == "connected") {
         const auto displayEndpoint = [](QString endpoint) {
@@ -3329,11 +3674,14 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         const QString udp = displayEndpoint(session.value("server_udp").toString());
         const QString tcpName = session.value("server_tcp_name").toString();
         const QString udpName = session.value("server_udp_name").toString();
+        diagnosticEndpoint_ = tcp;
         if (!tcp.isEmpty()) {
             connectionText += " · " + tcp;
             if (!tcpName.isEmpty()) connectionText += " (" + tcpName + ")";
             if (!udp.isEmpty() && udp != tcp)
                 connectionText += tr(" (TCP) · %1%2 (UDP)").arg(udp, udpName.isEmpty() ? QString() : " (" + udpName + ")");
+        } else if (!udp.isEmpty()) {
+            connectionText += tr(" · %1 (UDP)").arg(udp);
         }
     }
     connectionLabel_->setTextFormat(Qt::PlainText);

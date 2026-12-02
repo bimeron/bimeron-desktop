@@ -803,6 +803,7 @@ int main(int argc, char **argv) {
     NativeIKEv2TransportTest::run();
     NativeIKEv2SessionTest::run();
     ConnectionManagementTest::profileGeometry(app, temporary.filePath("profile-geometry.png"));
+    ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
     ConnectionManagementTest::serviceDialogPlacement();
@@ -853,7 +854,7 @@ int main(int argc, char **argv) {
     });
     client->replied("start", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}}}, {"error", "SENTINEL"}});
     require(diagnosticShown, "unknown IPC diagnostic is shown as plain text");
-    const auto *log = window.findChild<QTextEdit *>();
+    const auto *log = window.findChild<QTextEdit *>("journalLog");
     require(log && log->toPlainText().contains("SENTINEL"), "IPC diagnostic details remain in Journal and its export text");
     client->setEndpoint(isolatedEndpoint);
 #ifdef Q_OS_WIN
