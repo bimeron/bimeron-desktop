@@ -586,6 +586,8 @@ if(WIN32)
         PATTERN "bimeron-xray-worker.exe" EXCLUDE
         PATTERN "XRAY-LICENSE.txt" EXCLUDE
         PATTERN "core-update*" EXCLUDE
+        PATTERN "*.exp" EXCLUDE
+        PATTERN "*.lib" EXCLUDE
         PATTERN "*-test*" EXCLUDE)
     # windeployqt ships Qt DLLs under LGPL-3.0; ship its notice and license texts.
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qt/QT-NOTICE.txt" DESTINATION .)
