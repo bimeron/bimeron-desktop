@@ -7,6 +7,7 @@
 #include <QUuid>
 #include <QLocalServer>
 #include "MsiOriginExit.h"
+#include "MsiGuiConsent.h"
 #include <QDir>
 #include <QJsonObject>
 #include <shlobj.h>
@@ -25,7 +26,7 @@ inline QJsonObject descriptor(const QJsonObject &hello) {
     return slot;
 }
 
-inline bool start(const QString &msi, const QString &operation, const QJsonObject &hello, const QJsonObject &expected) {
+inline bool start(const QString &msi, const QString &operation, const QJsonObject &hello, const QJsonObject &expected, QLocalSocket &association) {
     const auto slot = descriptor(hello);
     if (!ControlServerIdentity::lowerHex(operation, 32) || slot.isEmpty() || slot != expected) return false;
     PWSTR nativeRoot = nullptr;
@@ -74,9 +75,20 @@ inline bool start(const QString &msi, const QString &operation, const QJsonObjec
     const auto args = TrustedCore::windowsCommandLine({QString::fromStdWString(native), "--prepare",
         instance, operation, QString::number(quintptr(inherited)), QDir::toNativeSeparators(msi)}).toStdWString();
     const auto directory = QDir::toNativeSeparators(root).toStdWString();
+    InstallerPreflight::FileHandle thread;
     auto child = MsiHandoff::startLabProcess(native, args, &inherited, 1,
-        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env.data(), directory.c_str());
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, env.data(), directory.c_str(), &thread);
     if (!child) return false;
+    const auto id = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject request{{"contract", 1}, {"id", id}, {"operation_id", operation}, {"source_instance", instance},
+        {"command", "register_msi_coordinator"}, {"payload", QJsonObject{{"process_handle", QString::number(quintptr(child.get()))}}}};
+    const QJsonObject enrolled{{"contract", 1}, {"id", id}, {"operation_id", operation}, {"source_instance", instance},
+        {"msi_outcome", "not_started"}, {"core_phase", "coordinator_enrolled"}};
+    if (MsiGuiConsent::exchange(association, QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n') != enrolled ||
+        ResumeThread(thread.get()) != 1) {
+        TerminateProcess(child.get(), ERROR_CANCELLED);
+        return false;
+    }
     QDeadlineTimer deadline(30000);
     while (!rendezvous.hasPendingConnections() && !deadline.hasExpired()) {
         if (WaitForSingleObject(child.get(), 0) != WAIT_TIMEOUT) return false;

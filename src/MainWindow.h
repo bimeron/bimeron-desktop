@@ -318,6 +318,7 @@ private:
 #ifdef Q_OS_WIN
     QJsonObject msiCoordinator_;
     QString msiEnrolledOperation_, msiEnrolledInstance_;
+    class QLocalSocket *msiOriginAssociation_ = nullptr;
     bool msiRejoinAttempted_ = false;
 #endif
     bool autoConnectAttempted_ = false;

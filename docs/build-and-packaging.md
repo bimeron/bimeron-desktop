@@ -1942,3 +1942,21 @@ SHA-256 as `runtime_archive_sha256` in the version 2 Desktop coordinator role.
 Source provisioning requires this archive-bearing role. The updater uses its
 version 1 Core role. Sign only after reviewing the exact payload and validating
 the helper's actual module loads on the supported Windows installation.
+
+### Windows target GUI inventory
+
+CPack generates the fixed MSI Binary stream `BimeronTargetGuiInventoryV1` from the
+final installation stage before WiX links the package. Its compact UTF-8 JSON
+ends with LF. The keys are `schema` (1), `architecture` (amd64 or arm64) and
+`files`. Each entry contains `path`, `size` and `sha256`, in that order, sorted
+by ASCII installation-relative path. The inventory covers the Desktop executable,
+DLLs including Qt plugins, Qt translation catalogs and configuration files.
+The separate repair and geodata directories are outside the GUI loader roots.
+
+Windows packaging requires Python 3.11+ and the WiX v3 decompiler beside the
+linker. The CPack post-build check decompiles the linked MSI, reconstructs
+destinations from its directories/components, reads extracted cabinet members
+and compares the regenerated inventory byte for byte with the Binary stream.
+A mismatch fails packaging. SOURCE must separately authenticate the signed
+parent and exact MSI, verify machine registration and the actual installed
+closure, restrict dynamic loading to approved roots and retain it through launch.

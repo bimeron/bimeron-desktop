@@ -7,12 +7,15 @@
 #include "../packaging/windows/msi-handoff-lab-ack.h"
 #include <QDir>
 #include <QThread>
+#include "../src/HeldStagedMsi.h"
 #endif
 int main(int argc, char **argv) {
     QCoreApplication app(argc,argv);
 #ifdef Q_OS_WIN
-    if (app.arguments().contains("--fake-delayed-success"))
-        return std::getchar() == 'x' ? 0 : 1;
+    if (app.arguments().contains("--fake-delayed-terminal")) {
+        const int decision = std::getchar();
+        return decision == 'x' ? 0 : decision == 'f' ? 1603 : 1;
+    }
     if (app.arguments().contains("--fake-desktop-process")) {
         QThread::sleep(10);
         return 0;
@@ -133,6 +136,31 @@ int main(int argc, char **argv) {
     InstallerPreflight::FileHandle limited(restricted);
     const auto ownImage = InstallerPreflight::openPinnedFile(selfPath, selfHash, GENERIC_READ | FILE_EXECUTE);
     if (!ownImage || InstallerPreflight::processMapsFile(limited.get(), ownImage.get())) return 39;
+    {
+        auto source = InstallerPreflight::openPinnedFile(native, pinned);
+        if (!source) return 45;
+        const auto descriptor = HeldStagedMsi::identity(source.get(), QString::fromLatin1(pinned));
+        auto held = HeldStagedMsi::open(QString::fromStdWString(native), descriptor);
+        if (!held.file) return 46;
+        const QString other = dir.filePath("other.msi");
+        if (!QFile::copy(QString::fromStdWString(native), other) ||
+            HeldStagedMsi::open(QDir::toNativeSeparators(other), descriptor).file) return 47;
+        int launches = 0;
+        auto observe = [&](const QString &, HANDLE) {
+            QProcess child;
+            child.start(app.applicationFilePath(), {"--fake-delayed-terminal"});
+            if (!child.waitForStarted(3000)) return false;
+            ++launches;
+            if (child.write("f", 1) != 1) return false;
+            child.closeWriteChannel();
+            return child.waitForFinished(3000) && child.exitCode() == 1603;
+        };
+        if (held.launchOnce(QDir::toNativeSeparators(other), descriptor, observe) || launches ||
+            held.launchOnce(QString::fromStdWString(native), descriptor, observe)) return 48;
+        auto valid = HeldStagedMsi::open(QString::fromStdWString(native), descriptor);
+        if (!valid.launchOnce(QString::fromStdWString(native), descriptor, observe) || launches != 1 ||
+            valid.launchOnce(QString::fromStdWString(native), descriptor, observe)) return 49;
+    }
     if (!InstallerPreflight::matchesPinnedDigest(native, pinned)) return 30;
     if (InstallerPreflight::matchesPinnedDigest(native, "") ||
         InstallerPreflight::matchesPinnedDigest(native, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") ||
@@ -166,18 +194,22 @@ int main(int argc, char **argv) {
 
     // A registration that looks ready during an installer invocation must not
     // authorize a launch until the retained client process handle is signaled.
-    QProcess delayed;
-    delayed.start(app.applicationFilePath(), {"--fake-delayed-success"});
-    if (!delayed.waitForStarted(3000)) return 27;
-    const InstallerPreflight::FileHandle client(OpenProcess(
-        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(delayed.processId())));
-    if (!client || select(MsiHandoff::observedExit(client.get()), false, true, false, true) != Outcome::Waiting)
-        return 28;
-    if (delayed.write("x", 1) != 1) return 29;
-    delayed.closeWriteChannel();
-    if (!delayed.waitForFinished(3000) ||
-        select(MsiHandoff::observedExit(client.get()), false, true, false, true) != Outcome::LaunchNew)
-        return 29;
+    for (const char decision : {'x', 'f'}) {
+        QProcess delayed;
+        delayed.start(app.applicationFilePath(), {"--fake-delayed-terminal"});
+        if (!delayed.waitForStarted(3000)) return 27;
+        const InstallerPreflight::FileHandle client(OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(delayed.processId())));
+        if (!client || select(MsiHandoff::observedExit(client.get()), false, true, false, true) != Outcome::Waiting)
+            return 28;
+        if (delayed.write(&decision, 1) != 1) return 29;
+        delayed.closeWriteChannel();
+        if (!delayed.waitForFinished(3000)) return 29;
+        const auto exit = MsiHandoff::observedExit(client.get());
+        const DWORD expectedExit = decision == 'f' ? 1603 : 0;
+        if (exit != expectedExit || terminalResult(exit, true, true, false) !=
+            (decision == 'f' ? MsiResult::Failure : MsiResult::Success)) return 29;
+    }
 
     const InstallerPreflight::FileHandle ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     HANDLE acknowledgement = nullptr;

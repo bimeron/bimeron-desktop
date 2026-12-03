@@ -13,6 +13,7 @@ struct LocalMsiOffer {
     InstallerPreflight::FileHandle file;
     QString path;
     QJsonObject prepare;
+    QJsonObject target;
     QByteArray documents;
 
     static LocalMsiOffer open(const QString &selected) {
@@ -56,6 +57,7 @@ struct LocalMsiOffer {
             offer.prepare.insert(QLatin1String(roles[i]) + "_sha256",
                 QString::fromLatin1(QCryptographicHash::hash(docs[i].bytes, QCryptographicHash::Sha256).toHex()));
         }
+        offer.target = QJsonDocument::fromJson(docs[0].bytes).object().value("msi").toObject();
         offer.documents = MsiUpdateWire::prepareDocuments(docs);
         if (offer.documents.isEmpty()) return {};
         offer.prepare.insert("document_lengths", lengths);

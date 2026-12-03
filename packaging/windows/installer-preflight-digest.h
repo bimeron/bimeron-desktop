@@ -24,10 +24,10 @@ struct CloseHash {
 };
 using HashHandle = std::unique_ptr<void, CloseHash>;
 
-inline FileHandle openPinnedFile(const std::wstring &path, std::string_view expected, DWORD access = GENERIC_READ) {
+inline FileHandle openPinnedFile(const std::wstring &path, std::string_view expected, DWORD access = GENERIC_READ, DWORD flags = 0) {
     if (expected.size() != 64) return {};
     const HANDLE raw = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr,
-                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | flags, nullptr);
     if (raw == INVALID_HANDLE_VALUE) return {};
     FileHandle file(raw);
     std::array<wchar_t, 1024> resolved{};

@@ -2923,7 +2923,9 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
             rejoin > 0 && launchArgs.count("--msi-origin-rejoin") == 1) {
             msiRejoinAttempted_ = true;
             const auto op = launchArgs.value(rejoin + 1);
-            if (MsiGuiConsent::restartOrigin(op, newInstance, true)) {
+            auto association = std::make_unique<QLocalSocket>(this);
+            if (MsiGuiConsent::restartOrigin(op, newInstance, true, association.get())) {
+                msiOriginAssociation_ = association.release();
                 msiEnrolledOperation_ = op;
                 msiEnrolledInstance_ = newInstance;
             }
@@ -3694,12 +3696,14 @@ void MainWindow::rebuildTrayMenu() {
             });
             connect(client, &CoreClient::replied, this, [this, client, path, instance, slot](const QString &, const QJsonObject &reply) {
                 client->deleteLater();
-                if (development_->local() || development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ ||
+                std::unique_ptr<QLocalSocket> association(msiOriginAssociation_);
+                msiOriginAssociation_ = nullptr;
+                if (!association || development_->local() || development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ ||
                     nativeSession_ || repairSession_ || coreUpdateCommand_ || coreUpdateAwaitingResult_ ||
                     serviceCommandProcess_ || linuxServiceProcess_ || controlBlocked() || statusNeeded_ || !operation_.isEmpty() ||
                     cleanupBlocked_ || !helloReady_ || instance_ != instance ||
                     reply.value("instance").toString() != instance || !reply.value("error").toString().isEmpty() ||
-                    !MsiCoordinatorLaunch::start(path, msiEnrolledOperation_, reply, slot))
+                    !MsiCoordinatorLaunch::start(path, msiEnrolledOperation_, reply, slot, *association))
                     appendLog(tr("Desktop update: verified coordinator unavailable"));
                 else
                     exitForManagedUpdate();

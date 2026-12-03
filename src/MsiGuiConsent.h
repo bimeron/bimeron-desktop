@@ -50,10 +50,12 @@ inline quint32 connectSource(QLocalSocket &socket) {
     return observed.serverProcess;
 }
 
-inline bool restartOrigin(const QString &operation, const QString &instance, bool rejoin) {
+inline bool restartOrigin(const QString &operation, const QString &instance, bool rejoin, QLocalSocket *retained = nullptr) {
     using namespace ControlServerIdentity;
     if (!lowerHex(operation, 32) || !lowerHex(instance, 32)) return false;
-    QLocalSocket socket;
+    if (rejoin != bool(retained)) return false;
+    QLocalSocket temporary;
+    QLocalSocket &socket = retained ? *retained : temporary;
     const auto server = connectSource(socket);
     if (!server) return false;
     const auto id = QUuid::createUuid().toString(QUuid::Id128);
