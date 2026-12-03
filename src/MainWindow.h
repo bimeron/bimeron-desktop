@@ -314,6 +314,9 @@ private:
     QString attemptedResumeProfile_;
     QString sessionId_;
     QJsonObject capabilities_;
+#ifdef Q_OS_WIN
+    QJsonObject msiCoordinator_;
+#endif
     bool autoConnectAttempted_ = false;
     qint64 previousUp_ = 0;
     qint64 previousDown_ = 0;

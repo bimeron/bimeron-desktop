@@ -93,6 +93,7 @@
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <sddl.h>
+#include "MsiCoordinatorLaunch.h"
 #elif defined(Q_OS_LINUX)
 #include <unistd.h>
 #include <sys/socket.h>
@@ -2913,6 +2914,9 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         statusNeeded_ = true;
         retryCount_ = 0;
         capabilities_ = response.value("capabilities").toObject();
+#ifdef Q_OS_WIN
+        msiCoordinator_ = MsiCoordinatorLaunch::descriptor(response);
+#endif
         runtimeIdentity_ = coreIdentity(response.value("core").toObject());
         ipcObservedAt_ = QDateTime::currentMSecsSinceEpoch();
         runningCoreVersion_ = runtimeIdentity_.value("version").toString();
@@ -3642,6 +3646,33 @@ void MainWindow::rebuildTrayMenu() {
     trayMenu_->addSeparator();
     auto *open = trayMenu_->addAction(tr("Open Bimeron"));
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
+#ifdef Q_OS_WIN
+    if (helloReady_ && !development_->local() && !msiCoordinator_.isEmpty()) {
+        auto *update = trayMenu_->addAction(tr("Update Desktop from MSI..."));
+        connect(update, &QAction::triggered, this, [this] {
+            const auto instance = instance_;
+            const auto slot = msiCoordinator_;
+            const auto path = QFileDialog::getOpenFileName(this, tr("Select Desktop update"), {}, tr("Windows Installer (*.msi)"));
+            if (path.isEmpty()) return;
+            auto *client = new CoreClient(this);
+            connect(client, &CoreClient::failed, this, [this, client] {
+                client->deleteLater();
+                appendLog(tr("Desktop update: source service verification failed"));
+            });
+            connect(client, &CoreClient::replied, this, [this, client, path, instance, slot](const QString &, const QJsonObject &reply) {
+                client->deleteLater();
+                if (development_->local() || nativeSession_ || controlBlocked() || statusNeeded_ || !operation_.isEmpty() ||
+                    cleanupBlocked_ || !helloReady_ || instance_ != instance ||
+                    reply.value("instance").toString() != instance || !reply.value("error").toString().isEmpty() ||
+                    !MsiCoordinatorLaunch::start(path, reply, slot))
+                    appendLog(tr("Desktop update: verified coordinator unavailable"));
+                else
+                    appendLog(tr("Desktop update coordinator started"));
+            });
+            client->request("hello");
+        });
+    }
+#endif
 #ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
     auto *labUpdate = trayMenu_->addAction(tr("Update Desktop (lab)"));
     connect(labUpdate, &QAction::triggered, this, [this] {

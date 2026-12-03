@@ -1,4 +1,10 @@
 {
+  "Update Desktop from MSI...": "Обновить Desktop из MSI...",
+  "Select Desktop update": "Выберите обновление Desktop",
+  "Windows Installer (*.msi)": "Установщик Windows (*.msi)",
+  "Desktop update: source service verification failed": "Обновление Desktop: не удалось проверить исходную службу",
+  "Desktop update: verified coordinator unavailable": "Обновление Desktop: проверенный координатор недоступен",
+  "Desktop update coordinator started": "Координатор обновления Desktop запущен",
   "Client public key": "Публичный ключ клиента",
   "Copy": "Копировать",
   "Generate preshared key": "Сгенерировать предварительно согласованный ключ",

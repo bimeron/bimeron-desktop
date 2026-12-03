@@ -1930,3 +1930,15 @@ service transaction and needs independent active VPN evidence.
 Quiet admission of a running bundled or signed-compatible retained Core requires a running SCM process and a locked, hashed executable whose kernel file object matches the process image. The preflight rechecks SCM state, PID and process liveness before admission. Unavailable evidence defers installation.
 
 For quiet bundled admission a stopped service must still be stopped with PID zero after hashing. Transitional states defer. Before WiX runs, CPack verifies the final staged Core against the effective digest compiled into the preflight DLL, including a lab override.
+
+### Windows coordinator runtime archive
+
+For source provisioning, build the reviewed coordinator and its architecture-matched runtime into an isolated stage. Run
+`python scripts/package-msi-coordinator.py <amd64|arm64> <stage> <new-output.zip> <reviewed-relative-members...>`.
+The package contains the explicit file list and a compact LF-terminated UTF-8
+`runtime-inventory.json`. Each entry records its relative path, size and SHA-256.
+The coordinator basename is `bimeron-msi-coordinator.exe`. Record the exact ZIP
+SHA-256 as `runtime_archive_sha256` in the version 2 Desktop coordinator role.
+Source provisioning requires this archive-bearing role. The updater uses its
+version 1 Core role. Sign only after reviewing the exact payload and validating
+the helper's actual module loads on the supported Windows installation.

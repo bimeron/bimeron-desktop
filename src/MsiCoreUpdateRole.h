@@ -11,7 +11,7 @@ inline bool verify(const QByteArray &bytes, const QByteArray &signature, const Q
     QJsonObject role;
     if (bytes.size() > 4096 || !bytes.isValidUtf8() ||
         !CoreUpdate::verifySignedJson(bytes, signature, {key}, &role, nullptr) ||
-        role != expected || role.size() != 14) return false;
+        role != expected) return false;
 
     // Qt collapses duplicate names. This schema is flat, so every member contributes
     // exactly one unquoted colon. JSON syntax has already been checked.
@@ -25,14 +25,16 @@ inline bool verify(const QByteArray &bytes, const QByteArray &signature, const Q
         else if (!quoted && c == ':') ++members;
     }
     const auto sequence = role.value("release_sequence").toInteger(-1);
-    if (members != role.size() || sequence <= 0 || sequence < floor ||
-        role.value("schema") != QJsonValue(1) || role.value("kind") != "msi_core_update_role" ||
+    const bool archiveRole = role.value("schema") == QJsonValue(2) && role.value("role") == "coordinator";
+    if (role.size() != (archiveRole ? 15 : 14) || members != role.size() || sequence <= 0 || sequence < floor ||
+        (!archiveRole && role.value("schema") != QJsonValue(1)) || role.value("kind") != "msi_core_update_role" ||
         role.value("operation") != "msi_core_update" ||
         (role.value("role") != "coordinator" && role.value("role") != "updater") ||
         (role.value("architecture") != "amd64" && role.value("architecture") != "arm64") ||
         role.value("image_name").toString().isEmpty()) return false;
 
     static const QRegularExpression digest(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+    if (archiveRole && !digest.match(role.value("runtime_archive_sha256").toString()).hasMatch()) return false;
     for (const char *name : {"desktop_manifest_sha256", "core_manifest_sha256", "msi_sha256",
                              "source_core_sha256", "target_core_sha256", "image_sha256"}) {
         if (!digest.match(role.value(name).toString()).hasMatch()) return false;

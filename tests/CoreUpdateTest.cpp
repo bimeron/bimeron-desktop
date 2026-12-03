@@ -26,6 +26,7 @@
 #include <cstring>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include "MsiCoordinatorLaunch.h"
 #include <shellapi.h>
 #endif
 
@@ -41,6 +42,51 @@ int main(int argc, char **argv) {
         for (int i = 3; i < argc; ++i) received.append(QString::fromLocal8Bit(argv[i]));
         return record.open(QIODevice::WriteOnly) && record.write(QJsonDocument(received).toJson()) > 0 ? 0 : 1;
     }
+    {
+        QFile file(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("data/msi-core-update-role-v2-runtime.json"));
+        require(file.open(QIODevice::ReadOnly), "open shared v2 runtime fixture");
+        const auto raw = file.readAll();
+        require(QCryptographicHash::hash(raw,QCryptographicHash::Sha256).toHex() ==
+            "12d151004b1d2a822c12df67a2f07dd59d7172f103751d313dfd926f6bad6059", "exact runtime fixture");
+        const auto fixture = QJsonDocument::fromJson(raw).object();
+        QString archiveDigest;
+        for (const QString role : {QStringLiteral("coordinator"), QStringLiteral("updater")}) {
+            const auto record = fixture.value(role).toObject();
+            const auto bytes = record.value("manifest").toString().toUtf8();
+            const auto fields = QJsonDocument::fromJson(bytes).object();
+            require(fields.value("role") == role && MsiCoreUpdateRole::verify(bytes,
+                record.value("signature").toString().toLatin1(),
+                QByteArray::fromBase64(record.value("public_key").toString().toLatin1()),
+                1, fields), "shared detached runtime signature");
+            if (role == "coordinator") archiveDigest = fields.value("runtime_archive_sha256").toString();
+        }
+        require(!archiveDigest.isEmpty() && fixture.value("vectors").toArray().size() == 2, "runtime vectors");
+        for (const auto &item : fixture.value("vectors").toArray()) {
+            const auto vector = item.toObject();
+            const auto archive = QByteArray::fromBase64(vector.value("archive_base64").toString().toLatin1());
+            const bool matches = QCryptographicHash::hash(archive,QCryptographicHash::Sha256).toHex() == archiveDigest.toLatin1();
+            require(matches == vector.value("accept").toBool(), "runtime ZIP signed binding");
+        }
+    }
+#ifdef Q_OS_WIN
+    {
+        const QJsonObject slot{{"runtime_archive_sha256", QString(64, 'a')}, {"image_sha256", QString(64, 'b')}};
+        QJsonObject hello{{"instance", QString(32, 'c')}, {"capabilities", QJsonObject{{"msi_core_update_contract", 1}}},
+                          {"msi_core_update_coordinator", slot}};
+        require(MsiCoordinatorLaunch::descriptor(hello) == slot, "source coordinator descriptor");
+        auto invalid = slot;
+        invalid["image_sha256"] = QString(64, 'B');
+        hello["msi_core_update_coordinator"] = invalid;
+        require(MsiCoordinatorLaunch::descriptor(hello).isEmpty(), "reject noncanonical image pin");
+        invalid = slot;
+        invalid["path"] = "caller-path";
+        hello["msi_core_update_coordinator"] = invalid;
+        require(MsiCoordinatorLaunch::descriptor(hello).isEmpty(), "reject supplied slot path");
+        hello["msi_core_update_coordinator"] = slot;
+        hello["capabilities"] = QJsonObject{{"msi_core_update_contract", true}};
+        require(MsiCoordinatorLaunch::descriptor(hello).isEmpty(), "boolean capability cannot authorize launch");
+    }
+#endif
     QFile roleFixture(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("data/msi-core-update-role-v1.json"));
     require(roleFixture.open(QIODevice::ReadOnly), "open shared role fixture");
     const auto fixtureBytes = roleFixture.readAll();
