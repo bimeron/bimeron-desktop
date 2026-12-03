@@ -3,6 +3,8 @@
 #include "ControlServerIdentity.h"
 #include "TrustedCore.h"
 #include "../packaging/windows/installer-preflight-digest.h"
+#include "../packaging/windows/msi-handoff-lab-process.h"
+#include <QUuid>
 #include <QDir>
 #include <QJsonObject>
 #include <shlobj.h>
@@ -58,16 +60,15 @@ inline bool start(const QString &msi, const QJsonObject &hello, const QJsonObjec
         env.push_back(0);
     }
     env.push_back(0);
-    auto args = TrustedCore::windowsCommandLine({QString::fromStdWString(native), "--prepare",
-        hello.value("instance").toString(), QDir::toNativeSeparators(msi)}).toStdWString();
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child{};
-    if (!CreateProcessW(native.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT |
-            CREATE_NO_WINDOW, env.data(), QDir::toNativeSeparators(root).toStdWString().c_str(), &startup, &child))
-        return false;
-    CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
-    return true;
+    HANDLE inherited = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &inherited,
+                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0)) return false;
+    InstallerPreflight::FileHandle origin(inherited);
+    const auto args = TrustedCore::windowsCommandLine({QString::fromStdWString(native), "--prepare",
+        hello.value("instance").toString(), QUuid::createUuid().toString(QUuid::Id128),
+        QString::number(quintptr(inherited)), QDir::toNativeSeparators(msi)}).toStdWString();
+    const auto directory = QDir::toNativeSeparators(root).toStdWString();
+    return bool(MsiHandoff::startLabProcess(native, args, &inherited, 1,
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env.data(), directory.c_str()));
 }
 }

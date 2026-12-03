@@ -1,5 +1,6 @@
 #include "ControlServerIdentity.h"
 #include "LocalMsiOffer.h"
+#include "msi-handoff-lab-process.h"
 #include "MsiCoordinatorAssociation.h"
 #include <QCoreApplication>
 #include <QTextStream>
@@ -25,8 +26,15 @@ int main(int argc, char **argv) {
         return GetLastError() == ERROR_NO_MORE_FILES ? 0 : 2;
     }
     using namespace ControlServerIdentity;
-    if (args.size() != 4 || args[1] != "--prepare" || !lowerHex(args[2], 32)) return 2;
-    const auto offer = LocalMsiOffer::open(args[3]);
+    if (args.size() != 6 || args[1] != "--prepare" || !lowerHex(args[2], 32) || !lowerHex(args[3], 32)) return 2;
+    const auto origin = MsiHandoff::inheritedHandle(args[4]);
+    if (!origin || QString::number(quintptr(origin.get())) != args[4]) return 2;
+    const DWORD originPid = GetProcessId(origin.get());
+    DWORD originSession = 0, ownSession = 0;
+    if (!originPid || originPid == GetCurrentProcessId() || WaitForSingleObject(origin.get(), 0) != WAIT_TIMEOUT ||
+        !ProcessIdToSessionId(originPid, &originSession) || !ProcessIdToSessionId(GetCurrentProcessId(), &ownSession)
+        || !ownSession || ownSession != originSession) return 2;
+    auto offer = LocalMsiOffer::open(args[5]);
     if (!offer.file) return 3;
     const auto raw = CreateFileW(LR"(\\.\pipe\Bimeron.Core.MsiUpdate.V1)", 0x12019b, 0,
         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
@@ -37,7 +45,9 @@ int main(int argc, char **argv) {
     auto socket = std::make_unique<QLocalSocket>();
     if (!socket->setSocketDescriptor(qintptr(raw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) return 4;
     pipe.release();
-    MsiCoordinatorAssociation session(std::move(socket), QUuid::createUuid().toString(QUuid::Id128), args[2]);
+    MsiCoordinatorAssociation session(std::move(socket), args[3], args[2]);
+    if (WaitForSingleObject(origin.get(), 0) != WAIT_TIMEOUT) return 5;
+    offer.prepare.insert("origin_gui_process_handle", args[4]);
     if (!session.prepare(offer.prepare, offer.documents)) return 5;
     // The SOURCE launcher/terminal witness must be complete before MSI execution.
     return 6;
