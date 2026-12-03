@@ -9,7 +9,7 @@ namespace MsiCoreUpdateRole {
 inline bool verify(const QByteArray &bytes, const QByteArray &signature, const QByteArray &key,
                    qint64 floor, const QJsonObject &expected) {
     QJsonObject role;
-    if (bytes.size() > 4096 || !bytes.isValidUtf8() ||
+    if (bytes.size() > 4096 || QString::fromUtf8(bytes).toUtf8() != bytes ||
         !CoreUpdate::verifySignedJson(bytes, signature, {key}, &role, nullptr) ||
         role != expected) return false;
 
