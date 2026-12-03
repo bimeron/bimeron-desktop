@@ -77,8 +77,8 @@ inline bool processMapsFile(HANDLE process, HANDLE file) {
 template<class ReadStatus>
 bool canRetainRunningCore(const std::wstring &path, std::string_view digest,
                            const SERVICE_STATUS_PROCESS &initial, std::wstring_view uiLevel,
-                           ReadStatus readStatus) {
-    if (uiLevel != L"2" || initial.dwCurrentState != SERVICE_RUNNING || !initial.dwProcessId) return false;
+                           ReadStatus readStatus, std::wstring_view requiredLevel = L"2") {
+    if (uiLevel != requiredLevel || initial.dwCurrentState != SERVICE_RUNNING || !initial.dwProcessId) return false;
     FileHandle process(OpenProcess(PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, initial.dwProcessId));
     if (!process) return false;
     const auto image = openPinnedFile(path, digest, GENERIC_READ | FILE_EXECUTE);

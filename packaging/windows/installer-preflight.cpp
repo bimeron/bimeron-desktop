@@ -88,6 +88,13 @@ extern "C" __declspec(dllexport) UINT __stdcall BimeronPreflight(MSIHANDLE sessi
                     return QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO,
                         reinterpret_cast<BYTE *>(&live), sizeof(live), &bytes);
                 };
+#ifdef BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256
+                if (registered && InstallerPreflight::canRetainRunningCore(path, BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256,
+                                                                          status, uiLevel, readStatus, L"3")) {
+                    log(session, INSTALLMESSAGE_INFO, L"Bimeron acceptance: verified running SOURCE retained");
+                    return ERROR_SUCCESS;
+                }
+#endif
                 if (registered && InstallerPreflight::canRetainBundledCore(path, BIMERON_INSTALLER_CORE_SHA256,
                                                                           status, uiLevel, readStatus)) {
                     log(session, INSTALLMESSAGE_INFO, L"Bimeron preflight: identical Core; retaining the service");

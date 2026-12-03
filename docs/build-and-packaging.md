@@ -1943,6 +1943,15 @@ Source provisioning requires this archive-bearing role. The updater uses its
 version 1 Core role. Sign only after reviewing the exact payload and validating
 the helper's actual module loads on the supported Windows installation.
 
+### Isolated retained SOURCE acceptance
+
+For the local Windows amd64 0.4.2 TARGET only, set
+`BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256` to the independently reviewed running
+SOURCE executable digest. Supply no bundled Core. Basic UI uses the registered
+service image, held mapped file, stable SCM PID and live process checks. For a
+separate late-failure package enable `BIMERON_MSI_HANDOFF_LAB_ROLLBACK` to run
+the checked deferred failure after InstallFiles. Review each linked MSI separately.
+
 ### Windows target GUI inventory
 
 CPack generates the fixed MSI Binary stream `BimeronTargetGuiInventoryV1` from the

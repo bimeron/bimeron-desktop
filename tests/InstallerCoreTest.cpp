@@ -93,6 +93,10 @@ int main(int argc, char **argv) {
     const auto stable = [&](SERVICE_STATUS_PROCESS &result) { result = live; return true; };
     const auto changed = [&](SERVICE_STATUS_PROCESS &result) { result = live; ++result.dwProcessId; return true; };
     if (!canRetainRunningCore(selfPath, selfHash, live, L"2", stable)
+        || !canRetainRunningCore(selfPath, selfHash, live, L"3", stable, L"3")
+        || canRetainRunningCore(selfPath, selfHash, live, L"2", stable, L"3")
+        || canRetainRunningCore(native, pinned, live, L"3", stable, L"3")
+        || canRetainRunningCore(selfPath, selfHash, live, L"3", changed, L"3")
         || canRetainRunningCore(native, pinned, live, L"2", stable)
         || canRetainRunningCore(selfPath, selfHash, live, L"2", changed)
         || canRetainRunningCore(selfPath, selfHash, live, L"2", [](auto &) { return false; })
