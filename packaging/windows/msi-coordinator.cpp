@@ -1,5 +1,7 @@
 #include "ControlServerIdentity.h"
 #include "LocalMsiOffer.h"
+#include "MsiOriginExit.h"
+#include "msi-handoff-outcome.h"
 #include "msi-handoff-lab-process.h"
 #include "MsiCoordinatorAssociation.h"
 #include <QCoreApplication>
@@ -49,6 +51,21 @@ int main(int argc, char **argv) {
     if (WaitForSingleObject(origin.get(), 0) != WAIT_TIMEOUT) return 5;
     offer.prepare.insert("origin_gui_process_handle", args[4]);
     if (!session.prepare(offer.prepare, offer.documents)) return 5;
-    // The SOURCE launcher/terminal witness must be complete before MSI execution.
+    QLocalSocket gui;
+    const auto guiName = (QStringLiteral(R"(\\.\pipe\Bimeron.Desktop.MsiOrigin.)") + args[3]).toStdWString();
+    const HANDLE guiRaw = CreateFileW(guiName.c_str(), 0x12019b, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (guiRaw == INVALID_HANDLE_VALUE) return 6;
+    InstallerPreflight::FileHandle guiPipe(guiRaw);
+    if (!gui.setSocketDescriptor(qintptr(guiRaw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) return 6;
+    guiPipe.release();
+    ULONG guiPid = 0;
+    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(gui.socketDescriptor()), &guiPid) ||
+        guiPid != originPid || WaitForSingleObject(origin.get(), 0) != WAIT_TIMEOUT ||
+        !MsiOriginExit::send(gui, MsiOriginExit::frame(args[3], args[2], "prepared_exit_request")) ||
+        !MsiOriginExit::receive(gui, MsiOriginExit::frame(args[3], args[2], "exit_ack")) ||
+        WaitForSingleObject(origin.get(), 15000) != WAIT_OBJECT_0 ||
+        MsiHandoff::observedExit(origin.get()) != 0UL) return 6;
+    // MSI execution requires the approved SOURCE provenance and terminal verifier.
     return 6;
 }

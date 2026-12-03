@@ -2174,7 +2174,7 @@ struct ConnectionManagementTest {
         dialog->reject();
     }
 
-    static int quitFixture(QApplication &app, bool stop) {
+    static int quitFixture(QApplication &app, bool stop, bool managed) {
         QLocalServer server;
         require(server.listen("bimeron-exit-" + QUuid::createUuid().toString()), "exit fixture endpoint");
         MainWindow window;
@@ -2200,10 +2200,13 @@ struct ConnectionManagementTest {
             require(!close.isAccepted() && !window.quitRequested_ && requests == 0, "close to tray must leave Core alone");
         }
         QSettings().setValue("app/stopCoreOnExit", stop);
-        QTimer::singleShot(0, &window, [&] { window.requestShutdown(); });
+        QTimer::singleShot(0, &window, [&] {
+            if (managed) window.exitForManagedUpdate();
+            else window.requestShutdown();
+        });
         QTimer::singleShot(3000, &window, [] { require(false, "explicit quit must complete"); });
         app.exec();
-        require(requests == (stop ? 1 : 0), "exit must honor only the explicit stop policy");
+        require(requests == (stop && !managed ? 1 : 0), "exit must honor only the explicit stop policy");
         return 0;
     }
 
@@ -3410,9 +3413,11 @@ struct ConnectionManagementTest {
 
         transport();
         sshAuthentication();
-        for (const QString policy : {QStringLiteral("keep"), QStringLiteral("stop")}) {
+        for (const QString policy : {QStringLiteral("keep"), QStringLiteral("stop"), QStringLiteral("managed")}) {
             QProcess process;
-            process.start(QCoreApplication::applicationFilePath(), {"--visual-check", "--connection-quit", policy});
+            QStringList args{"--visual-check", "--connection-quit", policy == "managed" ? QStringLiteral("stop") : policy};
+            if (policy == "managed") args.append("--managed-update-exit");
+            process.start(QCoreApplication::applicationFilePath(), args);
             require(process.waitForFinished(5000) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0,
                     "isolated exit-policy fixture");
         }

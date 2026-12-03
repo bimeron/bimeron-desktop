@@ -2917,6 +2917,17 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         capabilities_ = response.value("capabilities").toObject();
 #ifdef Q_OS_WIN
         msiCoordinator_ = MsiCoordinatorLaunch::descriptor(response);
+        const auto launchArgs = QCoreApplication::arguments();
+        const int rejoin = launchArgs.indexOf("--msi-origin-rejoin");
+        if (!msiRejoinAttempted_ && !development_->local() && !msiCoordinator_.isEmpty() &&
+            rejoin > 0 && launchArgs.count("--msi-origin-rejoin") == 1) {
+            msiRejoinAttempted_ = true;
+            const auto op = launchArgs.value(rejoin + 1);
+            if (MsiGuiConsent::restartOrigin(op, newInstance, true)) {
+                msiEnrolledOperation_ = op;
+                msiEnrolledInstance_ = newInstance;
+            }
+        }
 #endif
         runtimeIdentity_ = coreIdentity(response.value("core").toObject());
         ipcObservedAt_ = QDateTime::currentMSecsSinceEpoch();
@@ -3663,6 +3674,17 @@ void MainWindow::rebuildTrayMenu() {
         connect(update, &QAction::triggered, this, [this] {
             const auto instance = instance_;
             const auto slot = msiCoordinator_;
+            if (development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ || nativeSession_ ||
+                controlBlocked() || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_ ||
+                repairSession_ || coreUpdateCommand_ || coreUpdateAwaitingResult_ || serviceCommandProcess_ || linuxServiceProcess_)
+                return;
+            if (msiEnrolledOperation_.isEmpty() || msiEnrolledInstance_ != instance) {
+                if (!msiRejoinAttempted_ && MsiGuiConsent::restartOrigin(QUuid::createUuid().toString(QUuid::Id128), instance, false))
+                    exitForManagedUpdate();
+                else
+                    appendLog(tr("Desktop update: source service verification failed"));
+                return;
+            }
             const auto path = QFileDialog::getOpenFileName(this, tr("Select Desktop update"), {}, tr("Windows Installer (*.msi)"));
             if (path.isEmpty()) return;
             auto *client = new CoreClient(this);
@@ -3672,13 +3694,15 @@ void MainWindow::rebuildTrayMenu() {
             });
             connect(client, &CoreClient::replied, this, [this, client, path, instance, slot](const QString &, const QJsonObject &reply) {
                 client->deleteLater();
-                if (development_->local() || nativeSession_ || controlBlocked() || statusNeeded_ || !operation_.isEmpty() ||
+                if (development_->local() || development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ ||
+                    nativeSession_ || repairSession_ || coreUpdateCommand_ || coreUpdateAwaitingResult_ ||
+                    serviceCommandProcess_ || linuxServiceProcess_ || controlBlocked() || statusNeeded_ || !operation_.isEmpty() ||
                     cleanupBlocked_ || !helloReady_ || instance_ != instance ||
                     reply.value("instance").toString() != instance || !reply.value("error").toString().isEmpty() ||
-                    !MsiCoordinatorLaunch::start(path, reply, slot))
+                    !MsiCoordinatorLaunch::start(path, msiEnrolledOperation_, reply, slot))
                     appendLog(tr("Desktop update: verified coordinator unavailable"));
                 else
-                    appendLog(tr("Desktop update coordinator started"));
+                    exitForManagedUpdate();
             });
             client->request("hello");
         });
@@ -3707,6 +3731,11 @@ void MainWindow::showWindow() {
     showNormal();
     raise();
     activateWindow();
+}
+
+void MainWindow::exitForManagedUpdate() {
+    core_.cancel();
+    QCoreApplication::exit(0);
 }
 
 void MainWindow::requestShutdown() {

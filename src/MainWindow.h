@@ -132,6 +132,7 @@ private:
     void probeValidationCli();
     void updateCoreIdentity();
     void requestShutdown();
+    void exitForManagedUpdate();
     void saveDiagnostics();
     bool runServiceCommand(const QStringList &arguments, const QString &description, bool startup = false);
     enum class CoreUpdateGate { Allowed, Busy, Unsupported };
@@ -316,6 +317,8 @@ private:
     QJsonObject capabilities_;
 #ifdef Q_OS_WIN
     QJsonObject msiCoordinator_;
+    QString msiEnrolledOperation_, msiEnrolledInstance_;
+    bool msiRejoinAttempted_ = false;
 #endif
     bool autoConnectAttempted_ = false;
     qint64 previousUp_ = 0;

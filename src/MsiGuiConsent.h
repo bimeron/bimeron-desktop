@@ -2,6 +2,7 @@
 
 #include "ControlServerIdentity.h"
 #include "MsiUpdateWire.h"
+#include "MsiOriginExit.h"
 #include "../packaging/windows/installer-preflight-digest.h"
 #include <QDeadlineTimer>
 #include <QLocalSocket>
@@ -35,19 +36,50 @@ inline QJsonObject exchange(QLocalSocket &socket, const QByteArray &request) {
     return {};
 }
 
+inline quint32 connectSource(QLocalSocket &socket) {
+    using namespace ControlServerIdentity;
+    auto raw = CreateFileW(LR"(\\.\pipe\Bimeron.Core.MsiUpdate.V1)", 0x12019b, 0, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return 0;
+    InstallerPreflight::FileHandle held(raw);
+    const auto observed = observePipe(quintptr(raw), Endpoint::Service);
+    if (serviceTrust(observed, 0) != ServiceTrust::Trusted) return 0;
+    if (!socket.setSocketDescriptor(qintptr(raw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) return 0;
+    held.release();
+    socket.setReadBufferSize(65537);
+    return observed.serverProcess;
+}
+
+inline bool restartOrigin(const QString &operation, const QString &instance, bool rejoin) {
+    using namespace ControlServerIdentity;
+    if (!lowerHex(operation, 32) || !lowerHex(instance, 32)) return false;
+    QLocalSocket socket;
+    const auto server = connectSource(socket);
+    if (!server) return false;
+    const auto id = QUuid::createUuid().toString(QUuid::Id128);
+    QJsonObject req{{"contract", 1}, {"operation_id", operation}, {"source_instance", instance},
+        {"command", rejoin ? "rejoin_msi_origin" : "restart_msi_origin"}, {"id", id}, {"payload", QJsonObject{}}};
+    const auto reply = exchange(socket, QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+    const QJsonObject expected{{"contract", 1}, {"id", id}, {"operation_id", operation},
+        {"source_instance", instance}, {"msi_outcome", "not_started"},
+        {"core_phase", rejoin ? "origin_enrolled" : "ready_to_exit"}};
+    if (reply != expected) return false;
+    if (rejoin) return true;
+    if (socket.state() != QLocalSocket::ConnectedState || socket.bytesAvailable() ||
+        serviceTrust(observePipe(quintptr(socket.socketDescriptor()), Endpoint::Service), server) != ServiceTrust::Trusted)
+        return false;
+    req["command"] = "ack_msi_origin_exit";
+    req["id"] = QUuid::createUuid().toString(QUuid::Id128);
+    const auto ack = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+    return MsiOriginExit::send(socket, ack);
+}
+
 inline QString prompt(QWidget *parent, const QString &operation, const QString &instance) {
     using namespace ControlServerIdentity;
     const auto unknown = QObject::tr("Core update outcome unknown");
-    auto raw = CreateFileW(LR"(\\.\pipe\Bimeron.Core.MsiUpdate.V1)", 0x12019b, 0, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) return unknown;
-    InstallerPreflight::FileHandle held(raw);
-    const auto observed = observePipe(quintptr(raw), Endpoint::Service);
-    if (serviceTrust(observed, 0) != ServiceTrust::Trusted) return unknown;
     QLocalSocket socket;
-    if (!socket.setSocketDescriptor(qintptr(raw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) return unknown;
-    held.release();
-    socket.setReadBufferSize(65537);
+    const auto server = connectSource(socket);
+    if (!server) return unknown;
     const auto queryId = QUuid::createUuid().toString(QUuid::Id128);
     const auto query = exchange(socket, MsiUpdateWire::guiFrame(MsiUpdateWire::GuiRequest::Query, queryId, operation, instance, false));
     auto matches = [&](const QJsonObject &reply, const QString &id) {
@@ -75,7 +107,7 @@ inline QString prompt(QWidget *parent, const QString &operation, const QString &
     box.setDefaultButton(QMessageBox::No);
     if (box.exec() != QMessageBox::Yes) return QObject::tr("Core update canceled");
     if (socket.state() != QLocalSocket::ConnectedState ||
-        serviceTrust(observePipe(quintptr(raw), Endpoint::Service), observed.serverProcess) != ServiceTrust::Trusted)
+        serviceTrust(observePipe(quintptr(socket.socketDescriptor()), Endpoint::Service), server) != ServiceTrust::Trusted)
         return unknown;
     const auto id = QUuid::createUuid().toString(QUuid::Id128);
     sent.setValue(operation, digest);

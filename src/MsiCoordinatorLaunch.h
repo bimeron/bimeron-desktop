@@ -5,6 +5,8 @@
 #include "../packaging/windows/installer-preflight-digest.h"
 #include "../packaging/windows/msi-handoff-lab-process.h"
 #include <QUuid>
+#include <QLocalServer>
+#include "MsiOriginExit.h"
 #include <QDir>
 #include <QJsonObject>
 #include <shlobj.h>
@@ -23,9 +25,9 @@ inline QJsonObject descriptor(const QJsonObject &hello) {
     return slot;
 }
 
-inline bool start(const QString &msi, const QJsonObject &hello, const QJsonObject &expected) {
+inline bool start(const QString &msi, const QString &operation, const QJsonObject &hello, const QJsonObject &expected) {
     const auto slot = descriptor(hello);
-    if (slot.isEmpty() || slot != expected) return false;
+    if (!ControlServerIdentity::lowerHex(operation, 32) || slot.isEmpty() || slot != expected) return false;
     PWSTR nativeRoot = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &nativeRoot))) return false;
     QString root = QDir::fromNativeSeparators(QString::fromWCharArray(nativeRoot));
@@ -64,11 +66,28 @@ inline bool start(const QString &msi, const QJsonObject &hello, const QJsonObjec
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &inherited,
                          SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0)) return false;
     InstallerPreflight::FileHandle origin(inherited);
+    const auto instance = hello.value("instance").toString();
+    QLocalServer rendezvous;
+    rendezvous.setSocketOptions(QLocalServer::UserAccessOption);
+    const auto channel = QStringLiteral("Bimeron.Desktop.MsiOrigin.") + operation;
+    if (!rendezvous.listen(channel)) return false;
     const auto args = TrustedCore::windowsCommandLine({QString::fromStdWString(native), "--prepare",
-        hello.value("instance").toString(), QUuid::createUuid().toString(QUuid::Id128),
-        QString::number(quintptr(inherited)), QDir::toNativeSeparators(msi)}).toStdWString();
+        instance, operation, QString::number(quintptr(inherited)), QDir::toNativeSeparators(msi)}).toStdWString();
     const auto directory = QDir::toNativeSeparators(root).toStdWString();
-    return bool(MsiHandoff::startLabProcess(native, args, &inherited, 1,
-        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env.data(), directory.c_str()));
+    auto child = MsiHandoff::startLabProcess(native, args, &inherited, 1,
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env.data(), directory.c_str());
+    if (!child) return false;
+    QDeadlineTimer deadline(30000);
+    while (!rendezvous.hasPendingConnections() && !deadline.hasExpired()) {
+        if (WaitForSingleObject(child.get(), 0) != WAIT_TIMEOUT) return false;
+        rendezvous.waitForNewConnection(int(qMin<qint64>(100, deadline.remainingTime())));
+    }
+    std::unique_ptr<QLocalSocket> socket(rendezvous.nextPendingConnection());
+    rendezvous.close();
+    ULONG pid = 0;
+    return socket && GetNamedPipeClientProcessId(reinterpret_cast<HANDLE>(socket->socketDescriptor()), &pid) &&
+        pid == GetProcessId(child.get()) && WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT &&
+        MsiOriginExit::receive(*socket, MsiOriginExit::frame(operation, instance, "prepared_exit_request")) &&
+        MsiOriginExit::send(*socket, MsiOriginExit::frame(operation, instance, "exit_ack"));
 }
 }
