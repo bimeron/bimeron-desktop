@@ -2,3 +2,5 @@
 # Hash-verified shared fixtures must keep exact bytes on every checkout.
 tests/fixtures/ikev2-error-*.json -text
 packaging/linux/postinst text eol=lf
+tests/fixtures/windows-vpn-diagnostics*-v1.json -text
+assets/windows-vpn-dns-catalogue-v1.json -text

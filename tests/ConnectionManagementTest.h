@@ -46,6 +46,89 @@
 // Uses only temporary profiles/settings, a private pipe/socket and this test's
 // validate subcommand. Never reaches a system endpoint or privileged helper.
 struct ConnectionManagementTest {
+    static int diagnosticExamples(const QString &path) {
+        QFile file(path);
+        require(file.open(QIODevice::ReadOnly), "open Core contract examples");
+        const auto examples = QJsonDocument::fromJson(file.readAll()).array();
+        require(!examples.isEmpty(), "Core contract examples must be a nonempty array");
+        MainWindow window;
+        window.core_.cancel();
+        for (const auto &item : examples) {
+            const auto example = item.toObject();
+            const auto request = example.value("request").toObject();
+            const auto response = example.value("response").toObject();
+            const QString command = request.value("command").toString();
+            require(!command.isEmpty() && response.value("version") == QJsonValue(1)
+                    && !request.value("id").toString().isEmpty() && request.value("id") == response.value("id"),
+                    "Core response must match its v1 request");
+            window.instance_ = response.value("instance").toString();
+            window.helloReady_ = true;
+            window.handleReply(command, response);
+            require(window.helloReady_ && window.state_ == response.value("status").toObject().value("State").toString(),
+                    "Desktop must accept the response status");
+            if (command == "events")
+                require(window.statusNeeded_, "lost history must schedule resynchronization");
+        }
+        return 0;
+    }
+
+    static void diagnosticContract() {
+        const auto load = [](const QString &name, const QByteArray &digest) {
+            QFile file(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("fixtures/" + name));
+            require(file.open(QIODevice::ReadOnly), "open shared diagnostic fixture");
+            const auto data = file.readAll();
+            require(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() == digest,
+                    "shared diagnostic fixture hash");
+            return QJsonDocument::fromJson(data).array();
+        };
+        const auto base = load("windows-vpn-diagnostics-v1.json", "bba75ed32bd083bce312cee20795d8266a7608d1fa5aefbd597af0d0c1cea7c6");
+        const auto detail = load("windows-vpn-diagnostics-details-v1.json", "d6c4cf95b02a13ebeff0c1beafa5171892f19055e6d1c20d486b06fb2ad99c89");
+        require(base.size() == 21 && detail.size() == 9, "complete shared diagnostic examples");
+        VpnDiagnostics pages;
+        for (const auto &set : {base, detail}) {
+            for (const auto &item : set) {
+                const auto example = item.toObject();
+                const auto request = example.value("request").toObject();
+                const auto response = example.value("response").toObject();
+                const auto name = example.value("name").toString();
+                require(request.value("id") == response.value("id") && !request.value("command").toString().isEmpty(),
+                        "match each fixture to its request");
+                VpnDiagnostics model;
+                model.binding = VpnDiagnostics::generation(response.value("instance").toString(), response.value("status").toObject());
+                const auto job = response.value("diagnostic").toObject();
+                if (!job.isEmpty() && model.matches(job)) {
+                    require(model.acceptJob(job) && !model.acceptJob(job), "accept only the first copy of a job revision");
+                    auto stale = job;
+                    stale.insert("attempt", -1);
+                    require(!model.acceptJob(stale), "ignore stale generation");
+                }
+                if (response.contains("ping")) require(model.acceptPing(response.value("ping").toObject()), "accept typed ping");
+                if (response.contains("report")) require(pages.acceptPage(response.value("report").toObject()), "accept bound report page");
+                if (name == "report_page_1") require(pages.report.isEmpty() && !pages.reportCursor.isEmpty(), "first page is incomplete");
+                if (name == "report_page_2") require(pages.report.contains("series_started") && pages.report.contains("series_partial"),
+                                                      "publish one complete report");
+                if (name == "late_sample") require(response.value("error").toString() == "slot_expired", "late sample remains late");
+                if (name == "expired_report_cursor") require(response.value("error").toString() == "stale_cursor", "stale cursor is explicit");
+            }
+        }
+        QFile catalogue(":/diagnostics/windows-vpn-dns-catalogue-v1.json");
+        VpnDiagnostics warning;
+        warning.binding = {{"instance", "core"}, {"session", "vpn"}, {"attempt", 2}};
+        warning.report = "previous report";
+        auto fact = warning.binding;
+        fact.insert("code", "bind_10055_confirmed");
+        fact.insert("observed_at", "2026-12-01T00:00:00Z");
+        warning.acceptWarning(fact);
+        require(warning.bindWarning && !warning.active() && warning.report == "previous report", "warning is separate from the job and report");
+        fact.insert("attempt", 1);
+        warning.acceptWarning(fact);
+        require(!warning.bindWarning, "previous generation cannot raise a warning");
+        require(catalogue.open(QIODevice::ReadOnly), "open embedded DNS catalogue");
+        const auto data = catalogue.readAll();
+        require(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex()
+                    == "83dca40e2837bf5494ec438feb66ceb1502dd8c96212d535832fa0e5a363f116", "DNS catalogue revision");
+    }
+
     static void captivePortalHint() {
         const QVariant previousNotifications = QSettings().value("app/notifications");
         QSettings().setValue("app/notifications", false);
@@ -1933,6 +2016,36 @@ struct ConnectionManagementTest {
         QSettings().setValue("app/theme", app.arguments().contains("--preview-dark") ? "dark" : "light");
         applyThemePalette(app);
         MainWindow window;
+#ifdef Q_OS_WIN
+        if (app.arguments().contains("--statistics-preview")) {
+            window.core_.cancel();
+            for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+            window.helloReady_ = true;
+            window.instance_ = "fixture";
+            const QJsonObject session{{"id", "fixture-session"}, {"profile_name", "Example VPN"},
+                                      {"active", true}, {"mode", "vpn"}};
+            const QJsonObject status{{"State", "connected"}, {"Attempt", 1}, {"Session", session}};
+            QJsonObject response{{"instance", "fixture"}, {"status", status}};
+            window.handleReply("status", response);
+            const QJsonObject counters{{"tcp_active", 3}, {"tcp_total", 1250}, {"tcp_failed", 9},
+                {"udp_active", 1}, {"udp_total", 204}, {"udp_failed", 0}, {"dns_queries", 112},
+                {"dns_failed", 2}, {"routed_proxy", 810}, {"routed_direct", 260}, {"routed_block", 4},
+                {"bytes_up", 730000}, {"bytes_down", 1340000}};
+            response.insert("stats_snapshot", QJsonObject{{"status", status}, {"counters", counters}});
+            window.handleReply("stats_snapshot", response);
+            window.resize(720, 600);
+            window.show();
+            auto *open = window.findChild<QPushButton *>("openDiagnostics");
+            require(open && open->isVisible(), "profile header must expose diagnostics");
+            open->click();
+            window.diagnosticTabs_->setCurrentIndex(2);
+            app.processEvents();
+            auto *dialog = qobject_cast<QDialog *>(window.sessionStatsLabel_->window());
+            require(dialog && dialog->isVisible() && dialog->isModal(), "statistics must open in a modal dialog");
+            require(dialog->grab().save(destination), "save session statistics");
+            return 0;
+        }
+#endif
         if (app.arguments().contains("--shadowtls-preview")) {
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -3778,6 +3891,9 @@ struct ConnectionManagementTest {
                 } else if (command == "events") {
                     extra = {{"cursor", 12}, {"dropped", dropped}};
                     if (invalidCursor) extra.insert("error", "invalid_cursor");
+                } else if (command == "stats_snapshot") {
+                    extra.insert("stats_snapshot", QJsonObject{{"status", status}, {"counters",
+                        QJsonObject{{"bytes_up", bytes}, {"bytes_down", bytes}, {"dns_queries", 17}}}});
                 } else if (command == "stats") {
                     extra.insert("stats", QJsonObject{{"bytes_up", bytes}, {"bytes_down", bytes}});
                 }
@@ -3839,6 +3955,32 @@ struct ConnectionManagementTest {
         require(requests - requestBaseline <= 8, "frequent ticks must coalesce background work without a request storm");
         request("stats");
         require(window.statsClock_.isValid(), "stats must establish monotonic baseline");
+        request("stats_snapshot");
+        require(window.sessionStatsLabel_->text().contains("17") && window.sessionStatsLabel_->text().contains("Unavailable"),
+                "snapshot must preserve available and missing counters independently");
+        require(window.trayTraffic_.contains("↑"), "closed statistics dialog must still update tray traffic");
+        const auto originalSession = status.value("Session").toObject();
+        auto proxySession = originalSession;
+        proxySession.insert("mode", "proxy");
+        status.insert("Session", proxySession);
+        request("stats_snapshot");
+        require(window.sessionStatsLabel_->text().contains("Routes: proxy")
+                && window.sessionStatsLabel_->text().contains("direct")
+                && window.sessionStatsLabel_->text().contains("blocked"), "proxy route labels survive migration");
+        const auto originalAttempt = status.value("Attempt");
+        status.insert("Attempt", originalAttempt.toInt() + 1);
+        request("stats_snapshot");
+        require(!window.trayTraffic_.contains("/s"), "a new attempt must start a fresh speed baseline");
+        auto nativeStatsSession = originalSession;
+        nativeStatsSession.insert("backend", "ikev2");
+        nativeStatsSession.insert("stats_unavailable", true);
+        status.insert("Session", nativeStatsSession);
+        request("stats_snapshot");
+        require(!window.statsClock_.isValid() && window.sessionStatsLabel_->text() == "Unavailable"
+                && window.trayTraffic_ == "Traffic: —", "native backend must clear previous counters and tray");
+        status.insert("Session", originalSession);
+        status.insert("Attempt", originalAttempt);
+        request("stats");
         bytes = 10;
         request("stats");
         require(!window.trafficLabel_->text().contains("/s"), "counter decrease must reset rate");

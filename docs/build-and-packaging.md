@@ -1786,3 +1786,5 @@ profiling applies to this explicit cold repair/import path. No package, dist,
 pin, frozen candidate, installed service or network changes were made. Builds
 omit optional embedded-resource fixtures; provisioning uses inert test bytes.
 ARM64 CI and real UAC/polkit package restoration remain separate evidence.
+
+Windows diagnostics use the Windows SDK DNS and WMI libraries. The Desktop and its integration test embed the same versioned DNS catalogue as a Qt resource. The catalogue is part of the executable on all targets.
