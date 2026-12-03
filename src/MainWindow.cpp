@@ -3661,6 +3661,17 @@ void MainWindow::rebuildTrayMenu() {
     auto *open = trayMenu_->addAction(tr("Open Bimeron"));
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
 #ifdef Q_OS_WIN
+    if (helloReady_ && !development_->local()) {
+        auto *history = trayMenu_->addAction(tr("Check Desktop update history..."));
+        connect(history, &QAction::triggered, this, [this] {
+            const auto args = QCoreApplication::arguments();
+            const int index = args.indexOf("--msi-core-operation");
+            const QString operation = QInputDialog::getText(this, tr("Desktop update history"),
+                tr("Operation ID"), QLineEdit::Normal, index > 0 ? args.value(index + 1) : QString());
+            if (!operation.isEmpty() && helloReady_ && !development_->local())
+                QMessageBox::information(this, tr("Desktop update history"), MsiGuiConsent::history(operation, instance_));
+        });
+    }
     if (helloReady_ && !development_->local() && !msiCoordinator_.isEmpty()) {
         const auto args = QCoreApplication::arguments();
         const int opIndex = args.indexOf("--msi-core-operation");

@@ -76,6 +76,24 @@ inline bool restartOrigin(const QString &operation, const QString &instance, boo
     return MsiOriginExit::send(socket, ack);
 }
 
+inline QString history(const QString &operation, const QString &instance) {
+    using namespace ControlServerIdentity;
+    const auto unknown = QObject::tr("Core update outcome unknown");
+    if (!lowerHex(operation, 32) || !lowerHex(instance, 32)) return unknown;
+    QLocalSocket socket;
+    if (!connectSource(socket)) return unknown;
+    const QString id = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject request{{"contract", 1}, {"command", "query_msi_core_update_history"},
+        {"id", id}, {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
+    const auto reply = exchange(socket, QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    if (reply.size() != 6 || reply.value("contract") != QJsonValue(1) || reply.value("id") != id ||
+        reply.value("operation_id") != operation || reply.value("source_instance") != instance) return unknown;
+    const QString outcome = reply.value("msi_outcome").toString(), phase = reply.value("core_phase").toString();
+    static const QRegularExpression atom(QStringLiteral(R"(\A[a-z_]{1,32}\z)"));
+    if (!atom.match(outcome).hasMatch() || !atom.match(phase).hasMatch() || phase == "eligible") return unknown;
+    return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
+}
+
 inline QString prompt(QWidget *parent, const QString &operation, const QString &instance) {
     using namespace ControlServerIdentity;
     const auto unknown = QObject::tr("Core update outcome unknown");
