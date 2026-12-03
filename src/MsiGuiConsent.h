@@ -89,8 +89,10 @@ inline QString history(const QString &operation, const QString &instance) {
     if (reply.size() != 6 || reply.value("contract") != QJsonValue(1) || reply.value("id") != id ||
         reply.value("operation_id") != operation || reply.value("source_instance") != instance) return unknown;
     const QString outcome = reply.value("msi_outcome").toString(), phase = reply.value("core_phase").toString();
-    static const QRegularExpression atom(QStringLiteral(R"(\A[a-z_]{1,32}\z)"));
-    if (!atom.match(outcome).hasMatch() || !atom.match(phase).hasMatch() || phase == "eligible") return unknown;
+    const bool known = (outcome == "unknown" && phase == "recovery") ||
+        ((outcome == "terminal_failure" || outcome == "unverifiable_final") && phase == "blocked") ||
+        (outcome == "terminal_success" && (phase == "recovery" || phase == "applied" || phase == "rolled_back"));
+    if (!known) return unknown;
     return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
 }
 
