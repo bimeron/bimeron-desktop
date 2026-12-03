@@ -208,7 +208,7 @@ if(BUILD_TESTING)
     target_include_directories(core-update-test PRIVATE src third_party/monocypher third_party/miniz)
     target_link_libraries(core-update-test PRIVATE core-update)
     if(WIN32)
-        target_link_libraries(core-update-test PRIVATE advapi32 shell32 user32)
+        target_link_libraries(core-update-test PRIVATE Qt6::Widgets advapi32 shell32 user32)
     endif()
     target_compile_definitions(core-update-test PRIVATE
         BIMERON_CORE_UPDATE_PUBLIC_KEYS="${BIMERON_CORE_UPDATE_KEYS_DEFINE}"

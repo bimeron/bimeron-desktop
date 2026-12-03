@@ -334,6 +334,31 @@ int main(int argc, char **argv) {
     };
     auto sign = [&](const QJsonObject &object) { return signWith(object, secret); };
     {
+        auto expected = fixture.value("expected").toObject();
+        auto coordinator = expected.value("coordinator").toObject();
+        auto updater = expected.value("updater").toObject();
+        coordinator["schema"] = 2;
+        coordinator["runtime_archive_sha256"] = QString(64, 'c');
+        for (auto *role : {&coordinator, &updater}) {
+            (*role)["key_id"] = keyId;
+            (*role)["release_sequence"] = 1;
+        }
+        const auto [c, cs] = sign(coordinator);
+        const auto [u, us] = sign(updater);
+        auto accepts = [&](const QByteArray &first, const QByteArray &firstSig,
+                           const QByteArray &second, const QByteArray &secondSig) {
+            return MsiCoreUpdateRole::verify(first, firstSig, publicKey, 1, coordinator) &&
+                   MsiCoreUpdateRole::verify(second, secondSig, publicKey, 1, updater);
+        };
+        require(accepts(c, cs, u, us), "same signer must authorize each role independently");
+        require(!accepts(u, us, c, cs), "swapped signed roles accepted");
+        require(!accepts(c, {}, u, us) && !accepts(c, cs, u, {}), "missing role signature accepted");
+        auto different = updater;
+        different["msi_sha256"] = QString(64, 'f');
+        const auto [other, otherSig] = sign(different);
+        require(!accepts(c, cs, other, otherSig), "signed role for a different MSI accepted");
+    }
+    {
         QJsonObject directive{{"schema", 1}, {"kind", "desktop_handoff_directive"}, {"key_id", keyId},
                               {"architecture", "amd64"}, {"helper_path", "C:/Program Files/Lab/helper.exe"},
                               {"helper_sha256", QString(64, 'a')}, {"old_gui_sha256", QString(64, 'b')}};
