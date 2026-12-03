@@ -35,6 +35,7 @@ target_link_libraries(core-update PUBLIC Qt6::Network)
 
 set(BIMERON_DESKTOP_SOURCES
     src/MainWindow.cpp src/MainWindow.h
+    src/DiagnosticDns.cpp src/DiagnosticDns.h src/VpnDiagnostics.h
     src/CoreClient.cpp src/CoreClient.h
     src/ControlServerIdentity.cpp src/ControlServerIdentity.h
     src/NativeIKEv2Transport.cpp src/NativeIKEv2Transport.h
@@ -53,7 +54,16 @@ set(BIMERON_DESKTOP_SOURCES
     src/WireGuardCore.cpp src/WireGuardCore.h
     src/WireGuardForm.cpp src/WireGuardForm.h
 )
+function(bimeron_diagnostic_resources target)
+    qt_add_resources(${target} "diagnostic-catalogue"
+        PREFIX "/diagnostics" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+        FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/windows-vpn-dns-catalogue-v1.json")
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE dnsapi wbemuuid oleaut32)
+    endif()
+endfunction()
 qt_add_executable(bimeron-desktop WIN32 src/main.cpp ${BIMERON_DESKTOP_SOURCES})
+bimeron_diagnostic_resources(bimeron-desktop)
 file(GLOB_RECURSE BIMERON_ICON_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.ico"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.png"
@@ -180,6 +190,7 @@ if(BUILD_TESTING)
                 -Version "${PROJECT_VERSION}" -Architecture "${display_metadata_arch}")
     endif()
     add_executable(developer-mode-test tests/DeveloperModeTest.cpp ${BIMERON_DESKTOP_SOURCES})
+    bimeron_diagnostic_resources(developer-mode-test)
     qt_add_resources(developer-mode-test "test-icons"
         PREFIX "/icons" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons" FILES ${BIMERON_ICON_FILES})
     target_include_directories(developer-mode-test PRIVATE src)
