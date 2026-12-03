@@ -94,6 +94,7 @@
 #include <shellapi.h>
 #include <sddl.h>
 #include "MsiCoordinatorLaunch.h"
+#include "MsiGuiConsent.h"
 #elif defined(Q_OS_LINUX)
 #include <unistd.h>
 #include <sys/socket.h>
@@ -3648,6 +3649,16 @@ void MainWindow::rebuildTrayMenu() {
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
 #ifdef Q_OS_WIN
     if (helloReady_ && !development_->local() && !msiCoordinator_.isEmpty()) {
+        const auto args = QCoreApplication::arguments();
+        const int opIndex = args.indexOf("--msi-core-operation");
+        if (opIndex > 0 && args.count("--msi-core-operation") == 1 &&
+            ControlServerIdentity::lowerHex(args.value(opIndex + 1), 32)) {
+            auto *review = trayMenu_->addAction(tr("Review pending Core update"));
+            connect(review, &QAction::triggered, this, [this, operation = args.value(opIndex + 1)] {
+                if (helloReady_ && !development_->local() && !controlBlocked())
+                    appendLog(MsiGuiConsent::prompt(this, operation, instance_));
+            });
+        }
         auto *update = trayMenu_->addAction(tr("Update Desktop from MSI..."));
         connect(update, &QAction::triggered, this, [this] {
             const auto instance = instance_;

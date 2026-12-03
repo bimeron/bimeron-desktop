@@ -10,13 +10,15 @@ namespace MsiUpdateWire {
 enum class GuiRequest { Query, Apply };
 
 inline QByteArray guiFrame(GuiRequest request, const QString &id, const QString &operationId,
-                           const QString &sourceInstance, bool consent) {
+                           const QString &sourceInstance, bool consent, const QString &digest = {}) {
     static const QRegularExpression identifier(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
     if (!identifier.match(id).hasMatch() || !identifier.match(operationId).hasMatch()
         || !identifier.match(sourceInstance).hasMatch() || consent != (request == GuiRequest::Apply))
         return {};
     QJsonObject payload;
-    if (consent) payload.insert("consent", true);
+    static const QRegularExpression sha(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+    if ((consent && !sha.match(digest).hasMatch()) || (!consent && !digest.isEmpty())) return {};
+    if (consent) payload = QJsonObject{{"consent", true}, {"target_core_sha256", digest}};
     const QJsonObject frame{{"contract", 1}, {"id", id}, {"operation_id", operationId},
         {"source_instance", sourceInstance}, {"payload", payload},
         {"command", consent ? "apply_msi_core_update" : "query_msi_core_update"}};

@@ -109,16 +109,17 @@ int main(int argc, char **argv) {
         using MsiUpdateWire::guiFrame;
         const QString id(32, 'a'), operation(32, 'b'), instance(32, 'c');
         const auto query = guiFrame(GuiRequest::Query, id, operation, instance, false);
-        const auto apply = guiFrame(GuiRequest::Apply, id, operation, instance, true);
+        const auto apply = guiFrame(GuiRequest::Apply, id, operation, instance, true, QString(64, 'e'));
         require(query.endsWith('\n') && query.count('\n') == 1 && apply.endsWith('\n'), "one LF frame");
         const QJsonObject expectedQuery{{"contract", 1}, {"command", "query_msi_core_update"}, {"id", id},
             {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
         require(QJsonDocument::fromJson(query).object() == expectedQuery, "exact query request");
         auto confirmed = expectedQuery;
         confirmed["command"] = "apply_msi_core_update";
-        confirmed["payload"] = QJsonObject{{"consent", true}};
+        confirmed["payload"] = QJsonObject{{"consent", true}, {"target_core_sha256", QString(64, 'e')}};
         require(QJsonDocument::fromJson(apply).object() == confirmed, "exact apply request");
-        require(guiFrame(GuiRequest::Apply, id, operation, instance, false).isEmpty() &&
+        require(guiFrame(GuiRequest::Apply, id, operation, instance, true).isEmpty() &&
+                guiFrame(GuiRequest::Apply, id, operation, instance, false).isEmpty() &&
                 guiFrame(GuiRequest::Query, id, operation, instance, true).isEmpty() &&
                 guiFrame(GuiRequest::Query, id, operation, instance.toUpper(), false).isEmpty(),
                 "invalid GUI request produces no frame");
