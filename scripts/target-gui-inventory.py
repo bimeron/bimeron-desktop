@@ -14,15 +14,16 @@ GUI = "bimeron-desktop.exe"
 
 
 def inventory(payload, arch):
+    required = {GUI, "MINIZ-LICENSE.txt", "MONOCYPHER-LICENSE.txt", "QT-GPL-3.0.txt",
+                "QT-LGPL-3.0.txt", "QT-NOTICE.txt"}
+    if not required.issubset(payload):
+        raise ValueError("missing Desktop executable or required notice")
+    if {"bimeron-installer-preflight.exp", "bimeron-installer-preflight.lib"}.intersection(payload):
+        raise ValueError("installer linker output in GUI payload")
     files = []
     aliases = set()
     total = 0
     for name, path in sorted(payload.items()):
-        # Repair and geodata are separately serviced payloads outside GUI loader roots.
-        if name.split("/")[0] in {"repair", "geodata"}:
-            continue
-        if name != GUI and Path(name).suffix.lower() not in {".dll", ".qm", ".conf"}:
-            continue
         for part in name.split("/"):
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", part) or part.endswith(".") or PureWindowsPath(part).is_reserved():
                 raise ValueError(f"invalid GUI member {name}")
@@ -36,7 +37,7 @@ def inventory(payload, arch):
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         files.append(dict(path=name, size=size, sha256=digest))
-    if GUI not in aliases or not 1 <= len(files) <= 128:
+    if len(files) > 128:
         raise ValueError("invalid GUI payload")
     raw = json.dumps(dict(schema=1, architecture=arch, files=files), separators=(",", ":")).encode("ascii") + b"\n"
     if len(raw) > 65536:

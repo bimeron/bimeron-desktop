@@ -560,6 +560,8 @@ if(WIN32)
     install(DIRECTORY "$<TARGET_FILE_DIR:bimeron-desktop>/"
         DESTINATION .
         USE_SOURCE_PERMISSIONS
+        PATTERN "bimeron-installer-preflight.exp" EXCLUDE
+        PATTERN "bimeron-installer-preflight.lib" EXCLUDE
         PATTERN "core-update*" EXCLUDE
         PATTERN "*-test*" EXCLUDE)
     # windeployqt ships Qt DLLs under LGPL-3.0; ship its notice and license texts.

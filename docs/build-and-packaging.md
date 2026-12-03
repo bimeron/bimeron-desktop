@@ -1949,9 +1949,10 @@ CPack generates the fixed MSI Binary stream `BimeronTargetGuiInventoryV1` from t
 final installation stage before WiX links the package. Its compact UTF-8 JSON
 ends with LF. The keys are `schema` (1), `architecture` (amd64 or arm64) and
 `files`. Each entry contains `path`, `size` and `sha256`, in that order, sorted
-by ASCII installation-relative path. The inventory covers the Desktop executable,
-DLLs including Qt plugins, Qt translation catalogs and configuration files.
-The separate repair and geodata directories are outside the GUI loader roots.
+by ASCII installation-relative path. The inventory covers every installed file
+under INSTALL_ROOT, including the five required Qt, Monocypher and miniz notices.
+Windows installation excludes the preflight linker's .exp and .lib outputs.
+The linked cabinet must match the full inventory within its file and size limits.
 
 Windows packaging requires Python 3.11+ and the WiX v3 decompiler beside the
 linker. The CPack post-build check decompiles the linked MSI, reconstructs
