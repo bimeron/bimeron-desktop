@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
-project(BimeronDesktop VERSION 0.3.1 LANGUAGES C CXX)
+set(BIMERON_MSI_HANDOFF_LAB_VERSION "" CACHE STRING "Version for an isolated MSI handoff fixture")
+set(desktop_version 0.4.1)
+if(BIMERON_MSI_HANDOFF_LAB_VERSION)
+    if(NOT BIMERON_LOCAL_UPDATE_TESTING OR NOT BIMERON_MSI_HANDOFF_LAB_EXECUTION
+       OR NOT BIMERON_MSI_HANDOFF_LAB_VERSION MATCHES "^0[.]4[.][01]$")
+        message(FATAL_ERROR "The 0.4.0 and 0.4.1 overrides are only available to the Windows MSI handoff lab")
+    endif()
+    set(desktop_version "${BIMERON_MSI_HANDOFF_LAB_VERSION}")
+endif()
+project(BimeronDesktop VERSION "${desktop_version}" LANGUAGES C CXX)
 
 set(BIMERON_PACKAGE_ARCH "unknown" CACHE STRING "Architecture name used in package files")
 
@@ -113,6 +122,61 @@ if(BIMERON_LOCAL_UPDATE_TESTING)
 endif()
 
 include(CTest)
+option(BIMERON_MSI_HANDOFF_LAB_EXECUTION "Enable MSI handoff execution in an isolated Windows test build" OFF)
+if(BIMERON_MSI_HANDOFF_LAB_EXECUTION)
+    if(NOT WIN32 OR NOT BIMERON_LOCAL_UPDATE_TESTING)
+        message(FATAL_ERROR "MSI handoff execution requires a Windows local update test build")
+    endif()
+    target_compile_definitions(bimeron-desktop PRIVATE BIMERON_MSI_HANDOFF_LAB_EXECUTION)
+endif()
+set(BIMERON_MSI_HANDOFF_LAB_DIRECTIVE "" CACHE FILEPATH "Protected external GUI handoff directive for the Windows lab")
+set(BIMERON_MSI_HANDOFF_LAB_DIRECTIVE_KEY "" CACHE STRING "Ephemeral Desktop handoff lab public key")
+if(BIMERON_MSI_HANDOFF_LAB_DIRECTIVE)
+    if(NOT BIMERON_MSI_HANDOFF_LAB_EXECUTION OR NOT IS_ABSOLUTE "${BIMERON_MSI_HANDOFF_LAB_DIRECTIVE}")
+        message(FATAL_ERROR "GUI handoff directive requires an absolute lab path and execution opt-in")
+    endif()
+    bimeron_core_update_parse_keys(handoff_directive_key handoff_directive_ids BIMERON_MSI_HANDOFF_LAB_DIRECTIVE_KEY)
+    if(handoff_directive_key STREQUAL "")
+        message(FATAL_ERROR "Set a separate ephemeral GUI handoff lab public key")
+    endif()
+    file(TO_CMAKE_PATH "${BIMERON_MSI_HANDOFF_LAB_DIRECTIVE}" handoff_directive_path)
+    target_sources(bimeron-desktop PRIVATE src/DesktopHandoffLab.cpp)
+    target_compile_definitions(bimeron-desktop PRIVATE
+        BIMERON_MSI_HANDOFF_LAB_DIRECTIVE="${handoff_directive_path}"
+        BIMERON_MSI_HANDOFF_LAB_DIRECTIVE_KEY="${handoff_directive_key}")
+    target_link_libraries(bimeron-desktop PRIVATE bcrypt)
+endif()
+set(BIMERON_MSI_HANDOFF_TEST_RECEIPT "" CACHE FILEPATH "Fixed local MSI handoff lab receipt")
+if(BIMERON_MSI_HANDOFF_TEST_RECEIPT)
+    if(NOT WIN32 OR NOT BUILD_TESTING OR NOT BIMERON_LOCAL_UPDATE_TESTING
+        OR NOT IS_ABSOLUTE "${BIMERON_MSI_HANDOFF_TEST_RECEIPT}" OR NOT EXISTS "${BIMERON_MSI_HANDOFF_TEST_RECEIPT}")
+        message(FATAL_ERROR "MSI handoff receipt requires an existing absolute file in a Windows local test build")
+    endif()
+    add_executable(bimeron-msi-handoff-lab EXCLUDE_FROM_ALL packaging/windows/msi-handoff-lab.cpp)
+    target_include_directories(bimeron-msi-handoff-lab PRIVATE src)
+    target_link_libraries(bimeron-msi-handoff-lab PRIVATE core-update bcrypt msi)
+    if(BIMERON_MSI_HANDOFF_LAB_EXECUTION)
+        target_compile_definitions(bimeron-msi-handoff-lab PRIVATE BIMERON_MSI_HANDOFF_LAB_EXECUTION)
+        target_sources(bimeron-msi-handoff-lab PRIVATE src/TrustedCore.cpp src/RepairBootstrap.cpp)
+        target_link_libraries(bimeron-msi-handoff-lab PRIVATE advapi32 shell32 user32)
+    endif()
+    set_target_properties(bimeron-msi-handoff-lab PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/handoff-lab-only")
+    configure_file("${BIMERON_MSI_HANDOFF_TEST_RECEIPT}" "${CMAKE_CURRENT_BINARY_DIR}/msi-handoff-lab-receipt.json" COPYONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/msi-handoff-lab-receipt.json"
+        PROPERTIES QT_RESOURCE_ALIAS receipt.json)
+    foreach(input manifest signature public-key)
+        if(NOT EXISTS "${BIMERON_MSI_HANDOFF_TEST_RECEIPT}.${input}")
+            message(FATAL_ERROR "Missing signed Desktop handoff lab input: ${input}")
+        endif()
+        set(destination "${CMAKE_CURRENT_BINARY_DIR}/msi-handoff-lab-${input}")
+        configure_file("${BIMERON_MSI_HANDOFF_TEST_RECEIPT}.${input}" "${destination}" COPYONLY)
+        set_source_files_properties("${destination}" PROPERTIES QT_RESOURCE_ALIAS "${input}")
+        list(APPEND handoff_inputs "${destination}")
+    endforeach()
+    qt_add_resources(bimeron-msi-handoff-lab handoff PREFIX "/handoff"
+        FILES "${CMAKE_CURRENT_BINARY_DIR}/msi-handoff-lab-receipt.json" ${handoff_inputs})
+endif()
 if(BUILD_TESTING)
     if(WIN32)
         set(display_metadata_arch amd64)
@@ -131,6 +195,9 @@ if(BUILD_TESTING)
         PREFIX "/icons" BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons" FILES ${BIMERON_ICON_FILES})
     target_include_directories(developer-mode-test PRIVATE src)
     target_link_libraries(developer-mode-test PRIVATE Qt6::Widgets Qt6::Network core-update)
+    if(MSVC)
+        target_compile_options(developer-mode-test PRIVATE /bigobj)
+    endif()
     target_compile_definitions(developer-mode-test PRIVATE
         NATIVE_IKEV2_TRANSPORT_TESTING
         BIMERON_CONTROL_FIXTURE_ENDPOINTS
@@ -149,12 +216,20 @@ if(BUILD_TESTING)
     target_include_directories(core-update-test PRIVATE src third_party/monocypher third_party/miniz)
     target_link_libraries(core-update-test PRIVATE core-update)
     if(WIN32)
-        target_link_libraries(core-update-test PRIVATE advapi32 shell32)
+        target_link_libraries(core-update-test PRIVATE advapi32 shell32 user32)
     endif()
     target_compile_definitions(core-update-test PRIVATE
         BIMERON_CORE_UPDATE_PUBLIC_KEYS="${BIMERON_CORE_UPDATE_KEYS_DEFINE}"
         BIMERON_CORE_UPDATE_KEY_IDS="${BIMERON_CORE_UPDATE_KEY_IDS_DEFINE}")
     add_test(NAME core-update-test COMMAND core-update-test)
+    # Postponed update staging with an in-memory feed and an ephemeral runtime key.
+    add_executable(core-updater-staging-test tests/CoreUpdaterStagingTest.cpp src/CoreUpdater.cpp src/CoreUpdater.h)
+    target_include_directories(core-updater-staging-test PRIVATE src third_party/monocypher third_party/miniz)
+    target_link_libraries(core-updater-staging-test PRIVATE core-update)
+    target_compile_definitions(core-updater-staging-test PRIVATE
+        BIMERON_CORE_UPDATER_TESTING
+        BIMERON_CORE_UPDATE_PUBLIC_KEYS="")
+    add_test(NAME core-updater-staging-test COMMAND core-updater-staging-test)
     add_test(NAME core-update-keys-test
         COMMAND "${CMAKE_COMMAND}"
             "-DBIMERON_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
@@ -247,6 +322,15 @@ endif()
 set(BIMERON_PINNED_CORE_DEFINITIONS
     BIMERON_PINNED_CORE_VERSION="${BIMERON_CORE_VERSION}"
     BIMERON_PINNED_CORE_REVISION="${BIMERON_CORE_REVISION}")
+if(WIN32)
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+        set(core_update_helper_arch arm64)
+    else()
+        set(core_update_helper_arch amd64)
+    endif()
+    list(APPEND BIMERON_PINNED_CORE_DEFINITIONS
+        BIMERON_PINNED_CORE_UPDATE_HELPER_SHA256="${BIMERON_CORE_EXECUTABLE_SHA256_windows_${core_update_helper_arch}}")
+endif()
 target_compile_definitions(bimeron-desktop PRIVATE ${BIMERON_PINNED_CORE_DEFINITIONS})
 if(BUILD_TESTING)
     target_compile_definitions(developer-mode-test PRIVATE ${BIMERON_PINNED_CORE_DEFINITIONS})
@@ -270,6 +354,32 @@ set(BIMERON_CORE_DIR "${BIMERON_CORE_ROOT}/${BIMERON_CORE_PLATFORM}-${BIMERON_PA
 set(BIMERON_CORE_EXECUTABLE "${BIMERON_CORE_DIR}/${BIMERON_CORE_EXECUTABLE_${BIMERON_CORE_PLATFORM}}")
 set(BIMERON_CORE_LICENSE "${BIMERON_CORE_DIR}/${BIMERON_CORE_LICENSE_FILE}")
 set(BIMERON_THIRD_PARTY_NOTICES "${BIMERON_CORE_DIR}/${BIMERON_CORE_NOTICES_FILE}")
+set(flag_license "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/flag-icons.LICENSE")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${flag_license}")
+file(READ "${flag_license}" flag_notice)
+set(third_party_notices "")
+if(EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BIMERON_THIRD_PARTY_NOTICES}")
+    file(READ "${BIMERON_THIRD_PARTY_NOTICES}" third_party_notices)
+    string(APPEND third_party_notices "\n\n")
+endif()
+string(APPEND third_party_notices "flag-icons v7.3.2 (Desktop country flags)\n\n${flag_notice}")
+set(desktop_notices "${CMAKE_CURRENT_BINARY_DIR}/notices/${BIMERON_CORE_NOTICES_FILE}")
+file(CONFIGURE OUTPUT "${desktop_notices}" CONTENT "@third_party_notices@" @ONLY NEWLINE_STYLE UNIX)
+add_custom_target(bundle-desktop-notices ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${desktop_notices}" "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_NOTICES_FILE}"
+    DEPENDS bimeron-desktop "${desktop_notices}"
+    VERBATIM)
+set(BIMERON_XRAY_WORKER_NAME "bimeron-xray-worker${CMAKE_EXECUTABLE_SUFFIX}")
+set(BIMERON_XRAY_WORKER "${BIMERON_CORE_DIR}/${BIMERON_XRAY_WORKER_NAME}")
+set(BIMERON_XRAY_LICENSE "${BIMERON_CORE_DIR}/XRAY-LICENSE.txt")
+if(EXISTS "${BIMERON_XRAY_WORKER}" AND NOT EXISTS "${BIMERON_XRAY_LICENSE}")
+    message(FATAL_ERROR "The external Xray worker requires XRAY-LICENSE.txt")
+endif()
+if(EXISTS "${BIMERON_XRAY_LICENSE}" AND NOT EXISTS "${BIMERON_CORE_EXECUTABLE}")
+    message(FATAL_ERROR "The Xray payload requires the Core executable")
+endif()
 if(WIN32)
     set(BIMERON_WINTUN_DLL "${BIMERON_CORE_DIR}/${BIMERON_WINTUN_DLL_FILE}")
     set(BIMERON_WINTUN_LICENSE "${BIMERON_CORE_DIR}/${BIMERON_WINTUN_LICENSE_FILE}")
@@ -450,6 +560,12 @@ if(EXISTS "${BIMERON_CORE_EXECUTABLE}")
             "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_OUTPUT_NAME}"
         DEPENDS bimeron-desktop "${BIMERON_CORE_EXECUTABLE}"
         VERBATIM)
+    if(EXISTS "${BIMERON_XRAY_WORKER}")
+        add_custom_command(TARGET bundle-bimeron-core POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${BIMERON_XRAY_WORKER}" "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_XRAY_WORKER_NAME}"
+            VERBATIM)
+    endif()
     if(WIN32 AND EXISTS "${BIMERON_WINTUN_DLL}")
         add_custom_command(TARGET bundle-bimeron-core POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -469,13 +585,7 @@ if(EXISTS "${BIMERON_CORE_EXECUTABLE}")
                 "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_WINTUN_LICENSE_FILE}"
             VERBATIM)
     endif()
-    if(WIN32 AND EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
-        add_custom_command(TARGET bundle-bimeron-core POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${BIMERON_THIRD_PARTY_NOTICES}"
-                "$<TARGET_FILE_DIR:bimeron-desktop>/${BIMERON_CORE_NOTICES_FILE}"
-            VERBATIM)
-    endif()
+
 endif()
 
 if(WIN32)
@@ -484,7 +594,11 @@ if(WIN32)
     install(DIRECTORY "$<TARGET_FILE_DIR:bimeron-desktop>/"
         DESTINATION .
         USE_SOURCE_PERMISSIONS
+        PATTERN "bimeron-xray-worker.exe" EXCLUDE
+        PATTERN "XRAY-LICENSE.txt" EXCLUDE
         PATTERN "core-update*" EXCLUDE
+        PATTERN "*.exp" EXCLUDE
+        PATTERN "*.lib" EXCLUDE
         PATTERN "*-test*" EXCLUDE)
     # windeployqt ships Qt DLLs under LGPL-3.0; ship its notice and license texts.
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qt/QT-NOTICE.txt" DESTINATION .)
@@ -529,17 +643,28 @@ else()
         DESTINATION share/icons/hicolor/64x64/apps
         RENAME bimeron.png
         PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-    if(EXISTS "${BIMERON_THIRD_PARTY_NOTICES}")
-        install(FILES "${BIMERON_THIRD_PARTY_NOTICES}"
-            DESTINATION share/doc/bimeron-desktop
-            PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-    endif()
+    install(FILES "${desktop_notices}"
+        DESTINATION share/doc/bimeron-desktop
+        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     if(EXISTS "${BIMERON_CORE_LICENSE}")
         install(FILES "${BIMERON_CORE_LICENSE}"
             DESTINATION share/doc/bimeron-desktop
             RENAME CORE-LICENSE.txt
             PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
     endif()
+endif()
+if(EXISTS "${BIMERON_XRAY_LICENSE}")
+    if(WIN32)
+        set(xray_bin_destination .)
+        set(xray_license_destination .)
+    else()
+        set(xray_bin_destination bin)
+        set(xray_license_destination share/doc/bimeron-desktop)
+    endif()
+    if(EXISTS "${BIMERON_XRAY_WORKER}")
+        install(PROGRAMS "${BIMERON_XRAY_WORKER}" DESTINATION "${xray_bin_destination}")
+    endif()
+    install(FILES "${BIMERON_XRAY_LICENSE}" DESTINATION "${xray_license_destination}")
 endif()
 # Default databases: <install>\geodata on Windows, /usr/share/bimeron/geodata in the DEB.
 # Installed explicitly so they never enter the shared build output directory.
@@ -584,6 +709,9 @@ endif()
 if(WIN32)
     set(CPACK_GENERATOR "WIX")
     set(CPACK_WIX_UPGRADE_GUID "E93DE42D-1F4F-4227-8056-1086581CCE51")
+    if(BIMERON_MSI_HANDOFF_LAB_EXECUTION)
+        set(CPACK_WIX_INSTALL_SCOPE perMachine)
+    endif()
     if(BIMERON_PACKAGE_ARCH STREQUAL "amd64")
         set(CPACK_WIX_ARCHITECTURE "x64")
     else()
@@ -593,8 +721,79 @@ if(WIN32)
     set(CPACK_WIX_PROGRAM_MENU_FOLDER "Bimeron")
     set(CPACK_WIX_UI_REF "BimeronUI")
     set(CPACK_WIX_EXTENSIONS "WixUtilExtension")
-    set(CPACK_WIX_EXTRA_SOURCES
-        "${CMAKE_SOURCE_DIR}/packaging/windows/options.wxs")
+    add_library(bimeron-installer-preflight SHARED packaging/windows/installer-preflight.cpp)
+    target_link_libraries(bimeron-installer-preflight PRIVATE advapi32 bcrypt msi ole32 shell32 uuid)
+    set(BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256 "" CACHE STRING "Reviewed existing Core image for a lab-only same-Core MSI")
+    set(expected_core_preflight_digest "${BIMERON_CORE_EXECUTABLE_SHA256_windows_${core_update_helper_arch}}")
+    if(BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256)
+        string(LENGTH "${BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256}" retained_core_digest_length)
+        if(NOT BIMERON_MSI_HANDOFF_LAB_EXECUTION OR NOT retained_core_digest_length EQUAL 64
+           OR NOT BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256 MATCHES "^[0-9a-f]+$")
+            message(FATAL_ERROR "The retained Core pin is available only to the MSI handoff lab and requires a lowercase SHA-256")
+        endif()
+        set(expected_core_preflight_digest "${BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256}")
+    endif()
+    set(core_preflight_digest "")
+    if(EXISTS "${BIMERON_CORE_EXECUTABLE}" AND BIMERON_PACKAGE_ARCH STREQUAL core_update_helper_arch)
+        file(SHA256 "${BIMERON_CORE_EXECUTABLE}" core_payload_digest)
+        if(core_payload_digest STREQUAL expected_core_preflight_digest)
+            set(core_preflight_digest "${core_payload_digest}")
+        endif()
+    endif()
+    if(BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256 AND NOT core_preflight_digest)
+        message(FATAL_ERROR "The existing Core lab payload does not match the explicit retained image pin")
+    endif()
+    if(core_preflight_digest)
+        configure_file(cmake/verify-msi-core.cmake.in verify-msi-core.cmake @ONLY)
+        list(APPEND CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_BINARY_DIR}/verify-msi-core.cmake")
+    endif()
+    target_compile_definitions(bimeron-installer-preflight PRIVATE
+        BIMERON_INSTALLER_CORE_SHA256="${core_preflight_digest}")
+    set(BIMERON_RETAINED_CORE_ARCHIVE "" CACHE FILEPATH "Reviewed retained Core ZIP beside its signed update manifest")
+    if(BIMERON_RETAINED_CORE_ARCHIVE)
+        if(NOT core_preflight_digest OR NOT BIMERON_CORE_UPDATE_TRUSTED_KEYS
+           OR (NOT BIMERON_CORE_UPDATE_KEYS_PINNED AND NOT BIMERON_LOCAL_UPDATE_TESTING))
+            message(FATAL_ERROR "Retained Core inventory requires a verified bundle and trusted Core release keys")
+        endif()
+        add_executable(retained-core-inventory packaging/windows/retained-core-inventory.cpp)
+        set_target_properties(retained-core-inventory PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/installer-tools")
+        target_include_directories(retained-core-inventory PRIVATE src)
+        target_link_libraries(retained-core-inventory PRIVATE core-update)
+        target_compile_definitions(retained-core-inventory PRIVATE
+            BIMERON_GUI_VERSION="${PROJECT_VERSION}" BIMERON_INVENTORY_ARCH="${BIMERON_PACKAGE_ARCH}"
+            BIMERON_CORE_UPDATE_PUBLIC_KEYS="${BIMERON_CORE_UPDATE_KEYS_DEFINE}"
+            BIMERON_INVENTORY_ALLOW_BETA=$<BOOL:${BIMERON_LOCAL_UPDATE_TESTING}>)
+        set(inventory_dir "${CMAKE_CURRENT_BINARY_DIR}/installer-inventory/$<CONFIG>")
+        add_custom_target(verify-retained-core
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${inventory_dir}"
+            COMMAND "${CMAKE_COMMAND}" -E env "PATH=$<TARGET_FILE_DIR:Qt6::Core>"
+                "$<TARGET_FILE:retained-core-inventory>" "${BIMERON_RETAINED_CORE_ARCHIVE}"
+                "${inventory_dir}/retained-core-pin.h"
+            DEPENDS retained-core-inventory VERBATIM)
+        add_dependencies(bimeron-installer-preflight verify-retained-core)
+        target_include_directories(bimeron-installer-preflight PRIVATE "${inventory_dir}")
+        target_compile_definitions(bimeron-installer-preflight PRIVATE BIMERON_HAS_RETAINED_CORE_INVENTORY)
+    endif()
+    set_target_properties(bimeron-installer-preflight PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/installer-ca")
+    add_dependencies(bimeron-desktop bimeron-installer-preflight)
+    set(BIMERON_INSTALLER_PREFLIGHT_DLL "${CMAKE_CURRENT_BINARY_DIR}/installer-ca/Release/bimeron-installer-preflight.dll")
+    option(BIMERON_MSI_HANDOFF_LAB_ROLLBACK "Inject a deferred MSI failure in the isolated handoff lab" OFF)
+    if(BIMERON_MSI_HANDOFF_LAB_ROLLBACK)
+        if(NOT BIMERON_MSI_HANDOFF_LAB_EXECUTION OR NOT BIMERON_MSI_HANDOFF_LAB_VERSION)
+            message(FATAL_ERROR "The rollback fixture requires an isolated target MSI build")
+        endif()
+        target_compile_definitions(bimeron-installer-preflight PRIVATE BIMERON_MSI_HANDOFF_LAB_ROLLBACK)
+        set(BIMERON_LAB_ROLLBACK_ACTION [=[
+    <CustomAction Id="LabRollback" BinaryKey="BimeronInstallerPreflight" DllEntry="BimeronLabRollback"
+                  Execute="deferred" Return="check" />]=])
+        set(BIMERON_LAB_ROLLBACK_SEQUENCE [=[
+      <Custom Action="LabRollback" After="InstallFiles">NOT Installed</Custom>]=])
+    endif()
+    configure_file(packaging/windows/options.wxs "${CMAKE_CURRENT_BINARY_DIR}/bimeron-options.wxs" @ONLY)
+    set(CPACK_WIX_EXTRA_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/bimeron-options.wxs")
 else()
     set(CPACK_GENERATOR "DEB")
     set(CPACK_DEBIAN_PACKAGE_NAME "bimeron-desktop")
@@ -611,6 +810,9 @@ if(BUILD_TESTING)
     add_executable(installer-core-test tests/InstallerCoreTest.cpp)
     target_include_directories(installer-core-test PRIVATE src)
     target_link_libraries(installer-core-test PRIVATE Qt6::Core)
+    if(WIN32)
+        target_link_libraries(installer-core-test PRIVATE bcrypt)
+    endif()
     add_test(NAME installer-core-test COMMAND installer-core-test)
 endif()
 include(CPack)

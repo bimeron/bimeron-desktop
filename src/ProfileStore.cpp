@@ -1,5 +1,6 @@
 #include "ProfileStore.h"
 #include "ProfileTextEdit.h"
+#include "XraySubscription.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -7,6 +8,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -373,6 +375,7 @@ ProfileStore::ProfileStore(const QString &root) {
     root_ = root.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/profiles" : root;
     QDir().mkpath(root_);
     index_ = QFileInfo(root_).dir().filePath("profiles.json");
+    subscriptionsIndex_ = QFileInfo(root_).dir().filePath("subscriptions.json");
 }
 
 QList<Profile> ProfileStore::load(QString *error) const {
@@ -398,6 +401,96 @@ bool ProfileStore::save(const QList<Profile> &profiles, QString *error) const {
     for (const auto &profile : profiles)
         array.append(QJsonObject{{"name", profile.name}, {"path", profile.path}});
     return writeConfig(index_, QJsonDocument(array).toJson(), error);
+}
+
+QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
+    QFile input(subscriptionsIndex_);
+    subscriptionsRevision_.clear();
+    if (!input.exists()) return {};
+    if (input.open(QIODevice::ReadOnly)) {
+        const auto data = input.readAll();
+        const auto root = QJsonDocument::fromJson(data).object();
+        if (input.error() == QFileDevice::NoError && root.value("version").toInt() == 1
+            && root.value("sources").isArray()) {
+            QList<Subscription> sources;
+            for (const auto &value : root.value("sources").toArray()) {
+                const auto source = value.toObject();
+                const auto payload = QByteArray::fromBase64(source.value("payload").toString().toLatin1(),
+                    QByteArray::AbortOnBase64DecodingErrors);
+                const auto normalized = source.value("normalized").toString().toUtf8();
+                const auto &projection = normalized.isEmpty() ? payload : normalized;
+                Subscription item{source.value("name").toString(), source.value("location").toString(),
+                    source.value("remote").toBool(), XraySubscription::strictProjection(projection),
+                    source.value("selected").toInt(-2), payload, XraySubscription::sourceStart(projection) == '{',
+                    {}, normalized};
+                const auto diagnostics = source.value("diagnostics").toArray();
+                if (diagnostics.size() == item.entries.size()) {
+                    for (const auto &value : diagnostics) {
+                        const auto code = value.toString();
+                        item.diagnostics.append(code.isEmpty() ? QString{} : XraySubscription::diagnosticCode(code));
+                    }
+                }
+                if (item.name.isEmpty() || !source.value("location").isString()
+                    || (item.remote && item.location.isEmpty()) || !source.value("remote").isBool()
+                    || payload.isEmpty() || payload.size() > XraySubscription::MaxBytes || item.entries.isEmpty()
+                    || item.selected < -1 || item.selected >= item.entries.size() || (item.single && item.selected != 0)) {
+                    if (error) *error = QObject::tr("Could not read saved subscription sources.");
+                    return {};
+                }
+                sources.append(item);
+            }
+            subscriptionsRevision_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+            return sources;
+        }
+    }
+    if (error) *error = QObject::tr("Could not read saved subscription sources.");
+    return {};
+}
+
+QString ProfileStore::writeSubscriptionRecord(const QJsonObject &record, QString *error) const {
+    const auto data = QJsonDocument(record).toJson(QJsonDocument::Compact);
+    const auto digest = QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex();
+    const auto path = QDir(root_).absoluteFilePath("xray-" + QString::fromLatin1(digest) + ".json");
+    return writeConfig(path, data, error) ? path : QString{};
+}
+
+bool ProfileStore::saveSubscriptions(const QList<Subscription> &sources, QString *error) {
+    QLockFile lock(subscriptionsIndex_ + ".lock");
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0)) {
+        if (error) *error = QObject::tr("Could not lock the subscription store.");
+        return false;
+    }
+    QFile current(subscriptionsIndex_);
+    QByteArray revision;
+    if (current.exists()) {
+        if (current.open(QIODevice::ReadOnly)) {
+            const auto data = current.readAll();
+            if (current.error() == QFileDevice::NoError)
+                revision = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+        }
+        if (revision.isEmpty()) {
+            if (error) *error = QObject::tr("Could not read saved subscription sources.");
+            return false;
+        }
+        current.close();
+    }
+    if (revision != subscriptionsRevision_) {
+        if (error) *error = QObject::tr("Saved subscription sources changed elsewhere. Reopen Desktop before making changes.");
+        return false;
+    }
+    QJsonArray array;
+    for (const auto &source : sources) {
+        QJsonObject item{{"name", source.name}, {"location", source.location}, {"remote", source.remote},
+            {"payload", QString::fromLatin1(source.payload.toBase64())}, {"selected", source.selected},
+            {"diagnostics", QJsonArray::fromStringList(source.diagnostics)}};
+        if (!source.normalized.isEmpty()) item.insert("normalized", QString::fromUtf8(source.normalized));
+        array.append(item);
+    }
+    const auto data = QJsonDocument(QJsonObject{{"version", 1}, {"sources", array}}).toJson(QJsonDocument::Compact);
+    if (!writeConfig(subscriptionsIndex_, data, error)) return false;
+    subscriptionsRevision_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+    return true;
 }
 
 bool ProfileStore::normalizeImport(QByteArray &data) {

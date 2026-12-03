@@ -6,6 +6,7 @@
 #include <QRegularExpression>
 #include <QStringList>
 #include <QSet>
+#include <algorithm>
 
 // Desktop presentation edits. Only explicitly changed fields are rewritten;
 // Core remains the validator and owner of ordered routing-rule edits.
@@ -44,6 +45,20 @@ inline QStringList lines(const QString &text) {
     }
     if (start < text.size()) result.append(text.mid(start));
     return result;
+}
+inline QString formatSections(const QString &text) {
+    const auto source = lines(text);
+    if (std::none_of(source.begin(), source.end(), [](const QString &line) { return header(line) == "Profile"; }))
+        return text;
+    QString formatted;
+    bool inSection = false;
+    for (const auto &line : source) {
+        const bool section = !header(line).isEmpty();
+        if (section && inSection) formatted += formatted.endsWith("\r\n") ? "\r\n" : "\n";
+        inSection |= section;
+        if (!inSection || !line.trimmed().isEmpty()) formatted += line;
+    }
+    return formatted;
 }
 struct Shadow {
     bool present = false, enabled = false, safe = true;

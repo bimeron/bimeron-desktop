@@ -1,8 +1,13 @@
 #include "ProfileEditorDialog.h"
 #include <QPushButton>
+#include <QCryptographicHash>
 #include "InstallerCore.h"
 #include "MainWindow.h"
 #include "RepairBootstrap.h"
+#ifdef BIMERON_MSI_HANDOFF_LAB_EXECUTION
+#include "../packaging/windows/msi-handoff-lab-ack.h"
+#include <QTimer>
+#endif
 #include <cstring>
 #include "WindowsTheme.h"
 
@@ -150,9 +155,15 @@ int main(int argc, char *argv[]) {
     const bool autostarting = false;
 #endif
     const bool visualCheck = app.arguments().contains(QStringLiteral("--visual-check"));
-    const QString instanceName = visualCheck ? QStringLiteral("BimeronDesktopGuiVisualCheck") : QStringLiteral("BimeronDesktopGui");
-    QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-                               .filePath(visualCheck ? "bimeron-desktop-visual-check.lock" : "bimeron-desktop.lock"));
+    QString instanceName = visualCheck ? QStringLiteral("BimeronDesktopGuiVisualCheck") : QStringLiteral("BimeronDesktopGui");
+    QString lockName = visualCheck ? QStringLiteral("bimeron-desktop-visual-check") : QStringLiteral("bimeron-desktop");
+    const QString previewRoot = visualCheck ? qEnvironmentVariable("BIMERON_VISUAL_CHECK_PROFILE_ROOT") : QString();
+    if (!previewRoot.isEmpty()) {
+        const QString id = QString::fromLatin1(QCryptographicHash::hash(previewRoot.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
+        instanceName += id;
+        lockName += '-' + id;
+    }
+    QLockFile instanceLock(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath(lockName + ".lock"));
     instanceLock.setStaleLockTime(0);
     if (!instanceLock.tryLock()) {
         if (restarting) {
@@ -192,6 +203,20 @@ int main(int argc, char *argv[]) {
             });
         }
     });
+#ifdef BIMERON_MSI_HANDOFF_LAB_EXECUTION
+    const auto arguments = app.arguments();
+    if (arguments.size() == 4 && arguments[1] == "--restart"
+        && (arguments[2] == "--msi-handoff-lab-window" || arguments[2] == "--msi-handoff-lab-tray")) {
+        const bool tray = arguments[2] == "--msi-handoff-lab-tray";
+        if (tray && !QSystemTrayIcon::isSystemTrayAvailable()) return 1;
+        if (!tray) window.show();
+        QTimer::singleShot(0, &window, [&app, &window, tray, acknowledgement = arguments[3]] {
+            if (window.isVisible() == tray || MsiHandoff::signalLabReady(acknowledgement))
+                app.exit(1);
+        });
+        return app.exec();
+    }
+#endif
     if (!autostarting || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     return app.exec();
 }

@@ -1,13 +1,27 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 struct Profile {
     QString id;
     QString name;
     QString path;
+};
+
+struct Subscription {
+    QString name;
+    QString location;
+    bool remote = false;
+    QJsonArray entries;
+    int selected = -1;
+    QByteArray payload;
+    bool single = false;
+    QStringList diagnostics;
+    QByteArray normalized;
 };
 
 struct ProfileConnectionInfo {
@@ -29,6 +43,9 @@ public:
     explicit ProfileStore(const QString &root = {});
     QList<Profile> load(QString *error = nullptr) const;
     bool save(const QList<Profile> &profiles, QString *error = nullptr) const;
+    QList<Subscription> loadSubscriptions(QString *error = nullptr);
+    QString writeSubscriptionRecord(const QJsonObject &record, QString *error) const;
+    bool saveSubscriptions(const QList<Subscription> &sources, QString *error = nullptr);
     static bool normalizeImport(QByteArray &data);
     QString importConfig(const QString &source, QString *error = nullptr) const;
     QString createConfig(const QString &name, const QString &key, QString *error = nullptr,
@@ -73,5 +90,7 @@ public:
 private:
     QString root_;
     QString index_;
+    QString subscriptionsIndex_;
+    QByteArray subscriptionsRevision_;
 };
 

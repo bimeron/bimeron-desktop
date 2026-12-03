@@ -9,9 +9,11 @@
 #include "QtPlatformPreflight.h"
 #include "CoreDiagnostic.h"
 #include "RoutingCompatibility.h"
+#include "XraySubscription.h"
 
 #include <QApplication>
 #include <QAccessible>
+#include <QAction>
 #include <QScrollArea>
 #include <QAction>
 #include <QMenu>
@@ -115,7 +117,7 @@ static void preservationRegressions(const QString &directory) {
         ProfileEditorDialog editor(input, caps);
         require(editor.findChild<QTabWidget *>()->isTabEnabled(0));
         require(editor.configText() == input);
-        editor.findChild<QLineEdit *>("profileName")->setText("Edited");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
         require(editor.configText().contains("Method = " + method));
         require(!editor.configText().contains("Prefix ="));
         inputs.append(input + "Prefix = incompatible\n");
@@ -126,7 +128,7 @@ static void preservationRegressions(const QString &directory) {
         ProfileEditorDialog editor(input, caps);
         require(editor.findChild<QTabWidget *>()->isTabEnabled(0));
         require(editor.configText() == input);
-        editor.findChild<QLineEdit *>("profileName")->setText("Edited");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
         require(editor.configText().contains("PluginOpts = " + editor.findChild<QLineEdit *>("ssPluginOpts")->text()));
         auto *options = editor.findChild<QLineEdit *>("ssPluginOpts");
         require(options->echoMode() == QLineEdit::Password);
@@ -162,7 +164,7 @@ static void preservationRegressions(const QString &directory) {
         require(raw->toPlainText() == input);
         require(!editor.findChild<QPushButton *>("showRaw"));
         require(!editor.findChild<QPushButton *>("useVisual"));
-        editor.findChild<QLineEdit *>("profileName")->setText("programmatic visual overwrite");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("programmatic visual overwrite");
         require(editor.configText() == input);
         raw->appendPlainText("# intentional Raw edit");
         require(editor.configText().contains(input.trimmed()));
@@ -177,7 +179,7 @@ static void preservationRegressions(const QString &directory) {
         tabs->setCurrentIndex(tabs->count() - 1);
         tabs->setCurrentIndex(0);
         require(editor.configText() == input);
-        editor.findChild<QLineEdit *>("profileName")->setText("Changed");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Changed");
         require(editor.configText().contains("Name = Changed"));
         require(editor.configText().contains(input.contains("Key =") ? "Key = vless://" : "Password = SENTINEL"));
     }
@@ -215,7 +217,7 @@ static void preservationRegressions(const QString &directory) {
     const QString unavailable = base + "[Interface]\nMode = vpn\nIPv6 = disable\nKillSwitch = true\n";
     ProfileEditorDialog unavailableEditor(unavailable, QJsonObject{{"proxy", true}});
     require(unavailableEditor.configText() == unavailable);
-    require(!unavailableEditor.findChild<QTabWidget *>()->isTabEnabled(0));
+    require(unavailableEditor.findChild<QTabWidget *>()->isTabEnabled(0));
 
     const QString path = directory + "/atomic.conf";
     QString error;
@@ -479,7 +481,7 @@ static void vmessTransports(const QString &directory) {
         ProfileEditorDialog editor(profile, caps);
         require(editor.findChild<QTabWidget *>()->isTabEnabled(0));
         require(editor.findChild<QComboBox *>("keySource")->currentData().toString() == link.section(" = ", 0, 0));
-        editor.findChild<QLineEdit *>("profileName")->setText("Renamed");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Renamed");
         require(editor.configText() == QString(profile).replace("Name = Link", "Name = Renamed"));
     }
     const QString base = "[Profile]\nVersion = 1\nName = VMess\n[AccessKey]\nType = vmess\nServer = example.com\nPort = 443\nID = " + uuid + "\nSecurity = tls\n";
@@ -628,6 +630,12 @@ static void defaultDnsRoundTrip(const QString &directory) {
         editor.findChild<QLineEdit *>("interfaceName")->setText("Edited");
         return editor.configText();
     };
+    const QString bundledDns = "1.1.1.1, 1.0.0.1";
+    ProfileEditorDialog offlineDraft({}, {}, nullptr, {}, {}, {}, true);
+    require(dnsField(offlineDraft)->text().isEmpty() && dnsField(offlineDraft)->placeholderText() == bundledDns);
+    require(dnsField(offlineDraft)->toolTip().contains(bundledDns));
+    require(!offlineDraft.configText().contains("DNS ="));
+
     // A new draft leaves DNS empty, shows the Core default and omits the option.
     ProfileEditorDialog draft({}, advertising, nullptr, {}, {}, {}, true);
     require(dnsField(draft)->text().isEmpty() && dnsField(draft)->placeholderText() == advertised);
@@ -646,11 +654,15 @@ static void defaultDnsRoundTrip(const QString &directory) {
     ProfileEditorDialog opened(created, advertising);
     require(opened.findChild<QTabWidget *>()->isTabEnabled(0));
     require(dnsField(opened)->text().isEmpty() && dnsField(opened)->placeholderText() == advertised);
+    require(dnsField(opened)->toolTip().contains(advertised));
     require(opened.configText() == created);
     const QString edited = editInterface(opened);
     require(edited.contains("\nName = Edited\n") && !edited.contains("DNS ="));
     require(ProfileStore::writeConfig(path, edited.toUtf8(), &error));
     require(readProfile(path) == edited);
+    ProfileEditorDialog offlineReopened(readProfile(path), {});
+    require(dnsField(offlineReopened)->text().isEmpty() && dnsField(offlineReopened)->placeholderText() == bundledDns);
+    require(offlineReopened.configText() == edited);
     ProfileEditorDialog reopened(edited, caps);
     require(dnsField(reopened)->text().isEmpty() && dnsField(reopened)->placeholderText() == "1.1.1.1");
     require(reopened.configText() == edited);
@@ -699,7 +711,7 @@ static void parameterForms(const QString &directory) {
         ProfileEditorDialog editor(input, caps);
         require(editor.findChild<QTabWidget *>()->isTabEnabled(0));
         require(editor.configText() == input);
-        editor.findChild<QLineEdit *>("profileName")->setText("Edited");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
         const QString output = editor.configText();
         require(output != input && output.contains("Name = Edited"));
         require(ProfileStore::connectionInfo(output).connectable);
@@ -763,13 +775,13 @@ static void parameterForms(const QString &directory) {
     for (const QString &extra : {QString("ALPN = h3\n"), QString("ALPN = h2\n") + wrapper}) {
         ProfileEditorDialog editor(vless + extra, caps);
         require(editor.findChild<QTabWidget *>()->isTabEnabled(0));
-        editor.findChild<QLineEdit *>("profileName")->setText("Edited");
+        editor.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
         check(editor.configText(), extra.contains("[ShadowTLS]") ? QStringList{"ALPN = h2", "[ShadowTLS]", "Password = OUTER_SENTINEL"} : QStringList{"ALPN = h3"}, core, directory + "/vless-parameters-" + QString::number(index++) + ".conf");
     }
     const QString relative = head + "Type = masque" + endpoint + "CAFile = relative.pem\n";
     ProfileEditorDialog ca(relative, caps);
     require(ca.findChild<QTabWidget *>()->isTabEnabled(0));
-    ca.findChild<QLineEdit *>("profileName")->setText("Edited");
+    ca.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
     require(ca.configText().contains("CAFile = relative.pem"));
     ProfileEditorDialog conflict(head + inputs.first(), caps);
     conflict.findChild<QCheckBox *>("shadowTls")->setChecked(true);
@@ -1088,7 +1100,7 @@ static void nativeRegressions(const QString &directory) {
     transition.findChild<QTabWidget *>()->setCurrentIndex(0);
     require(validated && transition.findChild<QTabWidget *>()->isTabEnabled(0));
     require(transition.configText() == packet);
-    transition.findChild<QLineEdit *>("profileName")->setText("Packet edit");
+    transition.findChild<ProfileNameEdit *>("profileName")->setText("Packet edit");
     require(transition.configText().contains("[AccessKey]") && !transition.configText().contains("[IKEv2]"));
     ProfileStore store(directory + "/native-imports");
     const QString source = directory + "/native-source.conf";
@@ -1225,7 +1237,7 @@ static void shadowSerialization(const QString &core = {}) {
     reopened.findChild<QLineEdit *>("shadowPassword")->setText(" space ");
     ProfileEditorDialog spaced(reopened.configText(), caps, nullptr, {}, core);
     require(spaced.findChild<QLineEdit *>("shadowPassword")->text() == " space ");
-    spaced.findChild<QLineEdit *>("profileName")->setText("Edited");
+    spaced.findChild<ProfileNameEdit *>("profileName")->setText("Edited");
     require(spaced.configText().contains("Name = Edited"));
     const QString unwrapped = base.left(base.indexOf("[ShadowTLS]"));
     ProfileEditorDialog fresh(unwrapped, caps, nullptr, {}, core);
@@ -1367,7 +1379,7 @@ static void geodataBridgeRegressions(const QString &directory) {
     for (const QString &rule : {QString("[Rule]\nGeoIP=RU\nAction=direct\n"), QString("# [IKEv2]\n[Rule]\nDomain=example.org\nAction=direct\n")}) {
         ProfileEditorDialog dialog(base + rule, caps, nullptr, {}, core, path);
         settle(dialog);
-        dialog.findChild<QLineEdit *>("profileName")->setText("Renamed");
+        dialog.findChild<ProfileNameEdit *>("profileName")->setText("Renamed");
         bool warned = false;
         QTimer guard;
         QObject::connect(&guard, &QTimer::timeout, [&] {
@@ -1400,7 +1412,7 @@ static void geodataBridgeRegressions(const QString &directory) {
         const QString source = QString(base).replace("Password=SYNTHETIC", "Password=SYNTHETIC\nPlugin=v2ray-plugin\nPluginOpts=tls;host=example.invalid");
         ProfileEditorDialog dialog(source, caps, nullptr, {}, core, path);
         settle(dialog); dialog.show();
-        auto *name = dialog.findChild<QLineEdit *>("profileName");
+        auto *name = dialog.findChild<ProfileNameEdit *>("profileName");
         auto *options = dialog.findChild<QLineEdit *>("ssPluginOpts");
         require(name && options && !options->text().isEmpty());
         name->setText("Unsaved name"); options->clear();
@@ -2397,6 +2409,122 @@ static void protocolTabLayout() {
 
 #include "WireGuardProfileTest.h"
 
+static void configurationSaveFormatting() {
+    const QString originalName = "%F0%9F%87%B7%F0%9F%87%BA Encoded%20Profile";
+    const QString expected = "[Profile]\r\n# keep comment\r\nVersion = 1\r\nName = " + originalName
+        + "\r\n\r\n[AccessKey]\r\nSOCKS5 = socks5://192.0.2.1:1080\r\nUnknown = literal%20value\r\n"
+          "\r\n[Interface]\r\nMode = proxy\r\n";
+    QString irregular = expected;
+    irregular.replace("[Profile]\r\n", "[Profile]\r\n\r\n\r\n");
+    irregular.replace("Version = 1\r\n", "Version = 1\r\n \r\n");
+    irregular.replace("\r\n[Interface]", "\r\n\r\n\r\n[Interface]");
+    ProfileEditorDialog editor(irregular, QJsonObject{{"proxy", true}}, nullptr,
+        [](const QString &, CoreFailure *) { return true; });
+    auto *name = editor.findChild<ProfileNameEdit *>("profileName");
+    auto *raw = editor.findChild<QPlainTextEdit *>("rawConfig");
+    require(name && raw);
+    require(raw->toPlainText().contains("Name = " + originalName));
+    require(editor.savedConfigText() == expected);
+    ProfileEditorDialog reopened(expected, QJsonObject{{"proxy", true}});
+    require(reopened.savedConfigText() == expected);
+    auto *tabs = editor.findChild<QTabWidget *>();
+    tabs->setCurrentIndex(tabs->count() - 1);
+    raw->setPlainText(raw->toPlainText() + "\n\n");
+    auto rawExpected = expected;
+    rawExpected.replace("\r\n", "\n");
+    require(editor.savedConfigText() == rawExpected);
+    for (const QString &mode : {QString("vpn"), QString("proxy")}) {
+        const QString other = mode == "vpn" ? "proxy" : "vpn";
+        QString config = expected;
+        config.replace("Mode = proxy", "Mode = " + mode);
+        for (const auto &caps : {QJsonObject{}, QJsonObject{{mode, true}}, QJsonObject{{other, true}}}) {
+            ProfileEditorDialog dialog(config, caps);
+            auto *selector = dialog.findChild<QComboBox *>("profileMode");
+            require(selector && selector->currentData() == mode && !selector->currentText().isEmpty());
+            require(bool(selector->model()->flags(selector->model()->index(selector->currentIndex(), 0))
+                & Qt::ItemIsEnabled) == caps.value(mode).toBool());
+            require(dialog.savedConfigText() == config);
+            auto *dialogTabs = dialog.findChild<QTabWidget *>();
+            dialogTabs->setCurrentIndex(dialogTabs->count() - 1);
+            require(dialog.savedConfigText() == config);
+        }
+    }
+}
+
+static void xraySubscriptionImport() {
+    const QJsonObject entry{{"remarks", "de - Example"}, {"outbounds",
+        QJsonArray{QJsonObject{{"protocol", "vless"}, {"settings",
+            QJsonObject{{"address", "192.0.2.1"}, {"port", 443}, {"id", "fixture"}}}}}}};
+    const QJsonArray expected{entry, entry};
+    const QByteArray valid = QJsonDocument(expected).toJson();
+    require(XraySubscription::parse(valid) == expected);
+    const QByteArray raw = "{\n \"remarks\": \"first\", \"remarks\": \"last\", \"outbounds\": [{\"protocol\":\"vless\"}]\n}";
+    require(XraySubscription::parse(raw, true).size() == 1);
+    require(XraySubscription::coreSource(raw) == "[" + raw + "]");
+    require(XraySubscription::coreSource(valid) == valid);
+    QJsonObject different = entry;
+    different["remarks"] = "Renamed";
+    require(XraySubscription::uniqueMatch(QJsonArray{different, entry}, entry) == 1);
+    require(XraySubscription::uniqueMatch(QJsonArray{different}, entry) == -1);
+    require(XraySubscription::uniqueMatch(expected, entry) == -1);
+    const QByteArray mixed = R"({"version":1,"entries":[{"index":0,"record":{"version":1,"kind":"XRAY_JSON","config":{}}},{"index":1,"diagnostic":{"code":"entry_invalid"}}]})";
+    require(XraySubscription::importedEntry(mixed, 2, 0).contains("record"));
+    require(XraySubscription::importedEntry(mixed, 2, 1).contains("diagnostic"));
+    require(XraySubscription::importedEntry(mixed, 1, 0).isEmpty());
+    auto misordered = mixed;
+    misordered.replace("\"index\":0", "\"index\":1");
+    require(XraySubscription::importedEntry(misordered, 2, 0).isEmpty());
+    for (const QByteArray &invalid : {QByteArray("[]"), QByteArray("{}"), QByteArray("[{\"outbounds\":[{}]}]"),
+                                    QByteArray("[null]"), QByteArray("[")})
+        require(XraySubscription::parse(invalid).isEmpty());
+    require(XraySubscription::parse(valid + QByteArray(XraySubscription::MaxBytes, ' ')).isEmpty());
+    for (const QByteArray &empty : {QByteArray(R"({"remarks":"only"})"), QByteArray(R"({"outbounds":[]})"),
+             QByteArray(R"({"outbounds":[{"protocol":"direct"},{"protocol":"blackhole"},{"protocol":"dns"}]})"),
+             QByteArray(R"({"outbounds":[{"protocol":"vless","settings":{"address":"192.0.2.1","port":443}}]})"),
+             QByteArray(R"({"outbounds":[{"protocol":"shadowsocks","settings":{"address":"192.0.2.1","port":443}}]})")})
+        require(XraySubscription::parse(empty).isEmpty());
+    require(XraySubscription::parse(R"({"outbounds":[{"protocol":"future-proxy"}]})").size() == 1);
+    require(XraySubscription::validUrl(QUrl("https://example.invalid/path?token=fixture")));
+    require(!XraySubscription::validUrl(QUrl("http://example.invalid")));
+    require(!XraySubscription::validUrl(QUrl("https://user:secret@example.invalid")));
+    require(!XraySubscription::validUrl(QUrl("https://example.invalid/#fragment")));
+    require(XraySubscription::entryName(entry, 0) == "de - Example");
+    const auto summary = [](std::initializer_list<QString> protocols) {
+        QJsonArray outbounds;
+        for (const auto &protocol : protocols) outbounds.append(QJsonObject{{"protocol", protocol}});
+        return XraySubscription::protocolLabel(QJsonObject{{"outbounds", outbounds}});
+    };
+    require(summary({"vless", "freedom", "vless", "blackhole", "dns"}) == "VLESS");
+    require(summary({"vless", "shadowsocks", "freedom"}) == "VLESS + Shadowsocks");
+    require(summary({"vless", "future"}) == "VLESS + Unknown protocol");
+    require(summary({"dns", "future"}) == "Unknown protocol");
+    require(XraySubscription::entryName(QJsonObject(), 3) == "Profile 4");
+
+    QTemporaryDir temp;
+    require(temp.isValid());
+    QFile file(temp.filePath("source.json"));
+    require(file.open(QIODevice::WriteOnly));
+    require(file.write(valid) == valid.size());
+    file.close();
+    require(XraySubscription::readFile(file.fileName()) == expected);
+    require(XraySubscription::readFile(temp.filePath("absent.json")).isEmpty());
+
+    const QString benchmarkDir = qEnvironmentVariable("BIMERON_XRAY_BENCHMARK_DIR");
+    if (benchmarkDir.isEmpty()) return;
+    for (const int count : {5, 40}) {
+        QFile fixture(QDir(benchmarkDir).filePath(QString("profiles-%1.json").arg(count)));
+        require(fixture.open(QIODevice::ReadOnly));
+        const auto bytes = fixture.read(XraySubscription::MaxBytes + 1);
+        QElapsedTimer timer;
+        timer.start();
+        constexpr int runs = 200;
+        for (int run = 0; run < runs; ++run)
+            require(XraySubscription::parse(bytes).size() == count);
+        qInfo().noquote() << "Xray JSON:" << count << "entries," << bytes.size()
+                          << "bytes," << timer.nsecsElapsed() / runs / 1000 << "us mean parse time";
+    }
+}
+
 int main(int argc, char **argv) {
     require(routingGroupContains({"us", "google"}, " US "));
     require(routingGroupRows({"google", "GOOGLE", "us"}, {" Google ", "US"})
@@ -2621,6 +2749,8 @@ int main(int argc, char **argv) {
             require(imported.configText().contains("# preserved\r\nIPv6 = disable\r\n"));
         }
     }
+    xraySubscriptionImport();
+    configurationSaveFormatting();
     coreProblemPresentation();
     geoSiteClassificationTest();
     {
@@ -2759,7 +2889,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < sources->count(); ++i)
             require(sources->itemData(i).toString().startsWith("Explicit"));
         sources->setCurrentIndex(sources->findData(source));
-        draft.findChild<QLineEdit *>("profileName")->setText("Created");
+        draft.findChild<ProfileNameEdit *>("profileName")->setText("Created");
         draft.findChild<QLineEdit *>("server")->setText("example.com");
         draft.findChild<QSpinBox *>("port")->setValue(443);
         draft.findChild<QLineEdit *>("username")->setText("alice");

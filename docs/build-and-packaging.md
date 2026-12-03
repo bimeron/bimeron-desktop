@@ -15,7 +15,7 @@ The project produces four system packages:
 
 The version is specified once in `project(BimeronDesktop VERSION ...)` of the `CMakeLists.txt` file. Before release, change it there, rebuild all four packages and make sure that the version appears in their names and metadata. Windows uses `amd64` in project-owned names while Visual Studio and WiX still use their required `x64` architecture identifier.
 
-The desktop source version is `0.3.1`. Release preparation pins the four frozen Core `v0.4.0-beta.2` candidate ZIPs from commit `5251bd09084adf4fc1048a3def5a93f19f3a08ec`. This candidate is not yet tagged or published; its assets are published unchanged only after Desktop 0.3.1 VM acceptance. Verified local ZIPs can populate `.tools/core` for offline packaging; clean-checkout downloads remain unavailable until Core publication. Its signed-update contract is GUI `[0.3.0, 0.3.2)`, IPC 1, profile format 1 and the existing production key, so Desktop 0.3.0 can also receive it as a signed service update; Desktop 0.2.0 is intentionally outside it. The bundled CLI reports `explicit_access`. Desktop 0.3.0 was released with Core `v0.4.0-beta.1` at `5fcadd7129613afef557a0cc4c9fffcb856203e8`; see [its release acceptance](release-0.3.0.md). Desktop best-effort updates an installed older service to the bundle; see installer service servicing below.
+The desktop source version is `0.3.2`. Its packages pin the four published Core `v0.4.0` ZIPs from commit `67a7ad97c0740dd4b2903ba58abe491de81ef95c`. The signed stable update manifest covers GUI `[0.3.1, 0.3.3)`, IPC 1, and profile format 1. It is signed by pinned Ed25519 key `e6fb20d55656904a`. The bundled CLI reports `explicit_access` and the default DNS pair in `default_dns`. Desktop best-effort updates an installed older service to the bundle; see installer service servicing below.
 
 The Windows amd64 `0.2.0` VM package, its Core payload, signed GUI-driven update, installed-service rollback, IPC `hello`, and automatic VM profile reconnection results are recorded in [the VM check](dev/vm-core-0.2.0-beta.1-check.md). The positive signed GUI path was repeated with the final Core assets through a local release-list override in the test build. Tampering and direct-helper rollback with those final bytes passed; the other installed package targets remain untested. The normal installed GUI discovered and installed the published Core through GitHub Releases in the Windows amd64 VM; see the VM check.
 
@@ -51,7 +51,7 @@ All directories are generated locally and excluded from Git:
 
 ## Core release inputs
 
-Both packaging scripts use the pinned Bimeron Core version in `cmake/core-release.cmake`. The current `v0.4.0-beta.2` candidate includes the required `-source` helper; its four frozen ZIP hashes are pinned together. They must match the signed manifest and actual published assets before release approval. `scripts/fetch-core.cmake` verifies the pinned archives on Windows and Linux, including cached candidate ZIPs. A sibling core checkout is not required. The version, its full commit (`BIMERON_CORE_REVISION`) and the hashes must be updated together when upgrading core. About uses the pinned version and commit to tell the bundled release from development Core builds; see [Core build identity](dev/core-identity.md).
+Both packaging scripts use the pinned Bimeron Core version in `cmake/core-release.cmake`. The published `v0.4.0` includes the required `-source` helper. Its four ZIP hashes match the signed manifest and published assets. The executable hashes also pin the corresponding repair broker copies. `scripts/fetch-core.cmake` verifies the pinned archives on Windows and Linux, including cached release ZIPs. A sibling core checkout is not required. The version, its full commit (`BIMERON_CORE_REVISION`) and the hashes must be updated together when upgrading core. About uses the pinned version and commit to tell the bundled release from development Core builds; see [Core build identity](dev/core-identity.md).
 
 Acceptance criteria: a clean checkout can build the two DEBs on native Linux without PowerShell or WSL; Windows with WSL can build all four packages; Windows without WSL can build two MSI packages with `-WindowsOnly`; an archive that fails the pinned hash check cannot be packaged. Each installed core binary must match the verified published archive for its architecture.
 
@@ -67,6 +67,14 @@ Expected input files:
 When core is present, the build bundles it as `bimeron-core.exe` on Windows or `bimeron-core` on Linux. The GUI looks for this exact name. GUI-only builds can omit core; package builds use `BIMERON_REQUIRE_CORE=ON` and fail if any required payload file is missing.
 
 The fetch script checks cached archive hashes on every run, downloads missing or changed archives, verifies the pinned SHA-256, extracts them, and checks required files. A clean checkout needs access to GitHub. With verified archives already in `.tools/core`, the fetch step can run offline. The installer does not download core. Separately, a GUI built with a trusted production release key can download signed core updates at runtime; see [Signed core service updates](core-updates.md).
+
+## Third-party notices
+
+`THIRD_PARTY_NOTICES.txt` combines the bundled Core notices (when available) with
+the full flag-icons v7.3.2 MIT license and copyright. The file is beside the GUI
+in the Windows MSI and portable build output and under
+`/usr/share/doc/bimeron-desktop/` in the DEB. The flags have no separate license
+file in the distributed payload.
 
 ## Default country and site databases
 
@@ -87,7 +95,7 @@ The GUI trusts the Ed25519 public keys for `bimeron/bimeron-core` update manifes
 
 Cache behaviour: the pinned list is never written to the CMake cache, so an existing build directory always follows the pinned list of its checkout, including keys added later. `BIMERON_CORE_UPDATE_PUBLIC_KEYS` is an optional override, a CMake list of `[<key_id>:]<public key>` entries validated the same way. It exists only when passed explicitly with `-D` or `-C`, stays cached until removed with `-U BIMERON_CORE_UPDATE_PUBLIC_KEYS`, and configuration warns while it is in effect. An empty override disables signed updates. The former single-key cache string `BIMERON_CORE_UPDATE_PUBLIC_KEY` is no longer read: a cached value equal to its former default is removed automatically; any other cached value, including an old empty override, fails configuration until it is removed with `-U BIMERON_CORE_UPDATE_PUBLIC_KEY` (pass a list override as well to keep a non-pinned choice). A stale single key therefore cannot silently replace the list. Package configuration (`BIMERON_REQUIRE_CORE=ON`) requires exactly the pinned list unless `BIMERON_LOCAL_UPDATE_TESTING=ON`, so neither an empty nor a leftover override can enter a release package. `core-update-keys-test` runs `tests/CoreUpdateKeysTest.cmake`: key ID vectors, malformed and duplicate entries, ID mismatches, and real cache transitions in fixture build directories under the build tree, including a directory configured with the former single-key entry. `core-update-test` checks that the verifier derives the same IDs as configuration for the configured keys.
 
-The release candidate package scripts pin Core `v0.4.0-beta.2` from commit `5251bd09084adf4fc1048a3def5a93f19f3a08ec`, with `-source` support. Published Desktop `0.3.0` packages used Core `v0.4.0-beta.1` at `5fcadd7129613afef557a0cc4c9fffcb856203e8`. An older installed service can be replaced by the new bundled helper. The GUI refuses direct updates when its bundled helper lacks `-source` or its package path is writable by ordinary users. Published Desktop `0.2.0` packages used Core `v0.3.0-beta.2` at `66d84d8f4dcfc6ada625eb11894b19feea51b7ba`; earlier `0.2.0` candidates used published Core `v0.2.0-beta.1` at `6e0c171505be8e349d5f42570f7ceb3e50ac6697`; earlier local packages bundled `v0.1.0-beta.3` at `ff489b8ee0a0f4394f381d5273d6a3d92dab48c1`, whose service-update compatibility excludes GUI `0.1.5`.
+Desktop 0.3.2 package scripts pin Core `v0.4.0` from commit `67a7ad97c0740dd4b2903ba58abe491de81ef95c`, with `-source` support. Published Desktop `0.3.0` packages used Core `v0.4.0-beta.1` at `5fcadd7129613afef557a0cc4c9fffcb856203e8`. An older installed service can be replaced by the new bundled helper. The GUI refuses direct updates when its bundled helper lacks `-source` or its package path is writable by ordinary users. Published Desktop `0.2.0` packages used Core `v0.3.0-beta.2` at `66d84d8f4dcfc6ada625eb11894b19feea51b7ba`; earlier `0.2.0` candidates used published Core `v0.2.0-beta.1` at `6e0c171505be8e349d5f42570f7ceb3e50ac6697`; earlier local packages bundled `v0.1.0-beta.3` at `ff489b8ee0a0f4394f381d5273d6a3d92dab48c1`, whose service-update compatibility excludes GUI `0.1.5`.
 
 The `ff489b8` prepared files were published without rebuilding. The downloaded GitHub assets matched the prepared bytes, the signed manifest, and `SHA256SUMS`. The GUI verified the exact manifest signature and extracted all four desktop archives. At that time, `cmake/core-release.cmake` pinned the four hashes of those published ZIPs. A normal package build must reset `BIMERON_CORE_ROOT` to `.tools/core` so a cached local override cannot package an older candidate. The four GUI `0.1.1` packages built after this correction contain core `ff489b8`; MSI and DEB payload hashes match the published binaries.
 
@@ -188,6 +196,10 @@ Fetch core first with `cmake -DBIMERON_CORE_PLATFORM=windows -P scripts/fetch-co
 
 The default payload directory is `.tools/core`. If it must be elsewhere, pass the same absolute `-DBIMERON_CORE_ROOT=<path>` to the fetch command and the CMake configure command. The automated package scripts use the default directory.
 
+For offline package-content verification with a local Xray candidate, verify its manifest before configuring. Pass its absolute root as `BIMERON_CORE_ROOT`, supply a reviewed target-architecture repair broker and its hash, and use fresh build, stage and CPack output directories. An unpublished candidate whose broker differs from the release pin uses `BIMERON_REQUIRE_CORE=OFF` for this assembly check. Use a candidate-specific CPack filename and verify the extracted files against the manifest. Keep `BIMERON_REQUIRE_CORE=ON` for release packaging.
+
+Core payloads with embedded Xray supply the Xray license in the bundled third-party notices or in `XRAY-LICENSE.txt`. The service launches the Core executable in a restricted process. If the standalone license is present, the MSI installs it beside the bundled Core CLI and the DEB installs it in `/usr/share/doc/bimeron-desktop`. Verify the exact Core binary and notice or license bytes in the extracted package. Embedded Xray uses the same Core executable for the repair broker and needs no separate worker. Legacy payloads may supply an external worker with the standalone license, in which case CMake stages the worker beside Core. See the [Desktop #103 qualification contract](dev/xray-json-subscriptions.md#desktop-adapter-acceptance) for separately attested local package inputs and runtime checks.
+
 ### Windows amd64
 
 ```powershell
@@ -247,7 +259,7 @@ The `stage/windows-amd64` or `stage/windows-arm64` tree is the source of the MSI
 - `QT-NOTICE.txt`, `QT-LGPL-3.0.txt` and `QT-GPL-3.0.txt` for the deployed Qt libraries (LGPL-3.0; see `third_party/README.md`);
 - `geodata\geoip.dat`, `geodata\geosite.dat`, `geodata\release.json`, `geodata\SOURCE.txt` and `geodata\LICENSE.txt` (pinned Loyalsoldier databases, GPL-3.0).
 
-The install rule excludes `core-update.lib` and every file matching `*-test*` (all test executables, such as `core-update-test.exe`, `developer-mode-test.exe`, `profile-vless-test.exe`, `geodata-download-test.exe`, `geodata-selection-test.exe` and `offline-ikev2-failure-test.exe`, plus any linker byproducts) from the MSI even though they share the Visual Studio output directory with the GUI. Name every new test target `*-test` so this rule covers it; no shipped file may match that pattern. Use a fresh `stage/upgrade-windows-*` prefix for local upgrade-test packages so previously staged test artifacts cannot survive an incremental install.
+The install rule excludes linker .lib and .exp files and every file matching `*-test*` (all test executables, such as `core-update-test.exe`, `developer-mode-test.exe`, `profile-vless-test.exe`, `geodata-download-test.exe`, `geodata-selection-test.exe` and `offline-ikev2-failure-test.exe`, plus any linker byproducts) from the MSI even though they share the Visual Studio output directory with the GUI. Name every new test target `*-test` so this rule covers it; no shipped file may match that pattern. Use a fresh `stage/upgrade-windows-*` prefix for local upgrade-test packages so previously staged test artifacts cannot survive an incremental install.
 
 Wintun is not downloaded during installation or application launch: the required `wintun.dll` is included in the MSI in advance. ARM64 MSI uses the DLL from the ARM64 core release archive.
 
@@ -335,10 +347,14 @@ GitHub Actions `Desktop CI` runs on pushes, pull requests and manual dispatch. I
 
 `core-identity-test` covers the About classification of release, development and unknown Core builds against the pinned version and commit, including the validation CLI suffix. It needs only Qt Core and no Core executable.
 
+`core-updater-staging-test` covers postponed Core updates ([Postponed updates](core-updates.md#postponed-updates)): keeping a verified staged executable, installing it without another download, its SHA-256 re-check, each invalidation, and the postpone/discard decision table in `src/CoreUpdateStaging.h`. It compiles `CoreUpdater` with `BIMERON_CORE_UPDATER_TESTING`, which adds an in-memory fetcher, platform override and runtime trust list, and signs fixtures with an ephemeral key generated at test runtime. It uses no network, Core executable, service or elevation, and the production build has no such hooks.
+
 `control-identity-test` covers the [control server identity](control-server-identity.md) decisions: endpoint classification, service and console daemon pipe policies, and the Unix runtime directory, socket and peer credential checks. It also observes a pipe or socket it creates itself, so it needs Qt Core (plus `advapi32` on Windows) and no Core executable or service. Only `developer-mode-test` defines `BIMERON_CONTROL_FIXTURE_ENDPOINTS`, which lets private fixture endpoints bypass the production endpoint allowlist; the GUI target has no such switch. That target's `--control-probe`, `--control-squat` and Windows `--control-hold` options are manual VM helpers and are not registered with CTest.
 
 `developer-mode-test` checks session activation/restart, local IPC routing and peer-process rejection, canceled requests, and invalid executable handling. It uses isolated settings and the offscreen platform on Linux, never elevates or changes the installed service. On Windows its Add-profile Paste fixture writes the real session clipboard: it retries the write for up to 5 seconds, restores the previous clipboard content, and fails with `Fixture could not write the system clipboard` when another process keeps the clipboard open, separately from a dialog that does not react. Real elevated daemon switching still requires integration checks. The session-only Development tab accepts a local Core executable at runtime without changing the bundled package payload; see [developer mode](developer-mode.md).
 
+MSVC builds `developer-mode-test` with `/bigobj` to accommodate the combined
+connection, profile and subscription fixtures on ARM64.
 The same executable includes `ConnectionManagementTest.h` fixtures for authoritative
 startup state, profile stop/cleanup/start ordering, ambiguous start and stop
 timeouts, instance and session changes, dropped events, cursor recovery, monotonic
@@ -1549,8 +1565,7 @@ and the target pin. GUI-only builds can omit it. PE/ELF checks remain mandatory.
 Updating the bundled core version: after updating the archive pins and verifying
 and extracting all four ZIPs, hash each bimeron(.exe) and update the four
 BIMERON_CORE_EXECUTABLE_SHA256 pins together with version, revision and archive
-pins. Executable pins identify extracted bytes, not ZIP bytes. Core archives use a fixed file time, so a replaced payload can keep an older mtime; CMake therefore embeds configure-time copies under `build/<target>/repair-bootstrap/<sha256>/`, and any byte change regenerates the GUI resources. `repair-resource-test` checks the embedded broker digest. The current pins are for the re-frozen
-Core candidate `5251bd09` (`v0.4.0-beta.2`). It adds the Go 1.26.11 and dependency security updates, control server identity hardening (bimeron-core #159) and the endless reconnect policy with kill switch hold (bimeron-core #163) to `v0.4.0-beta.1` (`5fcadd71`), which includes the repair window fix, bounded reconnect recovery, a clean stop after terminal reconnect failure (bimeron-core #138) and repair of differing service executables plus alternate-administrator readiness (bimeron-core #140), and first-attempt repair after an abnormal Windows service exit (bimeron-core #142), service updates that keep the previous service state (bimeron-core #146) and reclaiming a stale Bimeron Wintun adapter (bimeron-core #147).
+pins. Executable pins identify extracted bytes, not ZIP bytes. Core archives use a fixed file time, so a replaced payload can keep an older mtime; CMake therefore embeds configure-time copies under `build/<target>/repair-bootstrap/<sha256>/`, and any byte change regenerates the GUI resources. `repair-resource-test` checks the embedded broker digest. The current pins are for published Core `v0.4.0` (`67a7ad97`). The earlier Core `v0.4.0-beta.2` candidate (`5251bd09`) added the Go 1.26.11 and dependency security updates, control server identity hardening (bimeron-core #159) and the endless reconnect policy with kill switch hold (bimeron-core #163) to `v0.4.0-beta.1` (`5fcadd71`), which includes the repair window fix, bounded reconnect recovery, a clean stop after terminal reconnect failure (bimeron-core #138) and repair of differing service executables plus alternate-administrator readiness (bimeron-core #140), and first-attempt repair after an abnormal Windows service exit (bimeron-core #142), service updates that keep the previous service state (bimeron-core #146) and reclaiming a stale Bimeron Wintun adapter (bimeron-core #147).
 
 Upgrade from brokerless 0.2.0 installs the broker and protected GUI bootstrap.
 Migration and elevation behavior remain VM acceptance gates.
@@ -1786,5 +1801,148 @@ profiling applies to this explicit cold repair/import path. No package, dist,
 pin, frozen candidate, installed service or network changes were made. Builds
 omit optional embedded-resource fixtures; provisioning uses inert test bytes.
 ARM64 CI and real UAC/polkit package restoration remain separate evidence.
+
+The Windows in-app updater compares the protected bundled CLI with the
+architecture-specific executable SHA-256 pinned by the build before probing
+`service update-contract`. A matching signed archive alone does not enable
+hold. After the helper exits, Desktop obtains a new authenticated hello and
+status, and records a guarded resume attempt in the current Windows user's
+local, non-roaming application data before dispatch. A service restart cannot
+reset the attempt for the same residual profile and generation.
+
+### Windows MSI service preflight
+
+The Windows package embeds an architecture-matched, statically linked
+preflight DLL in the MSI Binary table. It runs in InstallExecuteSequence
+before InstallValidate for a locally installed product feature. Full UI
+and quiet installation use the same check. Full removal skips the check.
+A process snapshot taken before InstallValidate defers if Desktop is open in
+a window, in the tray, or in another session. An unreadable process list also
+defers. A same-name process whose identity is unknown counts as possibly
+running Desktop. The interactive error asks the user to disconnect the VPN,
+choose Quit from the tray, and retry. Quiet installation returns 1603 and
+records the named `upgrade_deferred` reason in the verbose MSI log. The
+snapshot is a refusal check, not a lock against a later concurrent launch.
+The preflight queries SCM and hashes the registered service image at the
+standard protected service location. An absent service or the exact pinned
+bundle is allowed. Without a retained-Core inventory, distinct or unverified service evidence returns
+`upgrade_deferred` before package execution, including when SCM reports
+Stopped. SCM state alone does not establish clean VPN idle or compatibility.
+
+This conservative path does not initiate service replacement. Interactive
+hold and
+session-bound Desktop relaunch and rollback require separate admission and
+native acceptance. Verify the compiled MSI sequence places the preflight
+before both InstallValidate and removal of the previous product.
+
+For a quiet GUI upgrade, a package builder can set
+`BIMERON_RETAINED_CORE_ARCHIVE` to one reviewed Windows Core release ZIP beside
+its exact `update-manifest.json` and detached `.sig`. The build-only inventory
+tool uses the GUI's verifier and trust set to check the signature, channel,
+reviewed GUI range, IPC 1, profile format 1 and target OS/architecture. It
+checks the signed ZIP name, size and hash, extracts the expected executable,
+and checks its signed hash when present. The preflight DLL embeds the SHA-256
+of those exact extracted bytes. The tool runs on the build host; opt-in builds
+require a host that can execute the target-architecture verifier. Normal builds
+require the pinned production keys and a stable release. Isolated local builds
+can use their own keys and prereleases. An invalid configured input fails the
+build. Omitting it leaves the additional admission path disabled.
+
+With Desktop closed and the expected service registration, a quiet install
+(`/qn`) can retain a running, distinct Core whose protected image matches this
+digest. The preflight log records `core_deferred_admin_required`. Core stays
+in place; the caller checks the terminal MSI result for the GUI transaction.
+Interactive installs, transitional/stopped services and unknown distinct
+images still defer before InstallValidate. This record authorizes no service
+operations or postcommit dispatch.
+
+The optional Windows handoff lab target requires a local update test build
+and an absolute `BIMERON_MSI_HANDOFF_TEST_RECEIPT` input. It embeds the
+receipt at build time and has a separate output directory outside the
+Windows install tree. The receipt binds the local MSI path and SHA-256, its
+architecture, ProductCode and PackageCode, and the old and new GUI component
+IDs, installed paths and executable SHA-256 values. The helper accepts no
+runtime input. It verifies the MSI database read-only and independently
+checks machine-context installed identities. It does not run the MSI or
+start Desktop. Model tests cover waiting, verified success and rollback, a
+late validator failure with the new image still installed, and reboot.
+Production Update remains disabled pending signed Desktop metadata and
+native acceptance.
+
+The isolated handoff verifier also requires the sibling files
+`.manifest`, `.signature`, and `.public-key` beside its configured
+receipt. The Desktop manifest is separate from the Core update manifest and
+has schema 1 and kind `desktop_msi`. It binds one release tag and Desktop
+version to a Windows MSI name, size, architecture, ProductCode, PackageCode,
+GUI ComponentId, MSI SHA-256 and GUI executable SHA-256. The detached Ed25519
+signature covers the exact manifest bytes. The local test public key is
+independent of the Core update trust set. Signed metadata must agree with the
+local receipt, expected MSI bytes and database before the lab accepts it.
+Production Desktop trust and the Update entry remain disabled.
+
+The default handoff helper only verifies. `BIMERON_MSI_HANDOFF_LAB_EXECUTION`
+adds explicitly gated execution and GUI acknowledgement to a local update
+test build. It requires a compiled receipt that authorizes lab execution,
+an unelevated interactive Windows session, exact old installation identity,
+and protected helper and MSI paths outside the Desktop installation trees.
+The helper holds the verified MSI read handle while waiting on the specific
+system msiexec client it launched. It checks installed package and image
+identity again before selecting the old or new GUI. Both GUI images must be
+lab builds that support the private, one-use inherited event acknowledgement
+after acquiring the single-instance lock and restoring the requested display
+mode. The running Desktop starts the helper only after verifying the external
+`BIMERON_MSI_HANDOFF_LAB_DIRECTIVE` and its sibling `.sig` with the pinned
+`BIMERON_MSI_HANDOFF_LAB_DIRECTIVE_KEY`. Both files live in a protected
+directory. The directive binds the architecture, old GUI digest, absolute
+helper path and helper digest. An inherited old-process handle and a private
+pipe bind the handoff to the running GUI and helper PIDs. The helper checks
+the user SID, session and installed image before asking Desktop to exit.
+Desktop captures its window or tray mode and releases its own connections.
+The helper waits for process exit before starting MSI with basic UI so
+the coordinator owns the restart. An isolated 0.4.1 target package can use
+`BIMERON_MSI_HANDOFF_LAB_VERSION=0.4.1`. Historical 0.4.0 fixtures retain their explicit 0.4.0 override. With
+`BIMERON_MSI_HANDOFF_LAB_ROLLBACK=ON`, that target schedules a failing
+deferred action after InstallFiles to exercise Windows Installer rollback.
+Keep these packages separate from supported release artifacts.
+Execution fixtures explicitly author a per-machine Wix package. This keeps
+the installed product and GUI component in the machine context that the
+helper verifies with Windows Installer APIs. Legacy per-user registration
+requires separate migration design and validation before production use.
+For a same-Core lab using a different known baseline, pass its reviewed
+executable digest in `BIMERON_MSI_HANDOFF_LAB_RETAINED_CORE_SHA256` and
+provide the exact matching `BIMERON_CORE_ROOT`. Configure refuses an absent
+or mismatched image. This changes only the lab installer's comparison pin.
+The protected running service must still match it at install time. An uncertain outcome requests recovery
+without selecting an image. A reboot result waits for manual revalidation.
+This path remains out of production packages and does not enable MSI hold.
+
+For production, use a separately serviced, signed native companion under an
+administrator-writable machine directory outside both Desktop and Core
+installation roots. Pin the trusted publisher and bind each allowed companion
+version, architecture and image digest in signed Desktop update metadata.
+Keep the companion and its runtime dependencies protected with no user-writable
+lookup paths. Stage the signed directive and package under the same trust
+boundary. Keep the old companion version available through terminal outcome,
+rollback and GUI acknowledgement, then retire it after reconciliation.
+Production trust, companion deployment and servicing, and active VPN update
+and rollback acceptance are prerequisites for exposing the update action.
+
+A Desktop MSI and any subsequent Core replacement have separate outcomes.
+After the GUI acknowledges its restart, the coordinator rechecks the live
+child process, owner session and image identity, both MSI registrations, and
+the pending-reboot state. Only a verified successful Desktop update is
+eligible for later Core replacement. A verified Desktop rollback restores
+the old GUI and ends the operation. Ambiguity enters recovery.
+
+A future Core replacement must use the existing authenticated in-app Core
+update flow from the relaunched Desktop. The offer requires a verified
+signed Core artifact, exact executable digest and a compatible trusted
+helper. Fresh service capability and session checks precede any hold.
+Keep hold disabled if any prerequisite fails. A Core rollback is a separate
+service transaction and needs independent active VPN evidence.
+
+Quiet admission of a running bundled or signed-compatible retained Core requires a running SCM process and a locked, hashed executable whose kernel file object matches the process image. The preflight rechecks SCM state, PID and process liveness before admission. Unavailable evidence defers installation.
+
+For quiet bundled admission a stopped service must still be stopped with PID zero after hashing. Transitional states defer. Before WiX runs, CPack verifies the final staged Core against the effective digest compiled into the preflight DLL, including a lab override.
 
 Windows diagnostics use the Windows SDK DNS and WMI libraries. The Desktop and its integration test embed the same versioned DNS catalogue as a Qt resource. The catalogue is part of the executable on all targets.

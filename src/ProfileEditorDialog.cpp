@@ -1,6 +1,10 @@
 #include "ProfileEditorDialog.h"
 #include "ProfileTextEdit.h"
 #include "RoutingCompatibility.h"
+#include "ProfileFlag.h"
+#include <QInputMethodEvent>
+#include <QMimeData>
+#include <QTextImageFormat>
 #include "HiDpiCheckBox.h"
 #include "FormRowVisibility.h"
 #include "HiDpiComboBox.h"
@@ -55,6 +59,7 @@
 #include <QSignalBlocker>
 #include <QSet>
 #include <QScrollArea>
+#include <QScreen>
 #include <QStandardItemModel>
 #include <QMenu>
 #ifdef Q_OS_WIN
@@ -73,6 +78,72 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVBoxLayout>
+
+class AllowedIpsSummary : public QWidget {
+public:
+    AllowedIpsSummary() {
+        auto *layout = new QHBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        label_ = new QLabel;
+        label_->setObjectName("allowedIpsList");
+        label_->setTextFormat(Qt::PlainText);
+        label_->setWordWrap(true);
+        label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(label_, 1);
+        button_ = new QPushButton(ProfileEditorDialog::tr("Show all"));
+        layout->addWidget(button_);
+        connect(button_, &QPushButton::clicked, this, [this] {
+            QDialog dialog(this);
+            dialog.setWindowTitle(QStringLiteral("AllowedIPs"));
+            auto *layout = new QVBoxLayout(&dialog);
+            auto *list = new QPlainTextEdit;
+            list->setReadOnly(true);
+            list->setLineWrapMode(QPlainTextEdit::NoWrap);
+            list->setPlainText(networks_.join('\n'));
+            layout->addWidget(list);
+            auto *close = new QPushButton(ProfileEditorDialog::tr("Close"));
+            layout->addWidget(close, 0, Qt::AlignRight);
+            connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+            dialog.resize(QSize(520, 420).boundedTo(screen()->availableGeometry().size() * 0.8));
+            dialog.exec();
+            button_->setFocus(Qt::OtherFocusReason);
+        });
+    }
+
+    void setNetworks(const QString &value) {
+        networks_ = value.split(',', Qt::SkipEmptyParts);
+        for (QString &network : networks_) network = network.trimmed();
+        networks_.removeAll(QString());
+        full_ = ProfileEditorDialog::tr("AllowedIPs: %1").arg(networks_.isEmpty()
+            ? ProfileEditorDialog::tr("not set") : networks_.join(", "));
+        refresh();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        refresh();
+    }
+    void changeEvent(QEvent *event) override {
+        QWidget::changeEvent(event);
+        if (event->type() == QEvent::FontChange) refresh();
+    }
+
+private:
+    void refresh() {
+        const QFontMetrics metrics(label_->font());
+        const auto bounds = metrics.boundingRect(QRect(0, 0, width(), 0), Qt::TextWordWrap, full_);
+        const bool compact = bounds.height() > metrics.height() + metrics.lineSpacing() || bounds.width() > width();
+        button_->setVisible(compact);
+        label_->setText(compact ? ProfileEditorDialog::tr("AllowedIPs networks: %1").arg(networks_.size()) : full_);
+    }
+
+    QLabel *label_;
+    QPushButton *button_;
+    QStringList networks_;
+    QString full_;
+};
 
 namespace {
 // Profile contents travel only through stdin/stdout, never process arguments or diagnostics.
@@ -160,10 +231,23 @@ bool hasDohFields(const QString &text) {
 
 class ConfigHighlighter final : public QSyntaxHighlighter {
 public:
-    explicit ConfigHighlighter(QTextDocument *document) : QSyntaxHighlighter(document) {}
+    explicit ConfigHighlighter(QTextDocument *document, bool json = false) : QSyntaxHighlighter(document), json_(json) {}
 protected:
     void highlightBlock(const QString &text) override {
         QTextCharFormat format;
+        if (json_) {
+            static const QRegularExpression tokens(R"json("(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)json");
+            auto matches = tokens.globalMatch(text);
+            while (matches.hasNext()) {
+                const auto match = matches.next();
+                auto end = match.capturedEnd();
+                while (end < text.size() && text[end].isSpace()) ++end;
+                format.setForeground(end < text.size() && text[end] == ':' ? QColor("#7c4dba")
+                    : match.captured().startsWith('"') ? QColor("#167246") : QColor("#1677ff"));
+                setFormat(match.capturedStart(), match.capturedLength(), format);
+            }
+            return;
+        }
         if (text.trimmed().startsWith('#') || text.trimmed().startsWith(';')) {
             format.setForeground(QColor("#8794a6"));
             setFormat(0, text.size(), format);
@@ -183,6 +267,8 @@ protected:
             setFormat(match.capturedEnd(0), text.size() - match.capturedEnd(0), format);
         }
     }
+private:
+    bool json_;
 };
 
 QString valueFor(const QString &text, const QString &section, const QString &key) {
@@ -321,6 +407,101 @@ QString vmessHostField(const QString &network) {
 }
 }
 
+ProfileNameEdit::ProfileNameEdit(QWidget *parent) : QTextEdit(parent) {
+    QLineEdit reference(parent);
+    setFixedHeight(reference.sizeHint().height());
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAcceptRichText(false);
+    setLineWrapMode(QTextEdit::NoWrap);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setTabChangesFocus(true);
+    document()->setDocumentMargin(3);
+}
+
+QString ProfileNameEdit::unicodeText(int start, int end) const {
+    const auto plain = document()->toRawText();
+    QString result;
+    QTextCursor cursor(document());
+    for (int i = start; i < end; ++i) {
+        if (plain[i] != QChar::ObjectReplacementCharacter) {
+            result += plain[i];
+            continue;
+        }
+        cursor.setPosition(i + 1);
+        const auto format = cursor.charFormat();
+        if (format.isImageFormat()) result += format.toImageFormat().name();
+    }
+    return result;
+}
+
+QString ProfileNameEdit::text() const {
+    return unicodeText(0, document()->characterCount() - 1);
+}
+
+void ProfileNameEdit::setText(const QString &text) {
+    setPlainText(text);
+    renderFlags();
+    document()->clearUndoRedoStacks();
+}
+
+QMimeData *ProfileNameEdit::createMimeDataFromSelection() const {
+    const auto cursor = textCursor();
+    auto *mime = new QMimeData;
+    mime->setText(unicodeText(cursor.selectionStart(), cursor.selectionEnd()));
+    return mime;
+}
+
+void ProfileNameEdit::insertFromMimeData(const QMimeData *source) {
+    if (!source->hasText()) return;
+    QString text = source->text();
+    text.replace(QRegularExpression(R"([\r\n\x{2028}\x{2029}]+)"), " ");
+    auto cursor = textCursor();
+    cursor.beginEditBlock();
+    cursor.insertText(text, QTextCharFormat{});
+    setTextCursor(cursor);
+    renderFlags();
+    cursor.endEditBlock();
+}
+
+void ProfileNameEdit::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        event->ignore();
+        return;
+    }
+    QTextEdit::keyPressEvent(event);
+    if (!event->text().isEmpty() && event->text().at(0).isHighSurrogate()) renderFlags();
+}
+
+void ProfileNameEdit::inputMethodEvent(QInputMethodEvent *event) {
+    QTextEdit::inputMethodEvent(event);
+    if (!event->commitString().isEmpty()) renderFlags();
+}
+
+void ProfileNameEdit::renderFlags() {
+    static const QRegularExpression flags(QStringLiteral(R"([\x{1F1E6}-\x{1F1FF}]{2}\x{FE0F}?)"));
+    const QString text = document()->toRawText();
+    auto matches = flags.globalMatch(text);
+    QTextCursor editor(document());
+    int removed = 0;
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        const auto flag = ProfileFlag::fromName(match.captured(), false);
+        if (flag.icon.isNull()) continue;
+        const QUrl resource(match.captured());
+        document()->addResource(QTextDocument::ImageResource, resource, flag.icon.pixmap(32, 22).toImage());
+        QTextImageFormat image;
+        image.setName(match.captured());
+        image.setWidth(16);
+        image.setHeight(11);
+        const int start = match.capturedStart() - removed;
+        editor.setPosition(start);
+        editor.setPosition(start + match.capturedLength(), QTextCursor::KeepAnchor);
+        editor.insertImage(image);
+        removed += match.capturedLength() - 1;
+    }
+}
+
 ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject &capabilities, QWidget *parent,
                                          std::function<bool(const QString &, CoreFailure *)> validateRaw,
                                          const QString &coreExecutable, const QString &profilePath, bool create,
@@ -335,7 +516,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
         && WireGuardCore::cliSupported(coreExecutable, nullptr, &keyOperations, &wgReservedSupported_);
     wireGuardCreatable_ = create && bridge;
     setWindowTitle(create ? tr("Create profile") : tr("Profile settings"));
-    resize(680, 520);
+    resize(680, wireGuard_ ? qBound(460, screen()->availableGeometry().height() - 80, 720) : 520);
     setMinimumSize(620, 460);
     auto *layout = new QVBoxLayout(this);
     tabs_ = new QTabWidget;
@@ -344,7 +525,8 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
 
     auto *general = new QWidget;
     auto *generalForm = new QFormLayout(general);
-    name_ = new QLineEdit;
+    generalForm->setFormAlignment(Qt::AlignTop);
+    name_ = new ProfileNameEdit;
     name_->setObjectName("profileName");
     keySource_ = new HiDpiComboBox(this);
     keySource_->setObjectName("keySource");
@@ -454,6 +636,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     prefix_ = new QLineEdit;
     prefix_->setObjectName("prefix");
     mode_ = new HiDpiComboBox;
+    mode_->setObjectName("profileMode");
     if (creating_ || capabilities.value("vpn").toBool()) mode_->addItem(tr("System VPN"), "vpn");
     if (creating_ || capabilities.value("proxy").toBool()) mode_->addItem(tr("Local SOCKS5"), "proxy");
     listen_ = new QLineEdit;
@@ -609,7 +792,6 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
         auto *nativeGeneralScroll = new QScrollArea;
         nativeGeneralScroll->setWidgetResizable(true);
         nativeGeneralScroll->setFrameShape(QFrame::NoFrame);
-        generalForm->setFormAlignment(Qt::AlignTop);
         nativeGeneralScroll->setWidget(general);
         general->setAutoFillBackground(false);
         nativeGeneralScroll->viewport()->setAutoFillBackground(false);
@@ -758,15 +940,15 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     allowedRow->addWidget(allowedIpsMode_);
     allowedRow->addStretch();
     allowedLayout->addLayout(allowedRow);
-    for (QLabel **label : {&allowedIpsHint_, &allowedIpsList_, &allowedIpsNote_}) {
+    for (QLabel **label : {&allowedIpsHint_, &allowedIpsNote_}) {
         *label = new QLabel;
         (*label)->setWordWrap(true);
         (*label)->setTextFormat(Qt::PlainText);
         allowedLayout->addWidget(*label);
     }
     allowedIpsHint_->setObjectName("allowedIpsHint");
-    allowedIpsList_->setObjectName("allowedIpsList");
-    allowedIpsList_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    allowedIpsList_ = new AllowedIpsSummary;
+    allowedLayout->insertWidget(2, allowedIpsList_);
     allowedIpsNote_->setObjectName("allowedIpsNote");
     allowedIpsGroup_->hide();
     routingLayout->addWidget(allowedIpsGroup_);
@@ -839,13 +1021,18 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     routingLayout->addWidget(rulesArea, 1);
     auto *firstMatch = new QLabel(tr("Rules run top to bottom; the first match wins. New local-network bypass rules are inserted first; imported rules keep their positions. Edited IP literals use /32 or /128."));
     firstMatch->setWordWrap(true);
+    auto *guidance = new QPushButton(tr("How rules are applied"));
+    guidance->setCheckable(true);
+    firstMatch->hide();
+    connect(guidance, &QPushButton::toggled, firstMatch, &QWidget::setVisible);
+    routingLayout->addWidget(guidance, 0, Qt::AlignLeft);
     routingLayout->addWidget(firstMatch);
     auto *limitations = new QPushButton(tr("Routing limitations"));
     connect(limitations, &QPushButton::clicked, this, [this] {
         QMessageBox::information(this, tr("Routing limitations"),
             tr("GeoSite VPN routing uses DNS metadata (TTL, shared IPs and caches); DoH/DoT and bare IPs may not match. SOCKS GeoIP uses known IPs only, without local DNS lookup. IPv6 disable remains dominant."));
     });
-    routingLayout->addWidget(limitations);
+
     routingStatus_ = new QLabel;
     routingStatus_->setObjectName("routingStatus");
     routingStatus_->setWordWrap(true);
@@ -867,7 +1054,10 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     manage->setObjectName("manageGeodata");
     manage->setObjectName("manageDatabases");
     connect(manage, &QPushButton::clicked, this, &ProfileEditorDialog::manageDatabases);
-    routingLayout->addWidget(manage);
+    auto *secondary = new QHBoxLayout;
+    secondary->addWidget(limitations);
+    secondary->addWidget(manage);
+    routingLayout->addLayout(secondary);
     add->setShortcut(QKeySequence("Alt+Insert"));
     remove->setShortcut(QKeySequence("Alt+Delete"));
     up->setShortcut(QKeySequence("Alt+Up"));
@@ -1601,7 +1791,7 @@ void ProfileEditorDialog::loadText(const QString &text) {
     rawOnly_ = !inspection.value("fields_error").toString().isEmpty();
     for (auto it = documentFields_.constBegin(); it != documentFields_.constEnd(); ++it)
         if (it.value().toString().contains('\n') || it.value().toString().contains('\r')) rawOnly_ = true;
-    name_->setText(fieldValue("Profile", "Name"));
+    setProfileDisplayName(fieldValue("Profile", "Name"));
     QString source = "SS", value = fieldValue("AccessKey", "SS");
     if (value.isEmpty()) { source = "SSConf"; value = fieldValue("AccessKey", "SSConf"); }
     if (value.isEmpty()) { source = "SOCKS5"; value = fieldValue("AccessKey", "SOCKS5"); }
@@ -1706,9 +1896,23 @@ void ProfileEditorDialog::loadText(const QString &text) {
     if (source == "ExplicitVLESS" && fieldValue("AccessKey", "Encryption") != "none")
         rawOnly_ = true;
     const QString configuredMode = fieldValue("Interface", "Mode");
-    const int modeIndex = mode_->findData(configuredMode);
-    if (!native_ && !configuredMode.isEmpty() && modeIndex < 0) hasUnknownSettings_ = true;
-    mode_->setCurrentIndex(qMax(0, modeIndex));
+    {
+        const QSignalBlocker blocker(mode_);
+        auto *model = qobject_cast<QStandardItemModel *>(mode_->model());
+        if (mode_->count() && !model->item(mode_->count() - 1)->isEnabled())
+            mode_->removeItem(mode_->count() - 1);
+        int modeIndex = mode_->findData(configuredMode);
+        if (!configuredMode.isEmpty() && modeIndex < 0) {
+            if (configuredMode == "vpn" || configuredMode == "proxy") {
+                modeIndex = mode_->count();
+                mode_->addItem(configuredMode == "vpn" ? tr("System VPN") : tr("Local SOCKS5"), configuredMode);
+                model->item(modeIndex)->setEnabled(false);
+            } else if (!native_) {
+                hasUnknownSettings_ = true;
+            }
+        }
+        mode_->setCurrentIndex(qMax(0, modeIndex));
+    }
     listen_->setText(fieldValue("Interface", "Listen").isEmpty() ? "127.0.0.1:1080" : fieldValue("Interface", "Listen"));
     interfaceName_->setText(fieldValue("Interface", "Name").isEmpty() ? "Bimeron" : fieldValue("Interface", "Name"));
     const int mtu = fieldValue("Interface", "MTU").toInt();
@@ -1921,8 +2125,9 @@ void ProfileEditorDialog::moveRule(int delta) {
 }
 
 QString ProfileEditorDialog::buildText() const {
+    const QString name = name_->text() == displayedName_ ? storedName_ : name_->text();
     if (native_) {
-        QString text = "[Profile]\nVersion = 1\nName = " + name_->text()
+        QString text = "[Profile]\nVersion = 1\nName = " + name
             + "\n\n[IKEv2]\nWindowsProfile = " + windowsProfile_->text()
             + "\nServerName = " + nativeServerName_->text();
         if (nativeKillSwitch_->isChecked() || !valueFor(loadedText_, "IKEv2", "KillSwitch").isEmpty())
@@ -2011,9 +2216,10 @@ QString ProfileEditorDialog::buildText() const {
         if (!sshKnownHosts_->text().isEmpty()) accessKey += "\nKnownHostsFile = " + sshKnownHosts_->text();
     }
     accessKey += "\n\n" + ProfileTextEdit::shadowBlock(shadowTls_->isChecked(), shadowName_->text(), shadowPassword_->text(), "\n");
-    QString text = "[Profile]\nVersion = 1\nName = " + name_->text()
+    const auto selectedMode = mode_->currentData().toString();
+    QString text = "[Profile]\nVersion = 1\nName = " + name
         + "\n\n[AccessKey]\n" + accessKey
-        + "\n\n[Interface]\nMode = " + mode_->currentData().toString()
+        + "\n\n[Interface]" + (selectedMode.isEmpty() ? QString() : "\nMode = " + selectedMode)
         + "\nName = " + interfaceName_->text()
         + "\nMTU = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "MTU") : QString::number(mtu_->value()))
         + "\nDNS = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "DNS") : dns_->text())
@@ -2256,6 +2462,25 @@ void ProfileEditorDialog::syncRaw() {
     }
     const QSignalBlocker blocker(raw_);
     raw_->setPlainText(text);
+}
+
+void ProfileEditorDialog::setProfileDisplayName(const QString &name) {
+    storedName_ = name;
+    displayedName_ = name;
+    const auto display = ProfileFlag::fromName(name);
+    if (display.encoded) {
+        displayedName_.replace(display.offset, display.length, display.emoji);
+        displayedName_.replace("%20", " ");
+    }
+    name_->setText(displayedName_);
+}
+
+void ProfileEditorDialog::highlightJson(QTextDocument *document) {
+    new ConfigHighlighter(document, true);
+}
+
+QString ProfileEditorDialog::savedConfigText() const {
+    return ProfileTextEdit::formatSections(configText());
 }
 
 QString ProfileEditorDialog::configText() const {
@@ -3845,7 +4070,7 @@ void ProfileEditorDialog::refreshWireGuard() {
     allowedIpsHint_->setText(allowedIpsMode_->currentData(Qt::ToolTipRole).toString());
     const QString allowed = wgRawDirty_ || wgRawOnly_ ? wgInspection_.value("fields").toObject().value("Peer/AllowedIPs").toString()
                                                       : wgForm_->values().value("Peer/AllowedIPs");
-    allowedIpsList_->setText(tr("AllowedIPs: %1").arg(allowed.isEmpty() ? tr("not set") : allowed));
+    allowedIpsList_->setNetworks(allowed);
     // Never ask Core from a refresh: a stalled bridge would block the GUI again.
     const QJsonObject inspection = wgRawDirty_ || wgRawOnly_ || wgCacheKey_.isEmpty() || !wgCacheError_.isEmpty()
         ? wgInspection_ : wgCacheInspection_;

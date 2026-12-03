@@ -64,6 +64,23 @@ private:
     void restartApplication(bool development = false);
     void updateDevelopment();
     void refreshProfiles();
+    bool importSubscription(const QString &location, bool remote, QString name = {}, QByteArray text = {},
+                            QString *feedback = nullptr);
+    bool createXrayProfile(QWidget *parent);
+    void refreshSubscription(int index);
+    bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
+    void openSubscription(int index);
+    void closeSubscription();
+    void rebuildSubscriptionRows();
+    void updateProfileActions();
+    int selectedSubscription() const;
+    bool xrayConnectionSupported() const;
+    bool xrayValidationSupported() const;
+    bool xraySourceSyntaxSupported() const;
+    QJsonArray coreSubscriptionEntries(const QByteArray &payload, int entries) const;
+    bool validateSubscription(Subscription &source, QString &error) const;
+    QByteArray coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const;
+    void startSubscription(int index);
     void populateAutoConnectSelector();
     void chooseAutoConnect(int index);
     ProfileConnectionInfo profileInfo(int row) const;
@@ -110,7 +127,7 @@ private:
     void updateConnectionButton();
     void initTray();
     void rebuildTrayMenu();
-    bool startProfile(int row);
+    bool startProfile(int row, QJsonObject resume = {});
     // Explains why a profile cannot use its country/site rules now; empty when it can.
     QString geoDataBlocker(int row) const;
     // Validates path, ignoring rules of kinds whose shared database is unavailable.
@@ -137,12 +154,19 @@ private:
     void handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response);
     void connectionFailure(const QString &command, CoreClient::Failure reason, const QString &message);
     void completeSynchronization();
+    void refreshCoreAfterUpdate();
     void probeValidationCli();
+    void probeXrayCapabilities();
     void updateCoreIdentity();
     void requestShutdown();
     void saveDiagnostics();
     bool runServiceCommand(const QStringList &arguments, const QString &description, bool startup = false);
+    enum class CoreUpdateGate { Allowed, Busy, Unsupported };
+    CoreUpdateGate coreUpdateGate();
     bool coreUpdatePrerequisite();
+    void checkCoreUpdate();
+    void offerCoreUpdate();
+    QString withStagedCoreUpdate(const QString &message) const;
     void pollServiceCommand();
     void finishServiceCommand(int exitCode, const QString &details = {});
     void refreshServiceStatus();
@@ -231,7 +255,6 @@ private:
     QPushButton *interruptedRecoveryButton_ = nullptr;
     qint64 nextServiceInspection_ = 0;
     qint64 serviceTransitionSince_ = -1;
-    void refreshCoreAfterUpdate();
     void reportCoreUpdateResult(const QString &message);
     void recoverNetwork();
     void applyStartupSetting(bool enabled);
@@ -250,7 +273,15 @@ private:
     QList<Profile> profiles_;
     CoreClient core_;
     CoreUpdater updater_{this};
+    QList<Subscription> subscriptions_;
+    int openSubscription_ = -1;
+    int subscriptionReturnScroll_ = 0;
+    bool subscriptionBusy_ = false;
     QListWidget *profileList_ = nullptr;
+    QListWidget *subscriptionList_ = nullptr;
+    QLabel *subscriptionHeader_ = nullptr;
+    QStackedWidget *profileLists_ = nullptr;
+    QStackedWidget *profileActions_ = nullptr;
     QLabel *connectionLabel_ = nullptr;
     QLabel *reconnectDetailLabel_ = nullptr;
     QLabel *networkHintLabel_ = nullptr;
@@ -280,9 +311,12 @@ private:
     QComboBox *autoConnectProfile_ = nullptr;
     QLabel *autoConnectHint_ = nullptr;
     QPushButton *connectButton_ = nullptr;
+    QPushButton *subscriptionConnectButton_ = nullptr;
     QPushButton *removeProfileButton_ = nullptr;
     QToolButton *profileGear_ = nullptr;
-    int gearRow_ = -1;
+    QToolButton *sourceRefresh_ = nullptr;
+    QToolButton *sourceOpen_ = nullptr;
+    QPushButton *openListButton_ = nullptr;
     QTextEdit *log_ = nullptr;
     QSystemTrayIcon *tray_ = nullptr;
     QMenu *trayMenu_ = nullptr;
@@ -314,6 +348,9 @@ private:
     class GeoDataUpdater *geoDataUpdater_ = nullptr;
     bool automaticStart_ = false;
     QString instance_;
+    QJsonObject updateResidual_;
+    QJsonObject startReadyResume_;
+    QString attemptedResumeProfile_;
     int statsAttempt_ = 0;
     VpnDiagnostics diagnostics_;
     QString diagnosticCommand_;
@@ -360,6 +397,9 @@ private:
     QString startReadyPath_;
     QByteArray startWireGuardData_;
     bool daemonSessionGuards_ = false;
+    bool startReadyXray_ = false;
+    QString xrayCliExecutable_;
+    bool xrayCliSourceSyntax_ = false;
     QMap<QString, QString> startSharedPaths_;
     bool startUsesGeoData_ = false;
     quint64 connectionGeneration_ = 0;
@@ -381,6 +421,7 @@ private:
     bool coreUpdateCheckStarted_ = false;
     bool coreUpdateCommand_ = false;
     bool coreUpdateAwaitingResult_ = false;
+    bool coreUpdatePrompting_ = false;
     quintptr serviceCommandProcess_ = 0;
     QProcess *linuxServiceProcess_ = nullptr;
     QString serviceCommandDescription_;

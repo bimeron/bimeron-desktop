@@ -1,9 +1,14 @@
+#include <algorithm>
+#include "XraySubscription.h"
+#include "ProfileFlag.h"
 #include <QCryptographicHash>
 #include "DiagnosticDns.h"
 #include "RepairBootstrap.h"
 #include <QDesktopServices>
 #include "MainWindow.h"
 #include "CoreUpdatePrompt.h"
+#include "CoreUpdateResume.h"
+#include "CoreUpdateStaging.h"
 #include "ElevationOwner.h"
 #include "WindowsTheme.h"
 #include "HiDpiCheckBox.h"
@@ -41,6 +46,13 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QHelpEvent>
+#include <QSslCertificate>
+#include <QSslConfiguration>
+#include <QScopedValueRollback>
+#include <QScrollBar>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
@@ -157,32 +169,73 @@ bool startUnelevated(const QStringList &arguments) {
     return started;
 }
 #endif
+constexpr int SubscriptionRole = Qt::UserRole + 2;
+constexpr int ProfileFlagRole = Qt::UserRole + 3;
+constexpr int SelectedProfileFlagRole = Qt::UserRole + 4;
+
+void setProfileRowText(QListWidgetItem *item, const QString &name, const QString &detail, bool configName = false) {
+    const auto flag = ProfileFlag::fromName(name, true, configName);
+    item->setText(flag.name + '\n' + detail);
+    item->setData(ProfileFlagRole, flag.icon);
+}
+
+
+QPoint profileActionPosition(const QRect &row, const QToolButton *button) {
+    return {row.right() - button->width() - 14, row.center().y() - button->height() / 2};
+}
+
 class ProfileRowDelegate final : public QStyledItemDelegate {
 public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    explicit ProfileRowDelegate(QListWidget *list, QList<QToolButton *> actions = {})
+        : QStyledItemDelegate(list), actions_(std::move(actions)) {}
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
-        if (!index.data(Qt::UserRole + 1).toBool()) {
+        const bool unknown = index.data(Qt::UserRole + 1).toBool();
+        const auto flag = index.data(ProfileFlagRole).value<QIcon>();
+        const auto selectedFlag = index.data(SelectedProfileFlagRole).value<QIcon>();
+        int right = option.rect.right();
+        for (const auto *action : actions_) {
+            if (action->isVisible() && action->geometry().intersects(option.rect))
+                right = qMin(right, action->geometry().left() - 7);
+        }
+        if (right == option.rect.right() && !unknown && flag.isNull() && selectedFlag.isNull()) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
         QStyleOptionViewItem row = option;
         initStyleOption(&row, index);
         // initStyleOption converts newlines to Unicode line separators.
-        const QString name = index.data(Qt::DisplayRole).toString().section('\n', 0, 0);
+        const QString text = index.data(Qt::DisplayRole).toString();
+        const QString name = text.section('\n', 0, 0);
+        const QString detail = text.section('\n', 1, 1);
         const QWidget *widget = row.widget;
         const QStyle *style = widget ? widget->style() : QApplication::style();
-        const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        textRect.setRight(qMin(textRect.right(), right));
         row.text.clear();
         style->drawControl(QStyle::CE_ItemViewItem, &row, painter, widget);
+        if (textRect.isEmpty()) return;
         painter->save();
-        painter->setClipRect(row.rect);
+        painter->setClipRect(textRect, Qt::IntersectClip);
         painter->setFont(row.font);
         painter->setPen(row.palette.color(QPalette::Text));
-        painter->drawText(textRect.adjusted(0, 2, 0, -textRect.height() / 2), Qt::AlignVCenter, name);
-        painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
-        painter->drawText(textRect.adjusted(0, textRect.height() / 2, 0, -2), Qt::AlignVCenter, QObject::tr("Unknown protocol"));
+        const QFontMetrics metrics(row.font);
+        const auto drawLine = [&](QRect rect, const QString &label, const QIcon &icon) {
+            if (!icon.isNull()) {
+                icon.paint(painter, QRect(rect.left(), rect.center().y() - 5, 16, 11));
+                rect.adjust(20, 0, 0, 0);
+            }
+            if (rect.width() > 0)
+                painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
+        };
+        drawLine(textRect.adjusted(0, 2, 0, -textRect.height() / 2), name, flag);
+        if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
+        drawLine(textRect.adjusted(0, textRect.height() / 2, 0, -2),
+            unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
         painter->restore();
     }
+
+private:
+    const QList<QToolButton *> actions_;
 };
 
 QString themedStyle(QString style) {
@@ -209,6 +262,53 @@ QString themedStyle(QString style) {
         style.replace(QString::fromLatin1(light), QString::fromLatin1(dark));
     return style;
 }
+QToolButton *profileActionButton(QWidget *parent, const QString &icon, const QString &label) {
+    auto *button = new QToolButton(parent);
+    button->setIcon(QIcon(icon));
+    button->setIconSize(QSize(14, 14));
+    button->setToolTip(label);
+    button->setAccessibleName(label);
+    button->setFixedSize(30, 30);
+    button->setStyleSheet(themedStyle("QToolButton { border: 1px solid #c7d5e5; border-radius: 6px; background: white; } QToolButton:hover { background: #edf5ff; border-color: #77aef4; } QToolButton:pressed { background: #dcecff; border-color: #1677ff; }"));
+    return button;
+}
+
+class ConnectionButtonContainer final : public QWidget {
+public:
+    explicit ConnectionButtonContainer(QPushButton *button) {
+        setSizePolicy(button->sizePolicy());
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(button);
+        setMouseTracking(true);
+    }
+
+protected:
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (!toolTip().isEmpty())
+            QToolTip::showText(event->globalPosition().toPoint(), toolTip(), this, rect());
+        QWidget::mouseMoveEvent(event);
+    }
+
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ToolTip && !toolTip().isEmpty()) {
+            const auto *help = static_cast<QHelpEvent *>(event);
+            QToolTip::showText(help->globalPos(), toolTip(), this, rect());
+            return true;
+        }
+        return QWidget::event(event);
+    }
+};
+
+QProgressBar *managedProgressBar() {
+    auto *bar = new QProgressBar;
+    bar->setRange(0, 0);
+    bar->setTextVisible(false);
+    bar->setFixedHeight(6);
+    bar->setStyleSheet(themedStyle("QProgressBar { border: none; border-radius: 3px; background: #edf1f5; } QProgressBar::chunk { background: #1677ff; border-radius: 3px; }"));
+    return bar;
+}
+
 class ConnectionButton final : public QPushButton {
 public:
     using QPushButton::QPushButton;
@@ -266,7 +366,30 @@ protected:
     }
 };
 
-#ifdef Q_OS_WIN
+class SubscriptionHeader final : public QLabel {
+public:
+    SubscriptionHeader() {
+        setObjectName("subscriptionHeader");
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setAttribute(Qt::WA_StyledBackground);
+        setStyleSheet(themedStyle(
+            "QLabel { font-weight: 600; color: #152238; background: #edf5ff; "
+            "border-bottom: 1px solid #dce5ef; border-top-left-radius: 6px; border-top-right-radius: 6px; }"));
+    }
+
+    QSize sizeHint() const override { return {0, fontMetrics().height() + 12}; }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setPen(palette().color(QPalette::WindowText));
+        const auto area = rect().adjusted(12, 0, -12, -1);
+        painter.drawText(area, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+            fontMetrics().elidedText(text(), Qt::ElideRight, area.width()));
+    }
+};
+
 class ProfileListOutline final : public QWidget {
 public:
     ProfileListOutline(QWidget *parent, QListWidget *list) : QWidget(parent), list_(list) {
@@ -315,9 +438,11 @@ private:
 
 class ProfileListFrame final : public QWidget {
 public:
-    explicit ProfileListFrame(QListWidget *list) : list_(list) {
+    explicit ProfileListFrame(QListWidget *list, QWidget *header = nullptr) : list_(list) {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(1, 1, 1, 1);
+        layout->setSpacing(0);
+        if (header) layout->addWidget(header);
         layout->addWidget(list_);
         outline_ = new ProfileListOutline(this, list_);
         list_->installEventFilter(this);
@@ -341,7 +466,6 @@ private:
     QListWidget *list_;
     ProfileListOutline *outline_;
 };
-#endif
 
 QString coreExecutablePath() {
 #ifdef Q_OS_WIN
@@ -400,7 +524,10 @@ MainWindow::~MainWindow() {
     }
 }
 
-MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
+MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
+    store_(QCoreApplication::arguments().contains("--visual-check")
+               ? qEnvironmentVariable("BIMERON_VISUAL_CHECK_PROFILE_ROOT") : QString()),
+    core_(this) {
     developerMode_ = QCoreApplication::arguments().contains("--development")
         && QCoreApplication::arguments().contains("--restart")
         && !QCoreApplication::arguments().contains("--autostart");
@@ -488,7 +615,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
         QPushButton#connectButton[mode="disconnect"] { color: #1677ff; background: white; border: 1px solid #1677ff; }
         QPushButton#connectButton[mode="disconnect"]:hover { background: #edf5ff; border-color: #0e6fe9; }
         QPushButton#connectButton[mode="disconnect"]:pressed { background: #dcecff; border-color: #0c5fc8; }
-        QPushButton#connectButton:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
+        QPushButton#connectButton:disabled, QPushButton#subscriptionConnectButton:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
         QFrame#settingsCard { background: white; border: 1px solid #dce5ef; border-radius: 9px; }
         QLabel#sectionTitle { color: #26364a; font-size: 13px; font-weight: 700; }
         QLabel#sectionHint { color: #718096; }
@@ -496,15 +623,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
         QLabel#fieldValue { min-height: 27px; padding: 0 8px; color: #526174; background: #f7f9fc; border: 1px solid #dce5ef; border-radius: 6px; }
         QPushButton#dangerButton { color: #b42318; }
         QPushButton#dangerButton:hover { color: #912018; background: #fff5f4; border-color: #e5a29c; }
-        QLineEdit, QComboBox, QSpinBox { min-height: 27px; background: white; border: 1px solid #ccd8e5; border-radius: 6px; }
+        QLineEdit, QTextEdit#profileName, QComboBox, QSpinBox { min-height: 27px; background: white; border: 1px solid #ccd8e5; border-radius: 6px; }
         QLineEdit { padding: 0 8px; }
         QComboBox, QSpinBox { padding: 0 30px 0 8px; }
         QComboBox[popupOpen="true"] { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-        QLineEdit:hover, QComboBox:hover, QSpinBox:hover { border-color: #77aef4; }
-        QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #1677ff; }
-        QLineEdit[coreProblem="true"], QComboBox[coreProblem="true"], QSpinBox[coreProblem="true"], QPlainTextEdit[coreProblem="true"] { border: 1px solid #d13438; }
+        QLineEdit:hover, QTextEdit#profileName:hover, QComboBox:hover, QSpinBox:hover { border-color: #77aef4; }
+        QLineEdit:focus, QTextEdit#profileName:focus, QComboBox:focus, QSpinBox:focus { border-color: #1677ff; }
+        QLineEdit[coreProblem="true"], QTextEdit#profileName[coreProblem="true"], QComboBox[coreProblem="true"], QSpinBox[coreProblem="true"], QPlainTextEdit[coreProblem="true"] { border: 1px solid #d13438; }
         QCheckBox[coreProblem="true"] { color: #b42318; }
-        QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
+        QLineEdit:disabled, QTextEdit#profileName:disabled, QComboBox:disabled, QSpinBox:disabled { color: #95a2b2; background: #edf1f5; border-color: #d6dee7; }
         QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 26px; border: 0; }
         QComboBox::down-arrow { image: url(:/icons/chevron-down.xpm); width: 9px; height: 5px; }
         QComboBox QAbstractItemView { padding: 0; background: white; border: 1px solid #ccd8e5; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; outline: 0; selection-color: #1267d6; selection-background-color: #edf5ff; }
@@ -614,6 +741,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
             }
         }
     });
+    QString subscriptionError;
+    subscriptions_ = store_.loadSubscriptions(&subscriptionError);
+    if (!subscriptionError.isEmpty()) appendLog(subscriptionError);
     refreshProfiles();
     geoDataUpdater_ = new GeoDataUpdater([this] { return validationExecutable_; }, [this] { return profiles_; }, this);
     connect(geoDataUpdater_, &GeoDataUpdater::updated, this, [this] { offerGeoDataReconnect(); });
@@ -770,7 +900,6 @@ QWidget *MainWindow::profilesPage() {
     layout->addWidget(sessionStatsLabel_);
 #endif
     profileList_ = new QListWidget;
-    profileList_->setItemDelegate(new ProfileRowDelegate(profileList_));
 #ifdef Q_OS_WIN
     profileList_->setStyleSheet(QStringLiteral("QListWidget { padding: 1px; border: 0; border-radius: 0; }"));
 #else
@@ -780,59 +909,39 @@ QWidget *MainWindow::profilesPage() {
     profileList_->setIconSize(QSize(26, 26));
     profileList_->installEventFilter(this);
     profileList_->viewport()->installEventFilter(this);
-    profileGear_ = new QToolButton(profileList_->viewport());
-    profileGear_->setIcon(QIcon(QStringLiteral(":/icons/edit.xpm")));
-    profileGear_->setIconSize(QSize(14, 14));
-    profileGear_->setToolTip(tr("Edit profile"));
-    profileGear_->setFixedSize(30, 30);
-    profileGear_->setStyleSheet(themedStyle("QToolButton { border: 1px solid #c7d5e5; border-radius: 6px; background: white; } QToolButton:hover { background: #edf5ff; border-color: #77aef4; } QToolButton:pressed { background: #dcecff; border-color: #1677ff; }"));
-    profileGear_->hide();
-    connect(profileGear_, &QToolButton::clicked, this, [this] {
-        const int row = gearRow_;
-        profileGear_->hide();
-        gearRow_ = -1;
-        editProfile(row);
-    });
-    connect(profileList_, &QListWidget::currentRowChanged, this, [this](int row) {
+    profileGear_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/edit.xpm"), tr("Edit profile"));
+    sourceRefresh_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/refresh.xpm"), tr("Refresh"));
+    sourceOpen_ = profileActionButton(profileList_->viewport(), QStringLiteral(":/icons/open-list.xpm"), tr("Open list"));
+    for (auto *action : {profileGear_, sourceRefresh_, sourceOpen_}) action->hide();
+    profileList_->setItemDelegate(new ProfileRowDelegate(profileList_, {profileGear_, sourceRefresh_, sourceOpen_}));
+    connect(profileGear_, &QToolButton::clicked, this, [this] { editProfile(profileList_->currentRow()); });
+    connect(sourceRefresh_, &QToolButton::clicked, this, [this] { refreshSubscription(selectedSubscription()); });
+    connect(sourceOpen_, &QToolButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
+    connect(qApp, &QApplication::focusChanged, profileList_, [this] { updateProfileActions(); });
+    connect(profileList_->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::updateProfileActions);
+    connect(profileList_, &QListWidget::currentRowChanged, this, [this] {
         nativeActions_.select({}, {}, {});
-        QTimer::singleShot(0, this, [this, row] {
-            if (row < 0 || row != profileList_->currentRow() || !profileList_->hasFocus()
-                || !profileList_->item(row)->isSelected()) return;
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        });
+        updateProfileActions();
     });
     connect(profileList_, &QListWidget::itemSelectionChanged, this, [this] {
-        if (removeProfileButton_)
-            removeProfileButton_->setEnabled(!profileList_->selectedItems().isEmpty());
-        if (profileList_->selectedItems().isEmpty()) {
-            profileGear_->hide();
-            gearRow_ = -1;
-        } else if (profileList_->hasFocus()) {
-            const int row = profileList_->currentRow();
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        }
+        updateProfileActions();
         updateConnectionButton();
     });
     connect(profileList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
         profileList_->setCurrentItem(item);
         toggleConnection();
     });
-    auto *activateProfile = new QShortcut(QKeySequence(Qt::Key_Return), profileList_);
-    activateProfile->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(activateProfile, &QShortcut::activated, this, &MainWindow::toggleConnection);
-    auto *activateProfileNumpad = new QShortcut(QKeySequence(Qt::Key_Enter), profileList_);
-    activateProfileNumpad->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(activateProfileNumpad, &QShortcut::activated, this, &MainWindow::toggleConnection);
+    for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        auto *activateProfile = new QShortcut(QKeySequence(key), profileList_);
+        activateProfile->setContext(Qt::WidgetShortcut);
+        connect(activateProfile, &QShortcut::activated, this, &MainWindow::toggleConnection);
+    }
+    auto *refreshSource = new QShortcut(QKeySequence(Qt::Key_F5), profileList_);
+    refreshSource->setContext(Qt::WidgetShortcut);
+    connect(refreshSource, &QShortcut::activated, this, [this] {
+        if (const auto *item = profileList_->currentItem(); item && item->data(SubscriptionRole).isValid())
+            refreshSubscription(item->data(SubscriptionRole).toInt());
+    });
     auto *deleteProfile = new QShortcut(QKeySequence(Qt::Key_Delete), profileList_);
     deleteProfile->setContext(Qt::WidgetWithChildrenShortcut);
     connect(deleteProfile, &QShortcut::activated, this, &MainWindow::removeProfile);
@@ -841,12 +950,22 @@ QWidget *MainWindow::profilesPage() {
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, [this, delta] { moveProfile(delta); });
     }
+    subscriptionList_ = new QListWidget;
+    subscriptionList_->setItemDelegate(new ProfileRowDelegate(subscriptionList_));
+    subscriptionList_->setStyleSheet(QStringLiteral("QListWidget { padding: 1px; border: 0; border-radius: 0; }"));
+    subscriptionList_->setIconSize(profileList_->iconSize());
+    profileLists_ = new QStackedWidget;
 #ifdef Q_OS_WIN
-    layout->addWidget(new ProfileListFrame(profileList_), 1);
+    profileLists_->addWidget(new ProfileListFrame(profileList_));
 #else
-    layout->addWidget(profileList_, 1);
+    profileLists_->addWidget(profileList_);
 #endif
-    auto *buttons = new QHBoxLayout;
+    subscriptionHeader_ = new SubscriptionHeader;
+    profileLists_->addWidget(new ProfileListFrame(subscriptionList_, subscriptionHeader_));
+    layout->addWidget(profileLists_, 1);
+    auto *normalActions = new QWidget;
+    auto *buttons = new QHBoxLayout(normalActions);
+    buttons->setContentsMargins(0, 0, 0, 0);
     auto *add = new QPushButton(tr("+  Add profile"));
     auto *remove = new QPushButton(tr("Remove"));
     removeProfileButton_ = remove;
@@ -861,9 +980,56 @@ QWidget *MainWindow::profilesPage() {
     connect(connectButton_, &QPushButton::clicked, this, &MainWindow::toggleConnection);
     buttons->addWidget(add);
     buttons->addWidget(remove);
+    openListButton_ = new QPushButton(tr("Open list"));
+    openListButton_->hide();
+    connect(openListButton_, &QPushButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
+    buttons->addWidget(openListButton_);
     buttons->addStretch();
-    buttons->addWidget(connectButton_);
-    layout->addLayout(buttons);
+    buttons->addWidget(new ConnectionButtonContainer(connectButton_), 0, Qt::AlignVCenter);
+    auto *nestedActions = new QWidget;
+    auto *nestedButtons = new QHBoxLayout(nestedActions);
+    nestedButtons->setContentsMargins(0, 0, 0, 0);
+    auto *back = new QPushButton(tr("Back"));
+    auto *subscriptionConnect = new ConnectionButton(tr("Connect"));
+    subscriptionConnectButton_ = subscriptionConnect;
+    subscriptionConnect->setObjectName("subscriptionConnectButton");
+    subscriptionConnect->setProperty("mode", "connect");
+    subscriptionConnect->setToolTip(tr("This build lacks the Core interface required to connect Xray JSON profiles."));
+    subscriptionConnect->setEnabled(false);
+    connect(subscriptionConnect, &QPushButton::clicked, this, &MainWindow::toggleConnection);
+    nestedButtons->addWidget(back);
+    nestedButtons->addStretch();
+    auto *subscriptionConnectContainer = new ConnectionButtonContainer(subscriptionConnect);
+    subscriptionConnectContainer->setToolTip(subscriptionConnect->toolTip());
+    subscriptionConnect->setAttribute(Qt::WA_TransparentForMouseEvents);
+    nestedButtons->addWidget(subscriptionConnectContainer, 0, Qt::AlignVCenter);
+    profileActions_ = new QStackedWidget;
+    profileActions_->addWidget(normalActions);
+    profileActions_->addWidget(nestedActions);
+    layout->addWidget(profileActions_);
+    connect(back, &QPushButton::clicked, this, &MainWindow::closeSubscription);
+    auto *backShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), subscriptionList_);
+    backShortcut->setContext(Qt::WidgetShortcut);
+    connect(backShortcut, &QShortcut::activated, this, &MainWindow::closeSubscription);
+    const auto rememberSubscriptionEntry = [this](QListWidgetItem *item) {
+        if (openSubscription_ < 0 || !item || !item->isSelected()) return;
+        const int row = subscriptionList_->row(item);
+        if (!subscriptions_[openSubscription_].diagnostics.value(row).isEmpty()) return;
+        const int previous = subscriptions_[openSubscription_].selected;
+        if (row == previous) return;
+        auto sources = subscriptions_;
+        sources[openSubscription_].selected = row;
+        if (!saveSubscriptions(std::move(sources))) {
+            const QSignalBlocker blocker(subscriptionList_);
+            subscriptionList_->setCurrentRow(previous, QItemSelectionModel::ClearAndSelect);
+        }
+        updateConnectionButton();
+    };
+    connect(subscriptionList_, &QListWidget::itemClicked, this, rememberSubscriptionEntry);
+    connect(subscriptionList_, &QListWidget::itemSelectionChanged, this, [this, rememberSubscriptionEntry] {
+        const auto selection = subscriptionList_->selectedItems();
+        if (!selection.isEmpty()) rememberSubscriptionEntry(selection.first());
+    });
     nativeStatusLabel_ = new QLabel;
     nativeStatusLabel_->setTextFormat(Qt::PlainText);
     nativeStatusLabel_->setWordWrap(true);
@@ -1112,12 +1278,8 @@ QWidget *MainWindow::settingsPage() {
     settingsAvailability_->setWordWrap(true);
     settingsAvailability_->setTextFormat(Qt::PlainText);
     service->addWidget(settingsAvailability_);
-    auto *repairProgress = new QProgressBar;
+    auto *repairProgress = managedProgressBar();
     repairProgress->setObjectName("repairProgress");
-    repairProgress->setRange(0, 0);
-    repairProgress->setTextVisible(false);
-    repairProgress->setFixedHeight(6);
-    repairProgress->setStyleSheet(themedStyle("QProgressBar { border: none; border-radius: 3px; background: #edf1f5; } QProgressBar::chunk { background: #1677ff; border-radius: 3px; }"));
     repairProgress->hide();
     service->addWidget(repairProgress);
     settingsRetry_ = new QPushButton(tr("Retry core check"));
@@ -1191,8 +1353,9 @@ QWidget *MainWindow::settingsPage() {
     connect(serviceStartButton_, &QPushButton::clicked, this, &MainWindow::requestServiceStart);
     connect(serviceStopButton_, &QPushButton::clicked, this, [this] { runServiceCommand({"service", "stop"}, tr("Stopping service")); });
     connect(serviceUpdateButton_, &QPushButton::clicked, this, [this] {
-        if (!coreUpdatePrerequisite()) return;
-        updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+        // A postponed update installs directly, without downloading it again.
+        if (updater_.hasStaged()) offerCoreUpdate();
+        else checkCoreUpdate();
     });
     connect(serviceUninstallButton_, &QPushButton::clicked, this, [this] {
         if (QMessageBox::warning(this, tr("Remove service"), tr("The service must be stopped before removal. Remove the installed service and its files?"),
@@ -1207,46 +1370,14 @@ QWidget *MainWindow::settingsPage() {
     coreUpdateLabel_->setWordWrap(true);
     managementLayout->addWidget(coreUpdateLabel_);
     connect(&updater_, &CoreUpdater::statusChanged, coreUpdateLabel_, &QLabel::setText);
-    connect(&updater_, &CoreUpdater::ready, this, [this](const QString &version, const QString &path, const QString &digest) {
-        if (!coreUpdatePrerequisite()) { updater_.discardStaged(); return; }
-        if (!helloReady_ || statusNeeded_ || !operation_.isEmpty() || state_ == "stopping" || cleanupBlocked_) {
-            updater_.discardStaged();
-            return;
-        }
-        const QString confirmedInstance = instance_;
-        const QString confirmedSession = sessionId_;
-        // A held failed run counts as active: the update stops it and the profile starts again.
-        const auto prompt = CoreUpdatePrompt::prompt(version, state_, reconnect_, activeProxyMode());
-        const bool sessionActive = prompt.reconnect;
-        if (QMessageBox::question(this, tr("Core update ready"), prompt.text,
-                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
-            updater_.discardStaged();
-            return;
-        }
-        if (!helloReady_ || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_
-            || instance_ != confirmedInstance || sessionId_ != confirmedSession) {
-            updater_.discardStaged();
-            return;
-        }
-        autoConnectAttempted_ = true;
-        reconnectProfileAfterUpdate_ = sessionActive ? activeProfileId_ : QString{};
-        expectedCoreVersionAfterUpdate_ = version;
-        updater_.setInstalling(true);
-        coreUpdateCommand_ = true;
-        const QStringList arguments = TrustedCore::updateArguments(path, version, digest);
-        if (arguments.isEmpty() || !runServiceCommand(arguments, tr("Updating service"))) {
-            coreUpdateCommand_ = false;
-            reconnectProfileAfterUpdate_.clear();
-            expectedCoreVersionAfterUpdate_.clear();
-            updater_.setInstalling(false);
-            updater_.discardStaged();
-            if (coreUpdateLabel_->text() != tr("Update the GUI package to enable safe core updates") &&
-                coreUpdateLabel_->text() != tr("Core updates require a protected system installation of the GUI package"))
-                coreUpdateLabel_->setText(tr("Core update canceled or could not start"));
-        }
+    connect(&updater_, &CoreUpdater::ready, this, &MainWindow::offerCoreUpdate);
+    connect(&updater_, &CoreUpdater::stagedChanged, this, [this] {
+        serviceUpdateButton_->setText(updater_.hasStaged() ? tr("Install Core %1").arg(updater_.stagedVersion())
+                                                           : tr("Check for core update"));
     });
     QSettings().remove("app/coreBetaUpdates");
     betaUpdatesCheck_ = new HiDpiCheckBox(tr("Include beta core updates"));
+    connect(betaUpdatesCheck_, &QCheckBox::toggled, this, [this](bool on) { updater_.applyBetaSetting(on); });
     managementLayout->addWidget(betaUpdatesCheck_);
     coreUpdateLabel_->hide();
     betaUpdatesCheck_->hide();
@@ -1615,6 +1746,7 @@ void MainWindow::refreshProfiles() {
         if (info.protocol.endsWith(QStringLiteral("⟳"))) item->setToolTip(tr("Dynamic profile"));
         item->setSizeHint(QSize(0, 50));
     }
+    rebuildSubscriptionRows();
     if (trayMenu_) rebuildTrayMenu();
     populateAutoConnectSelector();
     updateProfileAppearance();
@@ -1697,23 +1829,14 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     }
     if (profileList_ && watched == profileList_) {
         if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Right) {
-            editProfile(profileList_->currentRow());
+            const auto *item = profileList_->currentItem();
+            if (item && item->data(SubscriptionRole).isValid()) openSubscription(item->data(SubscriptionRole).toInt());
+            else editProfile(profileList_->currentRow());
             return true;
         }
-        if (event->type() == QEvent::FocusIn && profileList_->currentRow() >= 0
-            && profileList_->currentItem()->isSelected()) {
-            const int row = profileList_->currentRow();
-            const QRect rect = profileList_->visualItemRect(profileList_->item(row));
-            gearRow_ = row;
-            profileGear_->move(rect.right() - profileGear_->width() - 14,
-                               rect.center().y() - profileGear_->height() / 2);
-            profileGear_->show();
-            profileGear_->raise();
-        } else if (event->type() == QEvent::FocusOut) {
-            profileGear_->hide();
-            gearRow_ = -1;
-        }
     }
+    if (profileList_ && watched == profileList_->viewport() && event->type() == QEvent::Resize)
+        QTimer::singleShot(0, this, &MainWindow::updateProfileActions);
     return QMainWindow::eventFilter(watched, event);
 }
 
@@ -1787,7 +1910,7 @@ void MainWindow::editProfile(int row) {
     dialog.setDeveloperMode(developerMode_);
     while (dialog.exec() == QDialog::Accepted) {
         QString error;
-        const QString draft = dialog.configText();
+        const QString draft = dialog.savedConfigText();
         const QByteArray keyData = wireGuard ? dialog.wireGuardText().toUtf8() : QByteArray();
         const bool keyChanged = wireGuard && keyData != wireGuardData;
         CoreFailure failure;
@@ -1842,13 +1965,372 @@ void MainWindow::editProfile(int row) {
     }
 }
 
+namespace {
+QByteArray readSubscription(QWidget *parent, const QString &location, bool remote, QString *error) {
+    if (!remote) {
+        const auto bytes = XraySubscription::readSourceFile(location);
+        if (!bytes.isEmpty()) return bytes;
+        *error = QObject::tr("Could not read an Xray JSON object or nonempty array from the file (limit: 4 MiB).");
+        return {};
+    }
+
+    const QUrl url(location, QUrl::StrictMode);
+    if (!XraySubscription::validUrl(url)) {
+        *error = QObject::tr("Enter an HTTPS URL without embedded credentials or a fragment.");
+        return {};
+    }
+    QNetworkAccessManager network;
+    QNetworkRequest request(url);
+    if (url.host() == "localhost" && QCoreApplication::arguments().contains("--visual-check")) {
+        const QString fixtureCa = qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA");
+        if (!fixtureCa.isEmpty()) {
+            auto tls = request.sslConfiguration();
+            tls.addCaCertificates(QSslCertificate::fromPath(fixtureCa));
+            request.setSslConfiguration(tls);
+        }
+    }
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setRawHeader("Accept", "application/json");
+    auto *reply = network.get(request);
+    reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
+    QDialog progress(parent);
+    progress.setWindowTitle(QObject::tr("Downloading subscription…"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumWidth(400);
+    auto *layout = new QVBoxLayout(&progress);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+    auto *bar = managedProgressBar();
+    bar->setObjectName("subscriptionDownloadProgress");
+    bar->setAccessibleName(QObject::tr("Downloading subscription…"));
+    layout->addWidget(bar);
+    layout->addStretch();
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &progress, &QDialog::reject);
+    QObject::connect(reply, &QNetworkReply::downloadProgress, &progress, [bar](qint64 received, qint64 total) {
+        if (total <= 0) return;
+        bar->setRange(0, 1000);
+        bar->setValue(qRound(1000.0 * received / total));
+    });
+    QByteArray data;
+    bool tooLarge = false;
+    bool timedOut = false;
+    const auto read = [&] {
+        data += reply->read(XraySubscription::MaxBytes + 1 - data.size());
+        if (data.size() > XraySubscription::MaxBytes) {
+            tooLarge = true;
+            reply->abort();
+        }
+    };
+    progress.resize(440, progress.sizeHint().height());
+    QObject::connect(reply, &QNetworkReply::readyRead, &progress, read);
+    QObject::connect(reply, &QNetworkReply::finished, &progress, [&] {
+        if (!tooLarge && reply->error() == QNetworkReply::NoError) read();
+        progress.accept();
+    });
+    QTimer::singleShot(20000, Qt::PreciseTimer, &progress, [&] {
+        timedOut = true;
+        reply->abort();
+    });
+    if (progress.exec() != QDialog::Accepted) {
+        if (!reply->isFinished()) reply->abort();
+        return {};
+    }
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (tooLarge) *error = QObject::tr("Subscription exceeds 4 MiB.");
+    else if (timedOut) *error = QObject::tr("Subscription download timed out.");
+    else if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
+        *error = QObject::tr("Could not download the subscription over HTTPS.");
+    else if (!data.isEmpty()) return data;
+    else *error = QObject::tr("The response must contain an Xray JSON object or nonempty array.");
+    return {};
+}
+}
+
+namespace {
+void configureXrayCommand(QProcess *process, const QByteArray &payload, qsizetype maxOutput) {
+    QObject::connect(process, &QProcess::started, process, [process, payload] {
+        if (process->write(payload) != payload.size()) process->kill();
+        process->closeWriteChannel();
+    });
+    QObject::connect(process, &QProcess::readyReadStandardError, process, [process] { process->readAllStandardError(); });
+    QObject::connect(process, &QProcess::readyReadStandardOutput, process, [process, maxOutput] {
+        if (process->bytesAvailable() > maxOutput) process->kill();
+    });
+}
+}
+
+QByteArray MainWindow::coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const {
+    QProcess process;
+    configureXrayCommand(&process, input, maxOutput);
+    process.start(validationExecutable_, {"subscription", command});
+    if (!process.waitForFinished(5000)) {
+        process.kill();
+        process.waitForFinished(1000);
+        return {};
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
+        || process.bytesAvailable() > maxOutput) return {};
+    return process.readAllStandardOutput();
+}
+
+QJsonArray MainWindow::coreSubscriptionEntries(const QByteArray &payload, int entries) const {
+    if (!xrayValidationSupported()) return {};
+    const auto input = xraySourceSyntaxSupported() ? payload : XraySubscription::coreSource(payload);
+    return XraySubscription::importedEntries(
+        coreSubscriptionCommand("import", input, 2 * XraySubscription::MaxBytes), entries);
+}
+
+bool MainWindow::validateSubscription(Subscription &source, QString &error) const {
+    QJsonArray results;
+    if (xraySourceSyntaxSupported() && !source.payload.isEmpty() && source.payload.size() <= XraySubscription::MaxBytes) {
+        const auto output = coreSubscriptionCommand("preview", source.payload, XraySubscription::MaxPreviewBytes);
+        const auto preview = XraySubscription::sourcePreview(output);
+        if (XraySubscription::parse(source.payload, true).isEmpty())
+            source.normalized = preview.normalized;
+        source.entries = preview.entries;
+        source.single = preview.single;
+        results = preview.results;
+    } else {
+        source.entries = XraySubscription::parse(source.payload, true);
+        source.single = XraySubscription::sourceStart(source.payload) == '{';
+        if (xrayValidationSupported() && !source.entries.isEmpty())
+            results = coreSubscriptionEntries(source.payload, source.entries.size());
+    }
+    if (source.entries.isEmpty()) {
+        error = tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).");
+        return false;
+    }
+    if (xrayValidationSupported() && results.isEmpty()) {
+        error = tr("Core could not validate this Xray JSON source.");
+        return false;
+    }
+    for (int index = 0; index < source.entries.size(); ++index) {
+        const auto diagnostic = results.isEmpty() ? QJsonObject{} : results.at(index).toObject().value("diagnostic").toObject();
+        if (!diagnostic.isEmpty())
+            source.diagnostics.append(XraySubscription::diagnosticCode(diagnostic.value("code").toString()));
+        else if (!XraySubscription::usableEntry(source.entries[index]))
+            source.diagnostics.append(QStringLiteral("entry_invalid"));
+        else source.diagnostics.append(QString{});
+    }
+    if (source.diagnostics.contains(QString{})) return true;
+    if (source.entries.size() == 1 && !results.isEmpty() && results.first().toObject().contains("diagnostic"))
+        error = tr("Core rejected the selected Xray JSON profile (%1).").arg(source.diagnostics.first());
+    else error = tr("No usable Xray JSON profiles. Check the outbound connection settings.");
+    return false;
+}
+
+
+bool MainWindow::importSubscription(const QString &location, bool remote, QString name, QByteArray text, QString *feedback) {
+    if (subscriptionBusy_ || openSubscription_ >= 0) return false;
+    const QScopedValueRollback busy(subscriptionBusy_, true);
+    const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
+    const auto showError = [&](const QString &message) {
+        if (feedback) *feedback = message;
+        else if (!message.isEmpty()) QMessageBox::warning(this, title, message);
+    };
+    QString error;
+    Subscription source;
+    source.payload = location.isEmpty() ? std::move(text) : readSubscription(this, location, remote, &error);
+    if ((!location.isEmpty() && source.payload.isEmpty()) || !validateSubscription(source, error)) {
+        showError(error);
+        return false;
+    }
+    const auto &entries = source.entries;
+    const auto &diagnostics = source.diagnostics;
+    const bool single = source.single;
+    name = name.simplified().left(256);
+    if (name.isEmpty() && single) name = entries.first().toObject().value("remarks").toString().simplified().left(256);
+    if (name.isEmpty() && !remote) name = QFileInfo(location).completeBaseName().simplified().left(256);
+    if (name.isEmpty()) name = remote ? tr("Subscription %1").arg(subscriptions_.size() + 1) : tr("Xray JSON");
+    if (!single) {
+        QMessageBox preview(QMessageBox::Question, title,
+            tr("Import %1 profiles?").arg(diagnostics.count(QString{})), QMessageBox::Yes | QMessageBox::No,
+            feedback ? QApplication::activeModalWidget() : this);
+        QStringList names;
+        for (int row = 0; row < entries.size(); ++row)
+            names.append(diagnostics[row].isEmpty() ? XraySubscription::entryName(entries[row], row)
+                : tr("Skipped profile %1 (%2)").arg(row + 1).arg(diagnostics[row]));
+        preview.setDetailedText(names.join('\n'));
+        preview.setDefaultButton(QMessageBox::Yes);
+        preview.setEscapeButton(QMessageBox::No);
+        if (preview.exec() != QMessageBox::Yes) return false;
+    }
+    auto sources = subscriptions_;
+    source.name = name;
+    source.location = location;
+    source.remote = remote;
+    source.selected = single ? 0 : -1;
+    sources.append(std::move(source));
+    if (!saveSubscriptions(std::move(sources), feedback)) return false;
+    rebuildSubscriptionRows();
+    profileList_->setCurrentRow(profileList_->count() - 1, QItemSelectionModel::ClearAndSelect);
+    profileList_->scrollToItem(profileList_->currentItem());
+    profileList_->setFocus();
+    return true;
+}
+
+int MainWindow::selectedSubscription() const {
+    const auto *item = profileList_->currentItem();
+    const auto source = item && item->isSelected() ? item->data(SubscriptionRole) : QVariant{};
+    return source.isValid() ? source.toInt() : -1;
+}
+
+void MainWindow::updateProfileActions() {
+    const auto *item = profileList_->currentItem();
+    const int index = selectedSubscription();
+    const bool source = index >= 0;
+    const bool group = source && !subscriptions_[index].single;
+    const bool refreshable = group && !subscriptions_[index].location.isEmpty();
+    if (openListButton_) openListButton_->setVisible(group);
+    if (removeProfileButton_) removeProfileButton_->setEnabled(item && item->isSelected());
+    const QWidget *focus = QApplication::focusWidget();
+    const QRect row = profileList_->visualItemRect(item);
+    const bool show = item && item->isSelected() && profileList_->isVisible()
+        && row.intersects(profileList_->viewport()->rect())
+        && (focus == profileList_ || focus == profileGear_ || focus == sourceRefresh_ || focus == sourceOpen_);
+    profileGear_->setVisible(show && !source);
+    sourceRefresh_->setVisible(show && refreshable);
+    sourceOpen_->setVisible(show && group);
+    profileList_->viewport()->update();
+    if (!show) return;
+    profileGear_->move(profileActionPosition(row, profileGear_));
+    sourceRefresh_->move(profileActionPosition(row, sourceRefresh_));
+    sourceOpen_->move(refreshable ? sourceRefresh_->pos() - QPoint(sourceOpen_->width() + 6, 0)
+        : profileActionPosition(row, sourceOpen_));
+    profileGear_->raise();
+    sourceRefresh_->raise();
+    sourceOpen_->raise();
+}
+
+void MainWindow::rebuildSubscriptionRows() {
+    while (profileList_->count() > profiles_.size())
+        delete profileList_->takeItem(profileList_->count() - 1);
+    for (int index = 0; index < subscriptions_.size(); ++index) {
+        const auto &source = subscriptions_[index];
+        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), {}, profileList_);
+        item->setData(SubscriptionRole, index);
+        item->setSizeHint(QSize(0, 50));
+        if (source.single) {
+            const auto entry = source.entries.first();
+            setProfileRowText(item, source.name,
+                tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
+        } else {
+            const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
+                : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
+            const auto group = ProfileFlag::fromName(source.name, false);
+            item->setText(group.name + '\n' + selection.name);
+            if (!group.icon.isNull()) item->setData(ProfileFlagRole, group.icon);
+            if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
+            item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
+                : tr("Press Right to open the list or F5 to refresh."));
+        }
+    }
+}
+
+void MainWindow::openSubscription(int index) {
+    if (openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size() || subscriptions_[index].single) return;
+    subscriptionReturnScroll_ = profileList_->verticalScrollBar()->value();
+    profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
+    openSubscription_ = index;
+    const auto &source = subscriptions_[index];
+    const QSignalBlocker restoring(subscriptionList_);
+    subscriptionList_->clear();
+    for (int row = 0; row < source.entries.size(); ++row) {
+        const auto &entry = source.entries[row];
+        auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), {}, subscriptionList_);
+        const auto diagnostic = source.diagnostics.value(row);
+        if (diagnostic.isEmpty()) {
+            setProfileRowText(item, XraySubscription::entryName(entry, row),
+                tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
+        } else {
+            item->setText(tr("Skipped profile %1 (%2)").arg(row + 1).arg(diagnostic));
+            item->setFlags(Qt::NoItemFlags);
+        }
+        item->setSizeHint(QSize(0, 50));
+    }
+    subscriptionHeader_->setText(source.name.simplified());
+    subscriptionHeader_->setToolTip(subscriptionHeader_->text());
+    profileLists_->setCurrentIndex(1);
+    profileActions_->setCurrentIndex(1);
+    subscriptionList_->setFocus();
+    subscriptionList_->setCurrentRow(source.selected, QItemSelectionModel::ClearAndSelect);
+    updateConnectionButton();
+}
+
+void MainWindow::closeSubscription() {
+    if (openSubscription_ < 0) return;
+    const int row = profiles_.size() + openSubscription_;
+    openSubscription_ = -1;
+    rebuildSubscriptionRows();
+    profileLists_->setCurrentIndex(0);
+    profileActions_->setCurrentIndex(0);
+    profileList_->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);
+    profileList_->setFocus();
+    profileList_->verticalScrollBar()->setValue(subscriptionReturnScroll_);
+}
+
+bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedback) {
+    QString error;
+    if (!store_.saveSubscriptions(sources, &error)) {
+        if (feedback) *feedback = error;
+        else QMessageBox::warning(this, tr("Subscription"), error);
+        return false;
+    }
+    subscriptions_ = std::move(sources);
+    return true;
+}
+
+void MainWindow::refreshSubscription(int index) {
+    if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
+    const QScopedValueRollback busy(subscriptionBusy_, true);
+    const auto &source = subscriptions_[index];
+    if (source.location.isEmpty() || source.single) return;
+    QString error;
+    Subscription refreshed;
+    refreshed.payload = readSubscription(this, source.location, source.remote, &error);
+    if (refreshed.payload.isEmpty() || !validateSubscription(refreshed, error)) {
+        if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+        return;
+    }
+    if (refreshed.single) {
+        QMessageBox::warning(this, tr("Refresh subscription"), tr("Expected an Xray JSON array. The previous list was retained."));
+        return;
+    }
+    const auto &entries = refreshed.entries;
+    const auto &diagnostics = refreshed.diagnostics;
+    int selected = source.selected < 0 ? -1 : XraySubscription::uniqueMatch(entries, source.entries.at(source.selected));
+    if (selected >= 0 && !diagnostics[selected].isEmpty()) selected = -1;
+    if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
+        QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
+        return;
+    }
+    const bool selectionLost = source.selected >= 0 && selected < 0;
+    auto sources = subscriptions_;
+    sources[index].entries = entries;
+    sources[index].payload = refreshed.payload;
+    sources[index].normalized = refreshed.normalized;
+    sources[index].selected = selected;
+    sources[index].diagnostics = diagnostics;
+    if (!saveSubscriptions(std::move(sources))) return;
+    const int scroll = profileList_->verticalScrollBar()->value();
+    rebuildSubscriptionRows();
+    profileList_->setCurrentRow(profiles_.size() + index);
+    profileList_->verticalScrollBar()->setValue(scroll);
+    if (selectionLost)
+        QMessageBox::information(this, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
+}
+
 void MainWindow::addProfile() {
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Add profile"));
     dialog.setWindowFlag(Qt::MSWindowsFixedSizeDialogHint);
     dialog.setMinimumWidth(440);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *hint = new QLabel(tr("Paste a connection link or add a configuration file"));
+    auto *hint = new QLabel(tr("Paste a connection or subscription link, or choose a file"));
     hint->setWordWrap(true);
     auto *hintRow = new QHBoxLayout;
     auto *uriHelp = new QToolButton(&dialog);
@@ -1858,7 +2340,7 @@ void MainWindow::addProfile() {
     connect(uriHelp, &QToolButton::clicked, &dialog, [uriHelp] {
         QToolTip::showText(uriHelp->mapToGlobal(QPoint(0, uriHelp->height())),
             QStringLiteral("ss://, ssconf://, socks5://, vless://,\nhysteria2://, hy2://, vmess://, trojan://, tuic://,\nhttp://, https://, anytls://,\nnaive+https://, naive+quic://, masque://, ssh://,\nvpn:// (AmneziaWG), wireguard://, wg://") + "\n\n"
-                + tr("Files: .conf, Bimeron or WireGuard/AmneziaWG. Choose a file or enter its absolute path.") + "\n"
+                + tr("Files: Bimeron or WireGuard/AmneziaWG (.conf) and Xray JSON (.json, .jsonc). Choose a file or enter its absolute path.") + "\n"
                 + tr("A WireGuard or AmneziaWG configuration can also be pasted from the clipboard."), uriHelp, uriHelp->rect());
     });
     hintRow->addWidget(hint, 1);
@@ -1870,6 +2352,7 @@ void MainWindow::addProfile() {
     key->setPlaceholderText(tr("Connection link or file path"));
     key->setMinimumHeight(30);
     auto *paste = new QPushButton;
+    paste->setObjectName("pasteProfileInput");
     paste->setText(tr("Paste"));
     auto *nameLabel = new QLabel(tr("Profile name"));
     auto *name = new QLineEdit;
@@ -1914,10 +2397,19 @@ void MainWindow::addProfile() {
     inputRow->addWidget(browseConfig);
     layout->addLayout(inputRow);
     connect(browseConfig, &QPushButton::clicked, &dialog, [&] {
-        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Configurations (*.conf);;All files (*)"));
+        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Import configuration"), {}, tr("Supported files (*.conf *.json *.jsonc);;Bimeron or WireGuard/AmneziaWG (*.conf);;Xray JSON (*.json *.jsonc);;All files (*)"));
         if (!path.isEmpty()) key->setText(QFileInfo(path).absoluteFilePath());
     });
     layout->addWidget(paste);
+    auto *httpsPurpose = new QComboBox;
+    httpsPurpose->setObjectName("httpsPurpose");
+    httpsPurpose->setAccessibleName(tr("HTTPS link type"));
+    httpsPurpose->addItems({tr("Choose HTTPS link type"), tr("Subscription"), tr("HTTPS proxy")});
+    httpsPurpose->hide();
+    layout->addWidget(httpsPurpose);
+    auto *httpsHint = new QLabel;
+    httpsHint->hide();
+    layout->addWidget(httpsHint);
     layout->addWidget(sshFiles);
     bool createNative = false;
     // Native IKEv2 creation is not a finished user workflow yet, and the native
@@ -1948,6 +2440,16 @@ void MainWindow::addProfile() {
     });
     auto *footer = new QHBoxLayout;
     footer->addWidget(create);
+    auto *xray = new QPushButton(tr("XRAY JSON"));
+    xray->setObjectName("createXrayProfile");
+    xray->setAutoDefault(false);
+    footer->addWidget(xray);
+    connect(xray, &QPushButton::clicked, &dialog, [&] {
+        if (createXrayProfile(&dialog)) {
+            dialog.done(2);
+            profileList_->setFocus();
+        }
+    });
     footer->addStretch();
     footer->addWidget(&buttons);
     layout->addLayout(footer);
@@ -2016,37 +2518,62 @@ void MainWindow::addProfile() {
     const auto filePath = [&localPath, &ssconfFile](const QString &value) {
         return ssconfFile(value) ? QString() : localPath(value);
     };
+    const auto isSubscriptionUrl = [](const QString &value) {
+        return XraySubscription::validUrl(QUrl(value.trimmed(), QUrl::StrictMode));
+    };
     bool nameEdited = false;
     bool keyValid = false;
+    bool subscriptionUrl = false;
+    const auto subscriptionSelected = [&] {
+        return subscriptionUrl && (!keyValid || httpsPurpose->currentIndex() == 1);
+    };
+    const auto proxySelected = [&] {
+        return keyValid && (!subscriptionUrl || httpsPurpose->currentIndex() == 2);
+    };
     const auto updateSave = [&] {
         const QString uriHosts = QUrlQuery(QUrl(key->text())).queryItemValue("known_hosts", QUrl::FullyDecoded);
         const bool sshHostsReady = QFileInfo(hosts->text()).isAbsolute()
             || (hosts->text().isEmpty() && QFileInfo(uriHosts).isAbsolute());
         // A WireGuard link may carry its own name; the name field is optional for it.
         const bool namedLink = !name->text().trimmed().isEmpty() || WireGuardCore::linkScheme(key->text());
-        buttons.button(QDialogButtonBox::Save)->setEnabled(!filePath(key->text()).isEmpty() || (keyValid && namedLink
-            && (!key->text().startsWith("ssh://") || (sshHostsReady
-                && (identity->text().isEmpty() || QFileInfo(identity->text()).isAbsolute())))));
+        buttons.button(QDialogButtonBox::Save)->setEnabled(!filePath(key->text()).isEmpty() || subscriptionSelected()
+            || (proxySelected() && namedLink
+                && (!key->text().startsWith("ssh://") || (sshHostsReady
+                    && (identity->text().isEmpty() || QFileInfo(identity->text()).isAbsolute())))));
+    };
+    const auto updateInput = [&] {
+        const QString value = key->text().trimmed();
+        httpsPurpose->setVisible(keyValid && subscriptionUrl);
+        const bool httpsProxyOnly = keyValid && !subscriptionUrl && value.startsWith("https://", Qt::CaseInsensitive);
+        httpsHint->setText(subscriptionUrl ? tr("Subscription") : tr("HTTPS proxy"));
+        httpsHint->setVisible((!keyValid && subscriptionUrl) || httpsProxyOnly);
+        nameLabel->setText(subscriptionSelected() ? tr("Group name (optional)") : tr("Profile name"));
+        const bool showName = proxySelected() || subscriptionSelected();
+        nameLabel->setVisible(showName);
+        name->setVisible(showName);
+        sshFiles->setVisible(proxySelected() && value.startsWith("ssh://"));
+        layout->invalidate();
+        layout->activate();
+        dialog.setFixedHeight(dialog.sizeHint().height());
+        updateSave();
     };
     connect(name, &QLineEdit::textEdited, &dialog, [&] { nameEdited = true; });
     connect(name, &QLineEdit::textChanged, &dialog, updateSave);
     connect(hosts, &QLineEdit::textChanged, &dialog, updateSave);
     connect(identity, &QLineEdit::textChanged, &dialog, updateSave);
+    connect(httpsPurpose, &QComboBox::currentIndexChanged, &dialog, updateInput);
     connect(key, &QLineEdit::textChanged, &dialog, [&](const QString &value) {
         keyValid = isKey(value);
+        subscriptionUrl = isSubscriptionUrl(value);
+        const QSignalBlocker reset(httpsPurpose);
+        httpsPurpose->setCurrentIndex(0);
         key->setToolTip(ssconfFile(value) ? tr("SSConf files are not supported. Paste the ssconf:// link instead.")
-            : !value.trimmed().isEmpty() && !keyValid && filePath(value).isEmpty() ? tr("Enter an absolute file path or a supported connection link.") : QString());
-        nameLabel->setVisible(keyValid);
-        name->setVisible(keyValid);
-        sshFiles->setVisible(keyValid && value.startsWith("ssh://"));
+            : !value.trimmed().isEmpty() && !keyValid && !subscriptionUrl && filePath(value).isEmpty()
+                ? tr("Enter an absolute path or a supported connection or subscription link.") : QString());
         name->setPlaceholderText(WireGuardCore::linkScheme(value) ? tr("Optional: the name from the link is used") : QString());
-        layout->invalidate();
-        layout->activate();
-        dialog.setFixedHeight(dialog.sizeHint().height());
         const QString suggested = keyName(value);
-        if (!nameEdited && !suggested.isEmpty())
-            name->setText(suggested);
-        updateSave();
+        if (!nameEdited && !suggested.isEmpty()) name->setText(suggested);
+        updateInput();
     });
     // A multi-line WireGuard configuration cannot enter the link field. This is
     // a presentation hint only; Core decides the format when it is imported.
@@ -2061,14 +2588,18 @@ void MainWindow::addProfile() {
     };
     auto updatePaste = [&] {
         const QString clipboardKey = QApplication::clipboard()->text().trimmed();
+        const bool keyInClipboard = isKey(clipboardKey);
+        const bool subscriptionInClipboard = isSubscriptionUrl(clipboardKey);
+        const bool pathInClipboard = !filePath(clipboardKey).isEmpty();
         const bool config = clipboardIsConfig(QApplication::clipboard()->text());
-        paste->setEnabled(config || isKey(clipboardKey) || !filePath(clipboardKey).isEmpty());
-        paste->setVisible(paste->isEnabled());
+        paste->setVisible(keyInClipboard || subscriptionInClipboard || pathInClipboard || config);
+        const QString suggested = keyName(clipboardKey);
         if (config) paste->setText(tr("Paste WireGuard configuration"));
-        else if (paste->isEnabled()) {
-            const QString suggested = keyName(clipboardKey);
-            paste->setText(!filePath(clipboardKey).isEmpty() ? tr("Paste file path") : suggested.isEmpty() ? tr("Paste key") : tr("Paste key #%1").arg(suggested));
-        } else paste->setText(tr("Paste"));
+        else if (pathInClipboard) paste->setText(tr("Paste file path"));
+        else if (subscriptionInClipboard) paste->setText(keyInClipboard ? tr("Paste HTTPS link") : tr("Paste subscription link"));
+        else if (keyInClipboard && clipboardKey.startsWith("https://", Qt::CaseInsensitive)) paste->setText(tr("Paste HTTPS proxy"));
+        else paste->setText(suggested.isEmpty() ? tr("Paste key") : tr("Paste key #%1").arg(suggested));
+        paste->setEnabled(!paste->isHidden());
         layout->invalidate();
         layout->activate();
         dialog.setFixedHeight(dialog.sizeHint().height());
@@ -2086,14 +2617,19 @@ void MainWindow::addProfile() {
     });
     updatePaste();
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (!filePath(key->text()).isEmpty() || (keyValid && (!name->text().trimmed().isEmpty() || WireGuardCore::linkScheme(key->text()))))
-            dialog.accept();
+        if (buttons.button(QDialogButtonBox::Save)->isEnabled()) dialog.accept();
     });
     connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     while (dialog.exec() == QDialog::Accepted) {
+        if (subscriptionSelected()) {
+            if (importSubscription(key->text().trimmed(), true, name->text())) break;
+            continue;
+        }
         const QString source = filePath(key->text());
         if (!source.isEmpty()) {
-            if (importProfile(source)) break;
+            const auto suffix = QFileInfo(source).suffix().toLower();
+            const bool xrayJson = suffix == "json" || suffix == "jsonc";
+            if (xrayJson ? importSubscription(source, false) : importProfile(source)) break;
             continue;
         }
         if (WireGuardCore::linkScheme(key->text())) {
@@ -2153,7 +2689,7 @@ void MainWindow::createNativeProfile() {
     while (editor.exec() == QDialog::Accepted) {
         QString error;
         QStringList skipped;
-        const QString text = GeoDataSelection::materialize(editor.configText(), draftPath,
+        const QString text = GeoDataSelection::materialize(editor.savedConfigText(), draftPath,
             validationExecutable_, GeoDataSelection::instance()->paths(), &error, directory.path(), &skipped);
         CoreFailure failure;
         if (error.isEmpty() && !validateDraft(text, &failure))
@@ -2186,6 +2722,160 @@ void MainWindow::createNativeProfile() {
     }
 }
 
+bool MainWindow::createXrayProfile(QWidget *parent) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle(tr("XRAY JSON"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *name = new QLineEdit;
+    name->setObjectName("xrayProfileName");
+    name->setMaxLength(256);
+    auto *label = new QLabel(tr("Name"));
+    label->setBuddy(name);
+    layout->addWidget(label);
+    layout->addWidget(name);
+    auto *json = new QPlainTextEdit;
+    json->setObjectName("xrayProfileJson");
+    json->setAccessibleName(tr("Xray JSON"));
+    json->setLineWrapMode(QPlainTextEdit::NoWrap);
+    ProfileEditorDialog::highlightJson(json->document());
+    auto *jsonLabel = new QLabel(tr("Xray JSON"));
+    jsonLabel->setBuddy(json);
+    layout->addWidget(jsonLabel);
+    layout->addWidget(json, 1);
+    auto *error = new QLabel;
+    error->setObjectName("xrayProfileError");
+    error->setWordWrap(true);
+    error->setTextFormat(Qt::PlainText);
+    error->setStyleSheet(themedStyle("color: #c62828"));
+    layout->addWidget(error);
+    error->hide();
+    QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    auto *paste = new QPushButton(tr("Paste from clipboard"));
+    paste->setObjectName("pasteXrayJson");
+    auto *actions = new QHBoxLayout;
+    actions->addWidget(paste);
+    actions->addStretch();
+    actions->addWidget(&buttons);
+    layout->addLayout(actions);
+    auto *clipboard = QApplication::clipboard();
+    const auto requestPreview = [&](const QByteArray &text,
+            QProcess *&pending, std::function<void(XraySubscription::SourcePreview)> ready) {
+        if (pending) {
+            pending->disconnect(&dialog);
+            pending->kill();
+            pending->deleteLater();
+            pending = nullptr;
+        }
+        const char first = XraySubscription::sourceStart(text);
+        if (text.size() > XraySubscription::MaxBytes || (first != '{' && first != '[' && first != '/')) return;
+        auto *process = new QProcess(&dialog);
+        pending = process;
+        configureXrayCommand(process, text, XraySubscription::MaxPreviewBytes);
+        connect(process, &QProcess::errorOccurred, &dialog, [process, &pending](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart) return;
+            pending = nullptr;
+            process->deleteLater();
+        });
+        connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &dialog,
+            [process, &pending, ready = std::move(ready)](int code, QProcess::ExitStatus status) {
+                pending = nullptr;
+                process->deleteLater();
+                if (code == 0 && status == QProcess::NormalExit)
+                    ready(XraySubscription::sourcePreview(process->readAllStandardOutput()));
+            });
+        QTimer::singleShot(5000, process, [process] {
+            if (process->state() != QProcess::NotRunning) process->kill();
+        });
+        process->start(validationExecutable_, {"subscription", "preview"});
+    };
+    QProcess *clipboardPreview = nullptr;
+    QProcess *namePreview = nullptr;
+    QString approvedClipboard;
+    auto updatePaste = [&] {
+        const QString text = clipboard->text();
+        approvedClipboard.clear();
+        paste->hide();
+        if (!xraySourceSyntaxSupported()) {
+            if (!XraySubscription::parse(text.toUtf8()).isEmpty()) {
+                approvedClipboard = text;
+                paste->show();
+            }
+            return;
+        }
+        requestPreview(text.toUtf8(), clipboardPreview, [&, text](const XraySubscription::SourcePreview &preview) {
+            if (clipboard->text() != text) return;
+            for (int index = 0; index < preview.entries.size(); ++index) {
+                if (preview.results[index].toObject().contains("diagnostic")
+                    || !XraySubscription::usableEntry(preview.entries[index])) continue;
+                approvedClipboard = text;
+                paste->show();
+                break;
+            }
+        });
+    };
+    QTimer clipboardDelay;
+    clipboardDelay.setSingleShot(true);
+    clipboardDelay.setInterval(180);
+    connect(clipboard, &QClipboard::dataChanged, &dialog, [&] {
+        if (!xraySourceSyntaxSupported()) {
+            updatePaste();
+            return;
+        }
+        paste->hide();
+        approvedClipboard.clear();
+        clipboardDelay.start();
+    });
+    connect(&clipboardDelay, &QTimer::timeout, &dialog, updatePaste);
+    connect(paste, &QPushButton::clicked, &dialog, [&] {
+        const QString text = clipboard->text();
+        if (xraySourceSyntaxSupported() ? !approvedClipboard.isEmpty() && text == approvedClipboard
+                                        : !XraySubscription::parse(text.toUtf8()).isEmpty()) json->setPlainText(text);
+        json->setFocus();
+    });
+    updatePaste();
+    QTimer nameHint;
+    nameHint.setSingleShot(true);
+    nameHint.setInterval(180);
+    connect(json, &QPlainTextEdit::textChanged, &dialog, [&] {
+        error->hide();
+        nameHint.start();
+    });
+    connect(&nameHint, &QTimer::timeout, &dialog, [&] {
+        const auto draft = json->toPlainText();
+        const auto text = draft.toUtf8();
+        const auto setHint = [name](const QJsonArray &entries, bool single) {
+            name->setPlaceholderText(single && !entries.isEmpty()
+                ? entries.first().toObject().value("remarks").toString().simplified().left(256) : QString());
+        };
+        if (!xraySourceSyntaxSupported()) {
+            setHint(XraySubscription::parse(text, true), XraySubscription::sourceStart(text) == '{');
+            return;
+        }
+        name->setPlaceholderText({});
+        requestPreview(text, namePreview, [json, draft, setHint](const XraySubscription::SourcePreview &preview) {
+            if (json->toPlainText() == draft) setHint(preview.entries, preview.single);
+        });
+    });
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        QString feedback;
+        if (importSubscription({}, false, name->text(), json->toPlainText().toUtf8(), &feedback)) dialog.accept();
+        else if (!feedback.isEmpty()) {
+            error->setText(feedback);
+            error->show();
+        }
+    });
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    dialog.resize(620, 440);
+    json->setFocus();
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    for (auto *preview : {clipboardPreview, namePreview}) {
+        if (!preview) continue;
+        preview->disconnect(&dialog);
+        preview->kill();
+    }
+    return accepted;
+}
+
 bool MainWindow::createProfile() {
     QTemporaryDir directory;
     if (!directory.isValid()) { QMessageBox::warning(this, tr("Error"), tr("Cannot create a protected import draft directory.")); return false; }
@@ -2205,7 +2895,7 @@ bool MainWindow::createProfile() {
             continue;
         }
         QString error;
-        if (!ProfileStore::writeConfig(path, editor.configText().toUtf8(), &error)) {
+        if (!ProfileStore::writeConfig(path, editor.savedConfigText().toUtf8(), &error)) {
             QMessageBox::warning(&editor, tr("Error"), error);
             continue;
         }
@@ -2303,7 +2993,7 @@ bool MainWindow::importProfile(const QString &source) {
             validationExecutable_, source);
         while (true) {
             if (draft.exec() != QDialog::Accepted) { QFile::remove(correctionPath); return false; }
-            const QString prepared = GeoDataSelection::materialize(draft.configText(), source,
+            const QString prepared = GeoDataSelection::materialize(draft.savedConfigText(), source,
                 validationExecutable_, GeoDataSelection::instance()->paths(), &error, correctionDirectory.path(), &skipped);
             CoreFailure failure;
             const bool valid = error.isEmpty() && validateImport(prepared, &failure);
@@ -2341,19 +3031,37 @@ bool MainWindow::importProfile(const QString &source) {
 void MainWindow::removeProfile() {
     const int row = profileList_->currentRow();
     if (row < 0 || !profileList_->currentItem()->isSelected()) return;
-    if (profileHeldBySession(profiles_[row].id)) {
+    const int source = selectedSubscription();
+    if (source >= 0 && (subscriptionBusy_ || openSubscription_ >= 0)) return;
+    if (source < 0 && profileHeldBySession(profiles_[row].id)) {
         QMessageBox::information(this, tr("Profile in use"), tr("Disconnect the active session first."));
         return;
     }
-    QString question = tr("Delete profile “%1”?").arg(profiles_[row].name);
-    if (profileInfo(row).backend == ProfileConnectionInfo::Backend::NativeIKEv2)
+    const bool group = source >= 0 && !subscriptions_[source].single;
+    QString question = group
+        ? tr("Remove source “%1” from Desktop?").arg(subscriptions_[source].name)
+        : tr("Delete profile “%1”?").arg(source >= 0
+            ? subscriptions_[source].name : profiles_[row].name);
+    if (source < 0 && profileInfo(row).backend == ProfileConnectionInfo::Backend::NativeIKEv2)
         question += "\n\n" + tr("Only the local configuration will be removed. The Windows VPN profile will remain.");
-    QMessageBox confirmation(QMessageBox::Question, tr("Delete profile"),
+    QMessageBox confirmation(QMessageBox::Question, group ? tr("Remove source") : tr("Delete profile"),
         question, QMessageBox::NoButton, this);
+    confirmation.setTextFormat(Qt::PlainText);
     auto *confirm = confirmation.addButton(tr("Remove"), QMessageBox::DestructiveRole);
     confirmation.addButton(tr("Cancel"), QMessageBox::RejectRole);
     confirmation.exec();
     if (confirmation.clickedButton() != confirm) return;
+    if (source >= 0) {
+        const int scroll = profileList_->verticalScrollBar()->value();
+        auto sources = subscriptions_;
+        sources.removeAt(source);
+        if (!saveSubscriptions(std::move(sources))) return;
+        rebuildSubscriptionRows();
+        profileList_->setCurrentRow(qMin(row, profileList_->count() - 1), QItemSelectionModel::ClearAndSelect);
+        profileList_->verticalScrollBar()->setValue(scroll);
+        profileList_->setFocus();
+        return;
+    }
     QString error;
     if (!ProfileStore::removeProfileFiles(profiles_[row].path, &error)) {
         QMessageBox::warning(this, tr("Delete profile"), error);
@@ -2367,7 +3075,7 @@ void MainWindow::removeProfile() {
 void MainWindow::moveProfile(int delta) {
     const int row = profileList_->currentRow();
     const int target = row + delta;
-    if (row < 0 || !profileList_->currentItem()->isSelected() || target < 0 || target >= profiles_.size()) return;
+    if (row < 0 || row >= profiles_.size() || !profileList_->currentItem()->isSelected() || target < 0 || target >= profiles_.size()) return;
     profiles_.swapItemsAt(row, target);
     QString error;
     if (!store_.save(profiles_, &error)) {
@@ -2622,6 +3330,36 @@ void MainWindow::probeValidationCli() {
     });
     QTimer::singleShot(5000, process, [process] { if (process->state() != QProcess::NotRunning) { process->setProperty("probeTimedOut", true); process->kill(); } });
     process->start(executable, {"version"});
+    probeXrayCapabilities();
+}
+
+void MainWindow::probeXrayCapabilities() {
+    const QString executable = validationExecutable_;
+    xrayCliExecutable_.clear();
+    xrayCliSourceSyntax_ = false;
+    auto *probe = new QProcess(this);
+    connect(probe, &QProcess::readyReadStandardError, probe, [probe] { probe->readAllStandardError(); });
+    connect(probe, &QProcess::readyReadStandardOutput, probe, [probe] {
+        if (probe->bytesAvailable() > 16384) probe->kill();
+    });
+    connect(probe, &QProcess::errorOccurred, probe, [probe](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) probe->deleteLater();
+    });
+    connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this, probe, executable](int code, QProcess::ExitStatus status) {
+            probe->deleteLater();
+            if (validationExecutable_ != executable || status != QProcess::NormalExit || code != 0) return;
+            const auto output = probe->readAllStandardOutput();
+            if (output.size() > 16384) return;
+            const auto advertised = QJsonDocument::fromJson(output).object();
+            if (advertised.value("xrayJsonSubscription").toInt() == 1) {
+                xrayCliExecutable_ = executable;
+                xrayCliSourceSyntax_ = advertised.value("xrayJsonSourceSyntax").toInt() == 1;
+            }
+            updateConnectionButton();
+        });
+    QTimer::singleShot(5000, probe, [probe] { if (probe->state() != QProcess::NotRunning) probe->kill(); });
+    probe->start(executable, {"capabilities"});
 }
 
 void MainWindow::updateCoreIdentity() {
@@ -2668,6 +3406,8 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     startReadyPath_.clear();
     startWireGuardData_.clear();
     stopRequested_ = false;
+    updateResidual_ = {};
+    startReadyResume_ = {};
     retryNowRequested_ = false;
     reconnect_ = {};
     reconnectView_ = {};
@@ -2741,10 +3481,81 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
     if (quitRequested_) { quitRequested_ = false; if (tray_) tray_->show(); showWindow(); }
 }
 
+bool MainWindow::xrayValidationSupported() const {
+    return !xrayCliExecutable_.isEmpty() && xrayCliExecutable_ == validationExecutable_;
+}
+
+bool MainWindow::xraySourceSyntaxSupported() const {
+    return xrayValidationSupported() && xrayCliSourceSyntax_;
+}
+
+bool MainWindow::xrayConnectionSupported() const {
+    return xrayValidationSupported() && capabilities_.value("xrayJsonSubscription").toInt() == 1;
+}
+
+void MainWindow::startSubscription(int index) {
+    if (!xrayConnectionSupported() || cleanupBlocked_ || (state_ != "disconnected" && state_ != "failed")) return;
+    const auto source = subscriptions_.at(index);
+    if (source.selected < 0 || !source.diagnostics.value(source.selected).isEmpty()
+        || (!source.normalized.isEmpty() && !xraySourceSyntaxSupported())) return;
+    const quint64 generation = connectionGeneration_;
+    auto *process = new QProcess(this);
+    validationProcess_ = process;
+    operation_ = "validate";
+    updateConnectionButton();
+    configureXrayCommand(process, xraySourceSyntaxSupported() ? source.payload : XraySubscription::coreSource(source.payload),
+        2 * XraySubscription::MaxBytes);
+    const auto finished = [this, process, source, index, generation](int code, QProcess::ExitStatus status) {
+        if (validationProcess_ != process || generation != connectionGeneration_) return;
+        validationProcess_ = nullptr;
+        process->deleteLater();
+        operation_.clear();
+        const auto output = process->readAllStandardOutput();
+        const auto entry = code == 0 && status == QProcess::NormalExit && output.size() <= 2 * XraySubscription::MaxBytes
+            ? XraySubscription::importedEntry(output, source.entries.size(), source.selected) : QJsonObject{};
+        if (entry.isEmpty() || !entry.contains("record")) {
+            const auto reason = entry.value("diagnostic").toObject().value("code").toString();
+            static const QSet<QString> codes{"entry_invalid", "duplicate_key", "unsupported_xray_feature",
+                "unresolved_outbound_tag", "missing_geodata"};
+            const QString detail = codes.contains(reason) ? tr("Core rejected the selected Xray JSON profile (%1).").arg(reason)
+                : tr("Core could not import the selected Xray JSON profile.");
+            appendLog(detail);
+            connectionLabel_->setText(detail);
+        } else if (index < subscriptions_.size() && subscriptions_[index].payload == source.payload
+                   && subscriptions_[index].selected == source.selected && xrayConnectionSupported()
+                   && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
+                   && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
+            QString error;
+            startReadyPath_ = store_.writeSubscriptionRecord(entry.value("record").toObject(), &error);
+            if (startReadyPath_.isEmpty()) {
+                appendLog(error);
+                connectionLabel_->setText(tr("Could not save the private Xray JSON record."));
+            } else {
+                startReadyXray_ = true;
+                startReadyResume_ = {};
+                startWireGuardData_.clear();
+                startUsesGeoData_ = false;
+                operation_ = "start";
+            }
+        }
+        updateConnectionButton();
+        poll();
+    };
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, finished);
+    connect(process, &QProcess::errorOccurred, this, [finished](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finished(-1, QProcess::CrashExit);
+    });
+    QTimer::singleShot(20000, process, [process] { if (process->state() != QProcess::NotRunning) process->kill(); });
+    process->start(validationExecutable_, {"subscription", "import"});
+}
+
 void MainWindow::toggleConnection() {
+    const int source = openSubscription_ >= 0 && sender() == subscriptionConnectButton_
+        ? openSubscription_ : selectedSubscription();
+    if (source >= 0 && !xrayConnectionSupported()) return;
     if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty() || nativeSession_) return;
     const int row = profileList_->currentItem() && profileList_->currentItem()->isSelected()
-        ? profileList_->currentRow() : -1;
+        && profileList_->currentRow() < profiles_.size() ? profileList_->currentRow() : -1;
     if (state_ == "unknown" || state_ == "stopping") return;
     autoConnectAttempted_ = true;
     const bool held = reconnectView_.holdDisconnect;
@@ -2759,13 +3570,16 @@ void MainWindow::toggleConnection() {
         stopRequested_ = true;
         updateConnectionButton();
         poll();
+    } else if (source >= 0) {
+        startSubscription(source);
     } else if (row >= 0 && !cleanupBlocked_) {
         startProfile(row);
     }
 }
 
-bool MainWindow::startProfile(int row) {
-    if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_
+bool MainWindow::startProfile(int row, QJsonObject resume) {
+    if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty()
+        || (cleanupBlocked_ && (resume.isEmpty() || resume != updateResidual_))
         || nativeSession_ || sessionActive_ || (state_ != "disconnected" && state_ != "failed")) return false;
     if (row < 0 || row >= profiles_.size())
         return false;
@@ -2843,6 +3657,8 @@ bool MainWindow::startProfile(int row) {
         return false;
     }
     const QString mode = routingInterfaceValue(profileText, "Mode", "vpn");
+    if (!resume.isEmpty() && (mode != "vpn" ||
+        routingInterfaceValue(profileText, "KillSwitch", "false") != "true")) return false;
     const bool onlyAllowedIPs = routingAllowedIPsOnly(profileText);
     const QString routingConflict = routingCompatibilityError(profileText, capabilities_);
     if (!routingConflict.isEmpty()) {
@@ -2883,7 +3699,7 @@ bool MainWindow::startProfile(int row) {
     connect(process, &QProcess::readyReadStandardError, this, [process] { process->readAllStandardError(); });
     const auto sharedPaths = GeoDataSelection::instance()->paths();
     const auto finished = [this, process, path, generation, profileBytes, geoValidation, sharedPaths,
-                           wireGuardFile, wireGuardData, keyReference](int code, QProcess::ExitStatus status) {
+                           wireGuardFile, wireGuardData, keyReference, resume](int code, QProcess::ExitStatus status) {
         if (validationProcess_ != process || generation != connectionGeneration_) return;
         validationProcess_ = nullptr;
         process->deleteLater();
@@ -2901,11 +3717,14 @@ bool MainWindow::startProfile(int row) {
                 reportCoreUpdateResult(tr("Core was updated, but profile validation failed; reconnection was canceled"));
             reconnectResultProfileId_.clear();
         } else if (unchanged && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
-                   && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
+                   && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_)
+                   && (state_ == "disconnected" || state_ == "failed")) {
             for (const auto &profile : profiles_) {
                 if (QFileInfo(profile.path).absoluteFilePath() == path && QFileInfo::exists(path)) {
                     startReadyPath_ = path;
                     startWireGuardData_ = wireGuardFile ? wireGuardData : QByteArray();
+                    startReadyResume_ = resume;
+                    startReadyXray_ = false;
                     startUsesGeoData_ = geoValidation; startSharedPaths_ = sharedPaths;
                     operation_ = "start";
                     break;
@@ -2986,6 +3805,10 @@ void MainWindow::poll() {
     if (!startReadyPath_.isEmpty()) {
         const QString path = startReadyPath_;
         startReadyPath_.clear();
+        QJsonObject resume;
+        resume.swap(startReadyResume_);
+        const bool xray = startReadyXray_;
+        startReadyXray_ = false;
         QFile file(path);
         const QString profileText = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(64 * 1024 + 1)) : QString();
         const auto info = ProfileStore::connectionInfo(profileText);
@@ -2993,18 +3816,25 @@ void MainWindow::poll() {
         const auto wireGuardData = std::exchange(startWireGuardData_, QByteArray());
         const bool sameKey = wireGuardData.isEmpty()
             || (ProfileStore::readKeyFile(path, ProfileStore::keyFileReference(profileText), &currentKey) && currentKey == wireGuardData);
-        if (!controlBlocked() && !cleanupBlocked_ && !sessionActive_ && !nativeSession_
+        if (!controlBlocked() && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_) && !sessionActive_ && !nativeSession_
             && sameKey
             && (!startUsesGeoData_ || startSharedPaths_ == GeoDataSelection::instance()->paths())
             && (state_ == "disconnected" || state_ == "failed")
-            && QFileInfo::exists(path) && info.backend == ProfileConnectionInfo::Backend::Packet && info.connectable) {
+            && QFileInfo::exists(path) && (xray ? xrayConnectionSupported()
+                : info.backend == ProfileConnectionInfo::Backend::Packet && info.connectable)) {
             if (!QSettings().value("logs/keepPrevious", true).toBool()) log_->clear();
             // With the kill switch, start returns after protection is installed and a
             // handover waits for the previous cleanup; Core recommends 2 minutes.
-            QJsonObject request{{"config", path}};
-            if (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty())
-                request.insert("instance", instance_);
-            core_.request("start", request, 120000);
+            if (resume.isEmpty()) {
+                QJsonObject request{{"config", path}};
+                if (xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
+                    request.insert("instance", instance_);
+                core_.request("start", request, 120000);
+            } else {
+                attemptedResumeProfile_ = resume.value("residual_profile").toString();
+                resume.insert("config", path);
+                core_.request("resume_update", resume, 120000);
+            }
         } else {
             operation_.clear();
             finishGeoDataReconnect(tr("GeoData reconnection canceled before starting the updated profile"));
@@ -3339,15 +4169,18 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         runningCoreVersion_ = runtimeIdentity_.value("version").toString();
         const QString version = runningCoreVersion_;
         updateCoreIdentity();
+        // A staged update applies only to the service instance and Core version it was prepared for.
+        if (!runningCoreVersion_.isEmpty())
+            updater_.discardStagedUnless(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked());
         if (!coreUpdateCheckStarted_ && !version.isEmpty() && updater_.available()) {
             coreUpdateCheckStarted_ = true;
             QTimer::singleShot(3000, this, [this] {
-                if (coreUpdatePrerequisite()) updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+                checkCoreUpdate();
             });
             auto *updateTimer = new QTimer(this);
             updateTimer->setInterval(24 * 60 * 60 * 1000);
             connect(updateTimer, &QTimer::timeout, this, [this] {
-                if (coreUpdatePrerequisite()) updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked());
+                checkCoreUpdate();
             });
             updateTimer->start();
         }
@@ -3365,6 +4198,14 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     handleDiagnosticGeneration(command, status, response);
     if (command.startsWith("diagnostic_")) {
         diagnosticReply(command, response);
+        return;
+    }
+    if (command == "resume_update") {
+        operation_.clear();
+        statusNeeded_ = true;
+        if (!error.isEmpty()) appendLog(tr("Core did not accept the protected VPN resume. Checking service state."));
+        updateConnectionButton();
+        QTimer::singleShot(0, this, &MainWindow::poll);
         return;
     }
     if (command == "auth_pending" || command == "auth_reply") {
@@ -3543,14 +4384,27 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
 }
 
 void MainWindow::completeSynchronization() {
+#ifdef Q_OS_WIN
+    if (!attemptedResumeProfile_.isEmpty() && sessionActive_ && activeProfileId_ == attemptedResumeProfile_
+        && reconnect_.sessionProtected && !reconnect_.recoveryRequired) {
+        cleanupBlocked_ = false;
+        attemptedResumeProfile_.clear();
+        if (serviceRecoveryButton_) serviceRecoveryButton_->hide();
+    }
+#endif
     if (coreUpdateAwaitingResult_ && !coreUpdateCommand_ && !expectedCoreVersionAfterUpdate_.isEmpty()) {
         const QString profileId = reconnectProfileAfterUpdate_;
+        const QString version = expectedCoreVersionAfterUpdate_;
         reconnectResultProfileId_.clear();
         const bool verified = runningCoreVersion_ == expectedCoreVersionAfterUpdate_ && cleanDisconnected();
         coreUpdateAwaitingResult_ = false;
         expectedCoreVersionAfterUpdate_.clear();
         reconnectProfileAfterUpdate_.clear();
-        if (!verified) {
+        if (!updateResidual_.isEmpty()) {
+            reportCoreUpdateResult(runningCoreVersion_ == version
+                ? tr("Core %1 installed and verified; checking protected VPN resume").arg(runningCoreVersion_)
+                : tr("Core update could not be verified; checking protected VPN resume"));
+        } else if (!verified) {
             reportCoreUpdateResult(activeProxyMode() ? tr("Core update could not be verified; proxy was not reconnected") : tr("Core update could not be verified; VPN was not reconnected"));
         } else if (profileId.isEmpty()) {
             reportCoreUpdateResult(tr("Core %1 installed and verified; connection remains disconnected").arg(runningCoreVersion_));
@@ -3574,6 +4428,20 @@ void MainWindow::completeSynchronization() {
         }
     }
     if (startupPreparationPending_) advanceStartupPreparation();
+#ifdef Q_OS_WIN
+    if (!updateResidual_.isEmpty() && !controlBlocked() && operation_.isEmpty() && !sessionActive_) {
+        const QString profile = updateResidual_.value("residual_profile").toString();
+        int match = -1;
+        for (int row = 0; row < profiles_.size(); ++row) {
+            if (!packetProfile(row) || CoreUpdateResume::windowsProfileIdentity(profiles_[row].path) != profile) continue;
+            if (match >= 0) { match = -1; break; }
+            match = row;
+        }
+        if (match >= 0 && CoreUpdateResume::claim(
+                QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation), updateResidual_))
+            startProfile(match, updateResidual_);
+    }
+#endif
     if (!autoConnectAttempted_ && !startupPreparationPending_) {
         autoConnectAttempted_ = true;
         if (cleanDisconnected() && QSettings().value("app/autoConnect", false).toBool()) {
@@ -3624,6 +4492,11 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         if (serviceRecoveryButton_) serviceRecoveryButton_->show();
     }
     activeProfileId_ = session.value("profile_id").toString();
+    updateResidual_ = {};
+#ifdef Q_OS_WIN
+    if (helloReady_ && !development_->local())
+        updateResidual_ = CoreUpdateResume::guard(status, capabilities_, instance_);
+#endif
     if (!reconnectResultProfileId_.isEmpty()) {
         if (state_ == "connected" && activeProfileId_ == reconnectResultProfileId_) {
             reconnectResultProfileId_.clear();
@@ -3771,12 +4644,11 @@ void MainWindow::updateConnectionButton() {
     }
     const bool switchProfile = !held && active && selected && profiles_[row].id != activeProfileId_
         && packetProfile(row) && !cleanupBlocked_;
-    const bool disconnectVpn = reconnectView_.disconnectVpn && active && !switchProfile;
+    const bool warnDisconnect = reconnectView_.warnDisconnect && active && !switchProfile;
     connectButton_->setToolTip(nativeSelected ? nativeUnavailableReason()
-        : disconnectVpn ? tr("Internet will work without VPN protection.") : QString{});
+        : warnDisconnect ? tr("Internet will work without VPN protection.") : QString{});
     connectButton_->setText(!operation_.isEmpty() ? tr("Please wait…")
         : state_ == "stopping" ? tr("Disconnecting…")
-        : disconnectVpn ? tr("Disconnect VPN")
         : active && !switchProfile ? tr("Disconnect") : tr("Connect"));
     const QString mode = active && !switchProfile ? "disconnect" : "connect";
     if (connectButton_->property("mode").toString() != mode) {
@@ -3786,9 +4658,35 @@ void MainWindow::updateConnectionButton() {
     }
     if (retryNowButton_)
         retryNowButton_->setEnabled(helloReady_ && !statusNeeded_ && !controlBlocked() && operation_.isEmpty() && !retryNowRequested_);
-    connectButton_->setEnabled(helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
+    const bool subscriptionSelected = selectedSubscription() >= 0;
+    const auto updateSubscriptionButton = [&](QPushButton *button, int index) {
+        if (index < 0 || !button) return;
+        const bool requiresSourceSyntax = !subscriptions_[index].normalized.isEmpty();
+        const bool supported = xrayConnectionSupported()
+            && (active || !requiresSourceSyntax || xraySourceSyntaxSupported());
+        const bool choice = subscriptions_[index].selected >= 0;
+        const bool enabled = supported && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
+            && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
+            && (active || (choice && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")));
+        const bool warnDisconnect = supported && active && reconnectView_.warnDisconnect;
+        const QString hint = !supported ? tr("This build lacks the Core interface required to connect Xray JSON profiles.")
+            : !active && !choice ? tr("Choose a profile before connecting again.")
+            : warnDisconnect ? tr("Internet will work without VPN protection.") : QString();
+        button->setText(!operation_.isEmpty() ? tr("Please wait…")
+            : state_ == "stopping" ? tr("Disconnecting…")
+            : supported && active ? tr("Disconnect") : tr("Connect"));
+        button->setToolTip(hint);
+        button->parentWidget()->setToolTip(enabled ? QString{} : hint);
+        button->setAttribute(Qt::WA_TransparentForMouseEvents, !enabled && !hint.isEmpty());
+        button->setEnabled(enabled);
+    };
+    connectButton_->parentWidget()->setToolTip({});
+    connectButton_->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    connectButton_->setEnabled(!subscriptionSelected && helloReady_ && !statusNeeded_ && !controlBlocked() && !nativeSession_
         && operation_.isEmpty() && state_ != "stopping" && state_ != "unknown"
         && ((active && !switchProfile) || (selected && canActivateProfile(row))));
+    updateSubscriptionButton(connectButton_, selectedSubscription());
+    updateSubscriptionButton(subscriptionConnectButton_, openSubscription_);
     if (trayMenu_) {
         for (auto *action : trayMenu_->actions())
             if (action->data().isValid()) action->setEnabled(canActivateProfile(action->data().toInt()));
@@ -3800,7 +4698,7 @@ void MainWindow::updateProfileAppearance() {
         auto *item = profileList_->item(row);
         const auto info = profileInfo(row);
         const QString detail = profileDetail(row, info);
-        item->setText(QString("%1\n%2").arg(profiles_[row].name, detail));
+        setProfileRowText(item, profiles_[row].name, detail, true);
         item->setBackground(QColor(appDarkMode() ? "#202937" : "#ffffff"));
         QString color = appDarkMode() ? "#e8edf5" : "#152238";
         QString dotColor = "#94a3b8";
@@ -4045,6 +4943,10 @@ void MainWindow::initTray() {
     tray_->show();
 }
 
+#ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
+bool beginDesktopHandoffLab(bool tray);
+#endif
+
 void MainWindow::rebuildTrayMenu() {
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
@@ -4069,6 +4971,19 @@ void MainWindow::rebuildTrayMenu() {
     trayMenu_->addSeparator();
     auto *open = trayMenu_->addAction(tr("Open Bimeron"));
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
+#ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
+    auto *labUpdate = trayMenu_->addAction(tr("Update Desktop (lab)"));
+    connect(labUpdate, &QAction::triggered, this, [this] {
+        if (!controlBlocked() && !development_->local() && !nativeSession_
+            && helloReady_ && !statusNeeded_ && operation_.isEmpty() && !cleanupBlocked_
+            && beginDesktopHandoffLab(!isVisible())) {
+            core_.cancel();
+            QCoreApplication::exit(0); // The service owns the VPN session.
+        } else {
+            QMessageBox::warning(this, tr("Desktop update"), tr("The verified lab handoff is unavailable."));
+        }
+    });
+#endif
     auto *quit = trayMenu_->addAction(tr("Quit Bimeron"));
     connect(quit, &QAction::triggered, this, &MainWindow::requestShutdown);
 }
@@ -4235,23 +5150,133 @@ void MainWindow::saveDiagnostics() {
     QMessageBox::information(this, tr("Diagnostics"), tr("The report has been saved. It contains no keys, IP addresses, or profile paths."));
 }
 
-bool MainWindow::coreUpdatePrerequisite() {
-    if (nativeSession_ || nativeOwnerBlocked_ || development_->local() || development_->busy() || development_->failed()) return false;
+MainWindow::CoreUpdateGate MainWindow::coreUpdateGate() {
+    if (nativeSession_ || nativeOwnerBlocked_ || development_->local() || development_->busy() || development_->failed())
+        return CoreUpdateGate::Busy;
     if (!updater_.available()) {
         coreUpdateLabel_->setText(tr("Signed updates are not available yet"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
     const QString bundled = coreExecutablePath();
     if (!TrustedCore::protectedExecutable(QCoreApplication::applicationFilePath()) ||
         !TrustedCore::protectedExecutable(bundled)) {
         coreUpdateLabel_->setText(tr("Core updates require a protected system installation of the GUI package"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
     if (!TrustedCore::supportsSourceUpdate(bundled)) {
         coreUpdateLabel_->setText(tr("Update the GUI package to enable safe core updates"));
-        return false;
+        return CoreUpdateGate::Unsupported;
     }
-    return true;
+    return CoreUpdateGate::Allowed;
+}
+
+bool MainWindow::coreUpdatePrerequisite() { return coreUpdateGate() == CoreUpdateGate::Allowed; }
+
+void MainWindow::checkCoreUpdate() {
+    // The confirmation dialog runs a nested event loop; a check must not replace
+    // the staged file it describes.
+    if (coreUpdatePrompting_ || !coreUpdatePrerequisite()) return;
+    updater_.check(runningCoreVersion_, 1, betaUpdatesCheck_->isChecked(), instance_);
+}
+
+QString MainWindow::withStagedCoreUpdate(const QString &message) const {
+    if (!updater_.hasStaged()) return message;
+    return message + QLatin1Char('\n') + tr("Core %1 is ready to install").arg(updater_.stagedVersion());
+}
+
+// Offers the staged Core update. Answering No or any temporary block postpones it:
+// the verified file stays staged and About offers "Install Core <version>".
+// CoreUpdateStaging decides each step; the file is discarded only when it no
+// longer applies or fails its re-check.
+void MainWindow::offerCoreUpdate() {
+    using CoreUpdateStaging::Action;
+    if (!updater_.hasStaged() || updater_.busy() || coreUpdatePrompting_ || coreUpdateCommand_ || coreUpdateAwaitingResult_)
+        return;
+    const QString version = updater_.stagedVersion();
+    const auto connectionBusy = [this] {
+        return !helloReady_ || statusNeeded_ || !operation_.isEmpty() || state_ == "stopping" || cleanupBlocked_;
+    };
+    const auto applies = [this] {
+        return updater_.stagedApplies(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked());
+    };
+    const auto discard = [this] {
+        if (!updater_.discardStagedUnless(runningCoreVersion_, instance_, betaUpdatesCheck_->isChecked()))
+            updater_.discardStaged();
+    };
+    // Prerequisites can fail only temporarily here (a staged file implies they held
+    // for its check, and the -source probe can time out); keep the file either way.
+    const CoreUpdateGate gate = coreUpdateGate();
+    switch (CoreUpdateStaging::beforePrompt(gate == CoreUpdateGate::Allowed, connectionBusy(), applies())) {
+    case Action::Discard:
+        discard();
+        return;
+    case Action::Postpone:
+        coreUpdateLabel_->setText(gate == CoreUpdateGate::Unsupported ? withStagedCoreUpdate(coreUpdateLabel_->text())
+            : tr("Core %1 is ready to install, but it cannot be installed right now. Try again later").arg(version));
+        return;
+    case Action::Proceed:
+        break;
+    }
+    const auto supportsHold = [this] {
+#ifdef BIMERON_PINNED_CORE_UPDATE_HELPER_SHA256
+        return updater_.stagedSupportsUpdateHold()
+            && CoreUpdateResume::supported(capabilities_)
+            && TrustedCore::supportsUpdateHold(coreExecutablePath(), BIMERON_PINNED_CORE_UPDATE_HELPER_SHA256);
+#else
+        return false;
+#endif
+    };
+    const bool keepProtection = supportsHold();
+    const QString confirmedInstance = instance_;
+    const QString confirmedSession = sessionId_;
+    const bool confirmedProtected = reconnect_.sessionProtected;
+    // A held failed run counts as active: the update stops it and the profile starts again.
+    const auto prompt = CoreUpdatePrompt::prompt(version, state_, reconnect_, activeProxyMode(), keepProtection);
+    const bool sessionActive = prompt.reconnect;
+    coreUpdatePrompting_ = true;
+    const bool confirmed = QMessageBox::question(this, tr("Core update ready"), prompt.text,
+                                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    coreUpdatePrompting_ = false;
+    // The staged file may have been discarded while the dialog was open; the updater reported why.
+    if (!updater_.hasStaged() || updater_.stagedVersion() != version) return;
+    const bool busy = connectionBusy();
+    switch (CoreUpdateStaging::afterPrompt(confirmed, busy, !busy && applies(),
+                                           instance_ == confirmedInstance && sessionId_ == confirmedSession
+                                           && reconnect_.sessionProtected == confirmedProtected
+                                           && (!confirmed || keepProtection == supportsHold()))) {
+    case Action::Discard:
+        discard();
+        return;
+    case Action::Postpone:
+        coreUpdateLabel_->setText(confirmed
+            ? tr("The connection changed during confirmation. Core %1 is still ready to install").arg(version)
+            : tr("Core %1 is ready to install").arg(version));
+        return;
+    case Action::Proceed:
+        break;
+    }
+    QString path, digest;
+    if (!updater_.verifyStaged(&path, &digest)) return;
+    autoConnectAttempted_ = true;
+    reconnectProfileAfterUpdate_ = sessionActive ? activeProfileId_ : QString{};
+    expectedCoreVersionAfterUpdate_ = version;
+    updater_.setInstalling(true);
+    coreUpdateCommand_ = true;
+    // runServiceCommand repeats the prerequisite and busy checks before elevating.
+    QStringList arguments = TrustedCore::updateArguments(path, version, digest);
+    if (keepProtection && !arguments.isEmpty()) arguments.append("-keep-kill-switch");
+    if (arguments.isEmpty() || !runServiceCommand(arguments, tr("Updating service"))) {
+        coreUpdateCommand_ = false;
+        reconnectProfileAfterUpdate_.clear();
+        expectedCoreVersionAfterUpdate_.clear();
+        updater_.setInstalling(false);
+        if (CoreUpdateStaging::afterStartFailure(!arguments.isEmpty()) == Action::Discard) updater_.discardStaged();
+        const QString label = coreUpdateLabel_->text();
+        coreUpdateLabel_->setText(withStagedCoreUpdate(
+            label == tr("Update the GUI package to enable safe core updates") ||
+            label == tr("Core updates require a protected system installation of the GUI package")
+                ? label : tr("Core update canceled or could not start")));
+    }
 }
 
 void MainWindow::startRepairSession() {
@@ -4691,7 +5716,17 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
     recoveryCommand_ = false;
     const bool finishedCoreUpdate = coreUpdateCommand_;
     coreUpdateCommand_ = false;
-    if (finishedCoreUpdate) { updater_.setInstalling(false); updater_.discardStaged(); }
+    if (finishedCoreUpdate) {
+        refreshCoreAfterUpdate();
+        updater_.setInstalling(false);
+#ifdef Q_OS_LINUX
+        constexpr bool linuxHelper = true;
+#else
+        constexpr bool linuxHelper = false;
+#endif
+        if (CoreUpdateStaging::afterHelper(exitCode, linuxHelper) == CoreUpdateStaging::Action::Discard)
+            updater_.discardStaged();
+    }
     if (finishedCoreUpdate && exitCode != 0) {
         reconnectProfileAfterUpdate_.clear();
         expectedCoreVersionAfterUpdate_.clear();
@@ -4706,7 +5741,7 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
         serviceStatusLabel_->setText(tr("Service: action canceled"));
         serviceStatusLabel_->setStyleSheet(themedStyle("color: #b54708"));
         appendLog(serviceCommandDescription_ + tr(": action canceled"));
-        if (finishedCoreUpdate) coreUpdateLabel_->setText(tr("Core update canceled"));
+        if (finishedCoreUpdate) coreUpdateLabel_->setText(withStagedCoreUpdate(tr("Core update canceled")));
         refreshServiceStatus();
         return;
     }
@@ -4739,14 +5774,12 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
             coreUpdateLabel_->setText(tr("Core service updated; verifying version and connection state…"));
         }
     }
-    if (finishedCoreUpdate)
-        QTimer::singleShot(500, this, &MainWindow::refreshCoreAfterUpdate);
 }
 
 void MainWindow::refreshCoreAfterUpdate() {
     if (nativeOwnerBlocked_) return;
-    if (core_.busy()) QTimer::singleShot(250, this, &MainWindow::refreshCoreAfterUpdate);
-    else { invalidateConnection(); core_.request("hello"); }
+    invalidateConnection();
+    QTimer::singleShot(0, this, &MainWindow::poll);
 }
 
 void MainWindow::reportCoreUpdateResult(const QString &message) {

@@ -604,6 +604,10 @@ int main(int argc, char **argv) {
         state.write(std::strcmp(argv[2], "start") == 0 ? "4" : "1");
         return 0;
     }
+#ifdef Q_OS_WIN
+    if (qgetenv("QT_QPA_PLATFORM") == "offscreen" && qEnvironmentVariableIsEmpty("QT_QPA_FONTDIR"))
+        qputenv("QT_QPA_FONTDIR", QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts").toUtf8());
+#endif
     if (!QtPlatformPreflight::requestedPlatformAvailable()) return 1;
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
@@ -616,18 +620,28 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
-    if (app.arguments().contains("--wireguard-routing")) {
-        ConnectionManagementTest::wireGuardRouting(qEnvironmentVariable("BIMERON_WIREGUARD_CORE"));
+    const bool packagedImport = app.arguments().contains("--xray-packaged-import");
+    if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
+        require(app.arguments().contains("--visual-check"), "packaged import requires isolated visual-check mode");
+        ConnectionManagementTest::xrayPackagedImport(packagedImport);
         return 0;
     }
-    if (app.arguments().contains("--wireguard-reserved")) {
-        ConnectionManagementTest::wireGuardReservedRuntime();
-        ConnectionManagementTest::wireGuardReservedReal(qEnvironmentVariable("BIMERON_WIREGUARD_RESERVED_CORE"),
-            qEnvironmentVariable("BIMERON_WIREGUARD_LEGACY_CORE"));
+    if (app.arguments().contains("--xray-jsonc-candidate")) {
+        require(!qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE").isEmpty(), "provide the syntax-capable Core CLI");
+        ConnectionManagementTest::xrayJsoncCandidate();
         return 0;
     }
-    if (app.arguments().contains("--geodata-reconnect")) {
-        ConnectionManagementTest::geoDataReconnect();
+    if (app.arguments().contains("--xray-candidate")) {
+        ConnectionManagementTest::xrayCandidate();
+        return 0;
+    }
+    const bool importCandidateHttps = app.arguments().contains("--xray-candidate-import-https");
+    const bool resumeCandidateHttps = app.arguments().contains("--xray-candidate-resume-https");
+    if (importCandidateHttps || resumeCandidateHttps) {
+        require(QFileInfo(qEnvironmentVariable("XDG_DATA_HOME")).isAbsolute(),
+            "provide an isolated absolute XDG_DATA_HOME");
+        QCoreApplication::setApplicationName("DesktopXrayCandidate");
+        ConnectionManagementTest::xrayCandidate(importCandidateHttps, resumeCandidateHttps);
         return 0;
     }
     if (app.arguments().contains("--repair-quit-ownership")) {
@@ -809,6 +823,12 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::serviceDialogPlacement();
     ConnectionManagementTest::geoDataManagerStates();
     ConnectionManagementTest::autoConnectSelector();
+    ConnectionManagementTest::xraySubscriptionFromAddProfile();
+    ConnectionManagementTest::xraySubscriptionNavigation();
+    ConnectionManagementTest::xraySubscriptionSummaryFlags();
+    ConnectionManagementTest::profileEditorInlineFlag();
+    ConnectionManagementTest::xrayManagedHttps();
+    ConnectionManagementTest::xrayJsoncCandidate();
     ConnectionManagementTest::geoDataDefaults();
     ConnectionManagementTest::geoDataRoutingNotice();
     ConnectionManagementTest::sharedGeoDataPreparation();
