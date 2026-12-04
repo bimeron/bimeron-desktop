@@ -33,22 +33,26 @@ struct ActionTrace {
     MSIHANDLE session;
     InstallerPreflight::StageResult desktop, manager, service, status, registered, ui;
     InstallerPreflight::RunningTrace retained;
-    ~ActionTrace() {
+    wchar_t token[300]{};
+    std::wstring summary() const {
+        std::wstring summary(token);
         using InstallerPreflight::StageResult;
         const auto emit = [&](const wchar_t *name, StageResult value) {
             wchar_t line[160]{};
             swprintf_s(line, L"VerifyInstallerCore %ls=%ls code=0x%08lX", name, value.stage, value.code);
-            log(session, INSTALLMESSAGE_INFO, line);
+            summary += L"; ";
+            summary += line;
         };
         emit(L"desktop_closed", desktop); emit(L"scm", manager); emit(L"service", service);
         emit(L"initial_status", status); emit(L"registration", registered); emit(L"ui_level", ui);
         emit(L"retained_process", retained.process); emit(L"retained_file", retained.file);
         emit(L"retained_digest", retained.digest); emit(L"retained_mapping", retained.mapping);
         emit(L"retained_liveness", retained.live);
+        return summary;
     }
 };
 
-void logActionToken(MSIHANDLE session) {
+void sampleActionToken(wchar_t (&line)[300]) {
     const DWORD saved = GetLastError();
     HANDLE raw = nullptr;
     const wchar_t *source = L"thread";
@@ -82,11 +86,9 @@ void logActionToken(MSIHANDLE session) {
                       : rid >= SECURITY_MANDATORY_MEDIUM_RID ? L"medium" : L"below_medium";
         }
     }
-    wchar_t line[300]{};
     swprintf_s(line, L"VerifyInstallerCore token=%ls open=%lu elevation_type=%d type_error=%lu elevated=%d elevation_error=%lu integrity=%ls integrity_error=%lu",
                source, error, typeError ? -1 : int(type), typeError, elevationError ? -1 : int(elevated.TokenIsElevated),
                elevationError, integrity, integrityError);
-    log(session, INSTALLMESSAGE_INFO, line);
     SetLastError(saved);
 }
 
@@ -123,11 +125,14 @@ bool registeredImageMatches(SC_HANDLE service, const std::wstring &path, Install
 }
 
 extern "C" __declspec(dllexport) UINT __stdcall BimeronPreflight(MSIHANDLE session) {
-    logActionToken(session);
     ActionTrace trace{session};
+    sampleActionToken(trace.token);
+    const auto report = [&](INSTALLMESSAGE type, const wchar_t *message) {
+        log(session, type, (std::wstring(message) + L" | " + trace.summary()).c_str());
+    };
     if (!InstallerPreflight::desktopIsClosed()) {
         trace.desktop = {L"refused"};
-        log(session, INSTALLMESSAGE_ERROR,
+        report(INSTALLMESSAGE_ERROR,
             L"Bimeron upgrade_deferred: Desktop may still be running. Disconnect the VPN, "
             L"select Quit from the Bimeron tray menu, and run the MSI again.");
         return ERROR_INSTALL_FAILURE;
@@ -169,7 +174,7 @@ extern "C" __declspec(dllexport) UINT __stdcall BimeronPreflight(MSIHANDLE sessi
 #ifdef BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256
                 if (registered && InstallerPreflight::canRetainRunningCore(path, BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256,
                                                                           status, uiLevel, readStatus, L"3", &trace.retained)) {
-                    log(session, INSTALLMESSAGE_INFO, L"Bimeron acceptance: verified running SOURCE retained");
+                    report(INSTALLMESSAGE_INFO, L"Bimeron acceptance: verified running SOURCE retained");
                     return ERROR_SUCCESS;
                 }
 #endif
@@ -192,7 +197,7 @@ extern "C" __declspec(dllexport) UINT __stdcall BimeronPreflight(MSIHANDLE sessi
             }
         }
     }
-    log(session, INSTALLMESSAGE_ERROR,
+    report(INSTALLMESSAGE_ERROR,
         L"Bimeron upgrade_deferred: the installed Core could not be verified as identical. "
         L"Use the approved Core maintenance procedure before retrying this Desktop package.");
     return ERROR_INSTALL_FAILURE;
