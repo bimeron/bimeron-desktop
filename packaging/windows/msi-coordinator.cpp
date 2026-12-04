@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
         auto pinned = InstallerPreflight::openPinnedFile(path.toStdWString(), digest.toStdString());
         if (pinned) guiImage = HeldStagedMsi::open(path, HeldStagedMsi::identity(pinned.get(), digest));
     }
-    const bool reboot = MsiHandoff::rebootPending();
+    const bool reboot = MsiHandoff::rebootPending(true);
     const QJsonValue unknown(QJsonValue::Null);
     const QJsonObject launch{{"msi_handle", QString::number(quintptr(launchOffer.file.get()))},
         {"process_handle", QString::number(quintptr(installer.get()))}, {"msi_path", stagePath},

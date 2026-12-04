@@ -5,6 +5,7 @@
 #include "../packaging/windows/installer-preflight-digest.h"
 #include "../packaging/windows/installer-preflight-process.h"
 #include "../packaging/windows/msi-handoff-lab-ack.h"
+#include "../packaging/windows/msi-launch.h"
 #include <QDir>
 #include <QThread>
 #include "../src/HeldStagedMsi.h"
@@ -12,6 +13,20 @@
 int main(int argc, char **argv) {
     QCoreApplication app(argc,argv);
 #ifdef Q_OS_WIN
+    const QByteArray rename = QStringLiteral("*1\\??\\C:\\Windows\\appcompat\\Programs\\Amcache.hve.tmp").toUtf8()
+                            + '\0' + "*1!\\??\\C:\\Windows\\appcompat\\Programs\\Amcache.hve" + QByteArray(2, '\0');
+    QByteArray raw;
+    for (char c : rename) { raw.append(c); raw.append('\0'); }
+    const auto clear = [&](LSTATUS status, DWORD type, DWORD size) {
+        return MsiHandoff::managedRenameClear(status, type, reinterpret_cast<const BYTE *>(raw.constData()), size);
+    };
+    const DWORD size = DWORD(raw.size());
+    if (!clear(ERROR_SUCCESS, REG_MULTI_SZ, size) || !clear(ERROR_FILE_NOT_FOUND, 0, 0)
+        || clear(ERROR_ACCESS_DENIED, REG_MULTI_SZ, size) || clear(ERROR_MORE_DATA, REG_MULTI_SZ, size)
+        || clear(ERROR_SUCCESS, REG_SZ, size) || clear(ERROR_SUCCESS, REG_MULTI_SZ, size - 2)
+        || clear(ERROR_SUCCESS, REG_MULTI_SZ, size + 2)) return 90;
+    raw[0] = 'x';
+    if (clear(ERROR_SUCCESS, REG_MULTI_SZ, size)) return 91;
     if (app.arguments().contains("--fake-delayed-terminal")) {
         const int decision = std::getchar();
         return decision == 'x' ? 0 : decision == 'f' ? 1603 : 1;
