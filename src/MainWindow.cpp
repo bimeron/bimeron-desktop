@@ -447,6 +447,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
         if (i == 1) settingsNavigation_ = button;
         navigation->addWidget(button);
     }
+#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
+    msiUpdateButton_ = new QToolButton(sidebar);
+    msiUpdateButton_->setAccessibleName(QStringLiteral("QA91 update Desktop from MSI"));
+    msiUpdateButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    msiUpdateButton_->hide();
+    navigation->addWidget(msiUpdateButton_);
+#endif
     navigation->addStretch();
 
     pages_ = new QStackedWidget;
@@ -3637,6 +3644,10 @@ bool beginDesktopHandoffLab(bool tray);
 #endif
 
 void MainWindow::rebuildTrayMenu() {
+#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
+    msiUpdateButton_->hide();
+    msiUpdateButton_->setDefaultAction(nullptr);
+#endif
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
     trayStatusAction_ = trayMenu_->addAction(tr("Status: %1").arg(nativeOwnerBlocked_ ? nativeStatusLabel_->text() : helloReady_
@@ -3684,6 +3695,10 @@ void MainWindow::rebuildTrayMenu() {
             });
         }
         auto *update = trayMenu_->addAction(tr("Update Desktop from MSI..."));
+#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
+        msiUpdateButton_->setDefaultAction(update);
+        msiUpdateButton_->show();
+#endif
         connect(update, &QAction::triggered, this, [this] {
             const auto instance = instance_;
             const auto slot = msiCoordinator_;
