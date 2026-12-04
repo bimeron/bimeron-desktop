@@ -3,7 +3,7 @@
 #include "HeldStagedMsi.h"
 #include <shlobj.h>
 #include "MsiOriginExit.h"
-#include "msi-launch.h"
+
 #include <msi.h>
 #include "msi-handoff-outcome.h"
 #include "msi-handoff-lab-process.h"
@@ -24,19 +24,7 @@ QString previousProduct() {
     return QString::fromWCharArray(product);
 }
 
-QString registeredGui(const QJsonObject &target) {
-    const auto product = target.value("product_code").toString().toStdWString();
-    const auto component = target.value("gui_component_code").toString().toStdWString();
-    wchar_t package[64]{}, path[32768]{};
-    DWORD length = std::size(package);
-    if (MsiGetProductInfoExW(product.c_str(), nullptr, MSIINSTALLCONTEXT_MACHINE, L"PackageCode",
-                             package, &length) != ERROR_SUCCESS ||
-        QString::fromWCharArray(package, length) != target.value("package_code").toString()) return {};
-    length = std::size(path);
-    if (MsiGetComponentPathExW(product.c_str(), component.c_str(), nullptr, MSIINSTALLCONTEXT_MACHINE,
-                              path, &length) != INSTALLSTATE_LOCAL) return {};
-    return QString::fromWCharArray(path, length);
-}
+
 }
 
 int main(int argc, char **argv) {
@@ -110,40 +98,25 @@ int main(int argc, char **argv) {
         !MsiOriginExit::receive(gui, MsiOriginExit::frame(args[3], args[2], "exit_ack")) ||
         WaitForSingleObject(origin.get(), 15000) != WAIT_OBJECT_0 ||
         !session.originExited(true, MsiHandoff::observedExit(origin.get()))) return 6;
-    InstallerPreflight::FileHandle installer;
-    if (!launchOffer.launchOnce(stagePath, staged, [&](const QString &path, HANDLE) {
-        installer = MsiHandoff::startInstaller(path);
-        return bool(installer);
-    })) return 7;
-    if (WaitForSingleObject(installer.get(), INFINITE) != WAIT_OBJECT_0) return 8;
-    const auto exit = MsiHandoff::observedExit(installer.get());
-    if (!exit) return 8;
-    DWORD length = 0;
-    const auto oldStatus = MsiGetProductInfoExW(oldProduct.toStdWString().c_str(), nullptr,
-        MSIINSTALLCONTEXT_MACHINE, L"PackageCode", nullptr, &length);
-    const QString path = registeredGui(offer.target);
-    const QString digest = offer.target.value("gui_sha256").toString();
-    HeldStagedMsi guiImage;
-    if (!path.isEmpty() && path == QString::fromWCharArray(originalPath, originalLength)) {
-        auto pinned = InstallerPreflight::openPinnedFile(path.toStdWString(), digest.toStdString());
-        if (pinned) guiImage = HeldStagedMsi::open(path, HeldStagedMsi::identity(pinned.get(), digest));
-    }
-    const bool reboot = MsiHandoff::rebootPending();
-    const QJsonValue unknown(QJsonValue::Null);
-    const QJsonObject launch{{"msi_handle", QString::number(quintptr(launchOffer.file.get()))},
-        {"process_handle", QString::number(quintptr(installer.get()))}, {"msi_path", stagePath},
-        {"msi_sha256", staged.value("sha256")}, {"argv", QJsonArray{"/i", stagePath, "/qb!", "/norestart"}}};
-    const QJsonObject terminal{{"exit_code", qint64(*exit)},
-        {"old_registered", oldStatus == ERROR_UNKNOWN_PRODUCT ? QJsonValue(false) :
-            oldStatus == ERROR_SUCCESS ? QJsonValue(true) : unknown},
-        {"new_registered", guiImage.file ? QJsonValue(true) : unknown},
-        {"gui_sha256", guiImage.file ? QJsonValue(digest) : unknown}, {"reboot_pending", reboot}};
-    const auto result = MsiHandoff::terminalResult(exit, oldStatus == ERROR_UNKNOWN_PRODUCT, bool(guiImage.file), reboot);
-    const bool eligible = result == MsiHandoff::MsiResult::Success;
-    const QString outcome = eligible ? "terminal_success" :
-        result == MsiHandoff::MsiResult::Failure ? "terminal_failure" : "unverifiable_final";
-    if (!session.recordTerminal({{"launch", launch}, {"terminal", terminal}}, outcome,
-                                eligible ? "eligible" : "blocked")) return 8;
-    // SOURCE alone launches and enrolls the verified target GUI after durable success.
-    return eligible ? 0 : 9;
+    using Result = MsiCoordinatorAssociation::InstallResult;
+    HWND window = CreateWindowExW(WS_EX_APPWINDOW, L"STATIC", L"Checking the Desktop update...",
+        WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE | SS_CENTER, CW_USEDEFAULT, CW_USEDEFAULT,
+        480, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) return 7;
+    Result result = Result::Unknown;
+    launchOffer.launchOnce(stagePath, staged, [&](const QString &, HANDLE) {
+        result = session.execute(staged, [&] {
+            SetWindowTextW(window, L"Installing the Desktop update...");
+            UpdateWindow(window);
+        });
+        return true;
+    });
+    SetWindowTextW(window, result == Result::Success ? L"Desktop installation verified." :
+        result == Result::Blocked ? L"Desktop installation failed." :
+        L"Installation outcome unknown. Check update history.");
+    UpdateWindow(window);
+    QTimer::singleShot(4000, &app, &QCoreApplication::quit);
+    app.exec();
+    DestroyWindow(window);
+    return result == Result::Success ? 0 : result == Result::Blocked ? 9 : 8;
 }
