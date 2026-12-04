@@ -20,14 +20,19 @@ inline bool send(QLocalSocket &socket, const QByteArray &frame) {
     return true;
 }
 
-inline bool receive(QLocalSocket &socket, const QByteArray &expected) {
+inline bool receive(QLocalSocket &socket, const QByteArray &expected, void (*trace)(const wchar_t *, long long, long long) = nullptr) {
     QDeadlineTimer deadline(3000);
     QByteArray bytes;
     while (bytes.size() < expected.size() && !deadline.hasExpired()) {
-        if (!socket.bytesAvailable() && !socket.waitForReadyRead(int(deadline.remainingTime()))) return false;
+        if (!socket.bytesAvailable() && !socket.waitForReadyRead(int(deadline.remainingTime()))) {
+            if (trace) trace(L"receive.wait_false", socket.bytesAvailable(), socket.error());
+            return false;
+        }
         bytes += socket.read(expected.size() + 1 - bytes.size());
-        if (!expected.startsWith(bytes)) return false;
+        if (!expected.startsWith(bytes)) { if (trace) trace(L"receive.mismatch", bytes.size(), expected.size()); return false; }
     }
-    return bytes == expected && !socket.bytesAvailable();
+    const auto extra = socket.bytesAvailable();
+    if (trace) trace(L"receive.end", bytes.size(), extra);
+    return bytes == expected && !extra;
 }
 }

@@ -1,3 +1,4 @@
+#include "MsiExitTrace.h"
 #include "ControlServerIdentity.h"
 #include "LocalMsiOffer.h"
 #include "HeldStagedMsi.h"
@@ -87,17 +88,28 @@ int main(int argc, char **argv) {
     const auto guiName = (QStringLiteral(R"(\\.\pipe\Bimeron.Desktop.MsiOrigin.)") + args[3]).toStdWString();
     const HANDLE guiRaw = CreateFileW(guiName.c_str(), 0x12019b, 0, nullptr, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (guiRaw == INVALID_HANDLE_VALUE) return 6;
+    if (guiRaw == INVALID_HANDLE_VALUE) { MsiExitTrace::mark(L"origin.open_failed", GetLastError()); return 6; }
     InstallerPreflight::FileHandle guiPipe(guiRaw);
-    if (!gui.setSocketDescriptor(qintptr(guiRaw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) return 6;
+    if (!gui.setSocketDescriptor(qintptr(guiRaw), QLocalSocket::ConnectedState, QIODevice::ReadWrite)) { MsiExitTrace::mark(L"origin.adopt_failed", gui.error()); return 6; }
     guiPipe.release();
     ULONG guiPid = 0;
-    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(gui.socketDescriptor()), &guiPid) ||
-        guiPid != originPid || WaitForSingleObject(origin.get(), 0) != WAIT_TIMEOUT ||
-        !MsiOriginExit::send(gui, MsiOriginExit::frame(args[3], args[2], "prepared_exit_request")) ||
-        !MsiOriginExit::receive(gui, MsiOriginExit::frame(args[3], args[2], "exit_ack")) ||
-        WaitForSingleObject(origin.get(), 15000) != WAIT_OBJECT_0 ||
-        !session.originExited(true, MsiHandoff::observedExit(origin.get()))) return 6;
+    if (!GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(gui.socketDescriptor()), &guiPid)) {
+        MsiExitTrace::mark(L"origin.peer_failed", GetLastError());
+        return 6;
+    }
+    MsiExitTrace::mark(L"origin.peer", guiPid, originPid);
+    if (guiPid != originPid || MsiExitTrace::wait(L"origin.initial_wait", origin.get(), 0) != WAIT_TIMEOUT) return 6;
+    if (!MsiOriginExit::send(gui, MsiOriginExit::frame(args[3], args[2], "prepared_exit_request"))) {
+        MsiExitTrace::mark(L"origin.request_failed", gui.error(), gui.bytesToWrite());
+        return 6;
+    }
+    const bool ack = MsiOriginExit::receive(gui, MsiOriginExit::frame(args[3], args[2], "exit_ack"), MsiExitTrace::mark);
+    MsiExitTrace::mark(L"origin.ack", ack, gui.state());
+    if (!ack || MsiExitTrace::wait(L"origin.final_wait", origin.get(), 15000) != WAIT_OBJECT_0) return 6;
+    const auto exitCode = MsiHandoff::observedExit(origin.get());
+    const bool admitted = session.originExited(true, exitCode);
+    MsiExitTrace::mark(L"origin.exit", exitCode ? static_cast<long long>(*exitCode) : -1, admitted);
+    if (!admitted) return 6;
     using Result = MsiCoordinatorAssociation::InstallResult;
     HWND window = CreateWindowExW(WS_EX_APPWINDOW, L"STATIC", L"Checking the Desktop update...",
         WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE | SS_CENTER, CW_USEDEFAULT, CW_USEDEFAULT,

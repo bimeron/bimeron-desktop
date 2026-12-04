@@ -1,4 +1,5 @@
 #pragma once
+#include "MsiExitTrace.h"
 
 #include "ControlServerIdentity.h"
 #include "TrustedCore.h"
@@ -97,9 +98,17 @@ inline bool start(const QString &msi, const QString &operation, const QJsonObjec
     std::unique_ptr<QLocalSocket> socket(rendezvous.nextPendingConnection());
     rendezvous.close();
     ULONG pid = 0;
-    return socket && GetNamedPipeClientProcessId(reinterpret_cast<HANDLE>(socket->socketDescriptor()), &pid) &&
-        pid == GetProcessId(child.get()) && WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT &&
-        MsiOriginExit::receive(*socket, MsiOriginExit::frame(operation, instance, "prepared_exit_request")) &&
-        MsiOriginExit::send(*socket, MsiOriginExit::frame(operation, instance, "exit_ack"));
+    if (!socket) { MsiExitTrace::mark(L"child.no_connection", 0); return false; }
+    if (!GetNamedPipeClientProcessId(reinterpret_cast<HANDLE>(socket->socketDescriptor()), &pid)) {
+        MsiExitTrace::mark(L"child.peer_failed", GetLastError());
+        return false;
+    }
+    const DWORD expectedPid = GetProcessId(child.get());
+    MsiExitTrace::mark(L"child.peer", pid, expectedPid);
+    if (pid != expectedPid || MsiExitTrace::wait(L"child.initial_wait", child.get(), 0) != WAIT_TIMEOUT) return false;
+    if (!MsiOriginExit::receive(*socket, MsiOriginExit::frame(operation, instance, "prepared_exit_request"), MsiExitTrace::mark)) return false;
+    const bool sent = MsiOriginExit::send(*socket, MsiOriginExit::frame(operation, instance, "exit_ack"));
+    MsiExitTrace::mark(L"child.ack_send", sent, sent ? socket->bytesToWrite() : static_cast<qint64>(socket->error()));
+    return sent;
 }
 }
