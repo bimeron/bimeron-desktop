@@ -1931,6 +1931,8 @@ Quiet admission of a running bundled or signed-compatible retained Core requires
 
 For quiet bundled admission a stopped service must still be stopped with PID zero after hashing. Transitional states defer. Before WiX runs, CPack verifies the final staged Core against the effective digest compiled into the preflight DLL, including a lab override.
 
+The Windows managed update coordinator keeps its authenticated SOURCE connection after prepare. Once the original Desktop has acknowledged exit and the held staged MSI identity still matches, the coordinator sends one execute request. It displays installation progress from SOURCE. Only SOURCE owns the Windows Installer transaction. A lost terminal response leaves the outcome unknown and permits read-only history lookup. Fresh consent for the Core update belongs to the relaunched Desktop.
+
 ### Windows coordinator runtime archive
 
 For source provisioning, build the reviewed coordinator and its architecture-matched runtime into an isolated stage. Run

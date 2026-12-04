@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QDeadlineTimer>
+#include <QEventLoop>
+#include <QTimer>
+#include <functional>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
@@ -27,11 +30,61 @@ public:
         return true;
     }
 
-    bool recordTerminal(QJsonObject witness, const QString &outcome, const QString &corePhase, const QUuid &correlation = QUuid::createUuid()) {
-        if (phase_ != OriginExited) return false;
+    enum class InstallResult { Success, Blocked, Unknown };
+
+    InstallResult execute(const QJsonObject &staged, const std::function<void()> &installing) {
+        if (phase_ != OriginExited) return InstallResult::Unknown;
         phase_ = Finished;
-        witness.insert("origin_exit", QJsonObject{{"ack", true}, {"exit_code", 0}});
-        return exchange("record_msi_core_update_terminal", witness, {}, outcome, corePhase, correlation);
+        const auto id = QUuid::createUuid().toString(QUuid::Id128);
+        const QJsonObject payload{{"origin_exit", QJsonObject{{"ack", true}, {"exit_code", 0}}},
+                                  {"staged_msi", staged}};
+        const QJsonObject request{{"contract", 1}, {"command", "execute_msi_core_update"}, {"id", id},
+                                  {"operation_id", operation_}, {"source_instance", instance_}, {"payload", payload}};
+        const auto frame = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+        if (!socket_ || socket_->state() != QLocalSocket::ConnectedState || socket_->bytesAvailable() ||
+            socket_->bytesToWrite() || socket_->write(frame) != frame.size()) return InstallResult::Unknown;
+        QDeadlineTimer sendDeadline(10000);
+        while (socket_->bytesToWrite()) {
+            if (sendDeadline.hasExpired() || !socket_->waitForBytesWritten(int(sendDeadline.remainingTime())))
+                return InstallResult::Unknown;
+        }
+        bool started = false;
+        QDeadlineTimer deadline(10000);
+        while (true) {
+            if (!socket_->canReadLine()) {
+                if (socket_->bytesAvailable() >= 65536 || socket_->state() != QLocalSocket::ConnectedState)
+                    return InstallResult::Unknown;
+                if (socket_->bytesAvailable() && deadline.isForever()) deadline = QDeadlineTimer(10000);
+                if (deadline.hasExpired()) return InstallResult::Unknown;
+                QEventLoop loop;
+                QTimer timer;
+                timer.setSingleShot(true);
+                QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+                QObject::connect(socket_.get(), &QLocalSocket::readyRead, &loop, &QEventLoop::quit);
+                QObject::connect(socket_.get(), &QLocalSocket::disconnected, &loop, &QEventLoop::quit);
+                if (!deadline.isForever()) timer.start(int(deadline.remainingTime()));
+                loop.exec();
+                continue;
+            }
+            const auto line = socket_->readLine(65537);
+            if (!line.endsWith('\n') || line.size() > 65536 || !line.isValidUtf8() || line.count(':') != 6)
+                return InstallResult::Unknown;
+            auto reply = QJsonDocument::fromJson(line).object();
+            const auto outcome = reply.take("msi_outcome").toString();
+            const auto phase = reply.take("core_phase").toString();
+            if (reply != QJsonObject{{"contract", 1}, {"id", id}, {"operation_id", operation_},
+                                     {"source_instance", instance_}}) return InstallResult::Unknown;
+            if (!started && outcome == "pending" && phase == "installing") {
+                started = true;
+                installing();
+                deadline = QDeadlineTimer(QDeadlineTimer::Forever);
+                continue;
+            }
+            if (socket_->bytesAvailable()) return InstallResult::Unknown;
+            if (started && outcome == "terminal_success" && phase == "eligible") return InstallResult::Success;
+            if (outcome == "terminal_failure" && phase == "blocked") return InstallResult::Blocked;
+            return InstallResult::Unknown;
+        }
     }
 
     bool originExited(bool acknowledged, std::optional<unsigned long> observedExit) {
