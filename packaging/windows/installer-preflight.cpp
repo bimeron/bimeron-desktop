@@ -173,7 +173,7 @@ extern "C" __declspec(dllexport) UINT __stdcall BimeronPreflight(MSIHANDLE sessi
                 };
 #ifdef BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256
                 if (registered && InstallerPreflight::canRetainRunningCore(path, BIMERON_ACCEPTANCE_RETAINED_SOURCE_SHA256,
-                                                                          status, uiLevel, readStatus, L"3", &trace.retained)) {
+                                                                          status, uiLevel, readStatus, uiLevel == L"2" ? L"2" : L"3", &trace.retained)) {
                     report(INSTALLMESSAGE_INFO, L"Bimeron acceptance: verified running SOURCE retained");
                     return ERROR_SUCCESS;
                 }
