@@ -3646,7 +3646,7 @@ bool beginDesktopHandoffLab(bool tray);
 void MainWindow::rebuildTrayMenu() {
 #ifdef BIMERON_QA91_ACCESSIBLE_PICKER
     msiUpdateButton_->hide();
-    msiUpdateButton_->setDefaultAction(nullptr);
+    if (auto *previous = msiUpdateButton_->defaultAction()) msiUpdateButton_->removeAction(previous);
 #endif
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
