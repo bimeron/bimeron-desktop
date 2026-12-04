@@ -8,6 +8,8 @@ static bool scenario(bool deny, bool wrongId) {
     const QString name = "Bimeron.QA91." + QUuid::createUuid().toString(QUuid::Id128);
     std::promise<bool> ready;
     auto listening = ready.get_future();
+    std::promise<void> consumed;
+    auto received = consumed.get_future();
     bool serverOk = false;
     std::jthread server([&] {
         QLocalServer listener;
@@ -23,18 +25,20 @@ static bool scenario(bool deny, bool wrongId) {
                 if (!peer->bytesAvailable() && !peer->waitForReadyRead(3000)) return;
                 if (peer->read(1) != "x") return;
             } else if (payload.size() != 2 || !payload.contains("origin_exit") || !payload.contains("staged_msi")) return;
+            QByteArray batch;
             auto reply = [&](const char *outcome, const char *phase) {
                 req["msi_outcome"] = outcome;
                 req["core_phase"] = phase;
                 if (step && wrongId) req["id"] = "foreign";
-                peer->write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+                batch += QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
             };
             if (!step) reply("pending", "prepared");
             else if (deny) reply("terminal_failure", "blocked");
             else { reply("pending", "installing"); reply("terminal_success", "eligible"); }
-            if (!peer->waitForBytesWritten(3000)) return;
+            if (peer->write(batch) != batch.size()) return;
+            while (peer->bytesToWrite()) if (!peer->waitForBytesWritten(3000)) return;
         }
-        serverOk = true;
+        serverOk = received.wait_for(std::chrono::seconds(12)) == std::future_status::ready;
     });
     if (!listening.get()) return false;
     auto socket = std::make_unique<QLocalSocket>();
@@ -45,6 +49,7 @@ static bool scenario(bool deny, bool wrongId) {
     int progress = 0;
     using Result = MsiCoordinatorAssociation::InstallResult;
     auto r = session.execute({}, [&]{ ++progress; });
+    consumed.set_value();
     server.join();
     return serverOk && progress == (!deny && !wrongId) &&
         r == (wrongId ? Result::Unknown : deny ? Result::Blocked : Result::Success) &&
