@@ -1935,6 +1935,8 @@ The acceptance-only TARGET MSI checks the independently pinned running SOURCE at
 
 For isolated Windows acceptance builds, enable `BIMERON_QA91_ACCESSIBLE_PICKER` on the SOURCE Desktop to expose the full MSI path field to UI Automation. The default build opens the native file picker. Both paths use the existing offer verification and consent flow.
 
+On an isolated TARGET build, `BIMERON_QA91_ACCESSIBLE_REVIEW` exposes the existing pending-update review action in the sidebar when the tray offers it. The standard confirmation dialog still requires a fresh decision. The option defaults to off.
+
 ### Windows coordinator runtime archive
 
 For source provisioning, build the reviewed coordinator and its architecture-matched runtime into an isolated stage. Run

@@ -447,12 +447,16 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), core_(this) {
         if (i == 1) settingsNavigation_ = button;
         navigation->addWidget(button);
     }
-#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
-    msiUpdateButton_ = new QToolButton(sidebar);
-    msiUpdateButton_->setAccessibleName(QStringLiteral("QA91 update Desktop from MSI"));
-    msiUpdateButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    msiUpdateButton_->hide();
-    navigation->addWidget(msiUpdateButton_);
+#if defined(BIMERON_QA91_ACCESSIBLE_PICKER) || defined(BIMERON_QA91_ACCESSIBLE_REVIEW)
+    msiQaActionButton_ = new QToolButton(sidebar);
+#ifdef BIMERON_QA91_ACCESSIBLE_REVIEW
+    msiQaActionButton_->setAccessibleName(QStringLiteral("QA91 review pending Core update"));
+#else
+    msiQaActionButton_->setAccessibleName(QStringLiteral("QA91 update Desktop from MSI"));
+#endif
+    msiQaActionButton_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    msiQaActionButton_->hide();
+    navigation->addWidget(msiQaActionButton_);
 #endif
     navigation->addStretch();
 
@@ -3644,9 +3648,9 @@ bool beginDesktopHandoffLab(bool tray);
 #endif
 
 void MainWindow::rebuildTrayMenu() {
-#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
-    msiUpdateButton_->hide();
-    if (auto *previous = msiUpdateButton_->defaultAction()) msiUpdateButton_->removeAction(previous);
+#if defined(BIMERON_QA91_ACCESSIBLE_PICKER) || defined(BIMERON_QA91_ACCESSIBLE_REVIEW)
+    msiQaActionButton_->hide();
+    if (auto *previous = msiQaActionButton_->defaultAction()) msiQaActionButton_->removeAction(previous);
 #endif
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
@@ -3689,6 +3693,10 @@ void MainWindow::rebuildTrayMenu() {
         if (opIndex > 0 && args.count("--msi-core-operation") == 1 &&
             ControlServerIdentity::lowerHex(args.value(opIndex + 1), 32)) {
             auto *review = trayMenu_->addAction(tr("Review pending Core update"));
+#ifdef BIMERON_QA91_ACCESSIBLE_REVIEW
+            msiQaActionButton_->setDefaultAction(review);
+            msiQaActionButton_->show();
+#endif
             connect(review, &QAction::triggered, this, [this, operation = args.value(opIndex + 1)] {
                 if (helloReady_ && !development_->local() && !controlBlocked())
                     appendLog(MsiGuiConsent::prompt(this, operation, instance_));
@@ -3696,8 +3704,8 @@ void MainWindow::rebuildTrayMenu() {
         }
         auto *update = trayMenu_->addAction(tr("Update Desktop from MSI..."));
 #ifdef BIMERON_QA91_ACCESSIBLE_PICKER
-        msiUpdateButton_->setDefaultAction(update);
-        msiUpdateButton_->show();
+        msiQaActionButton_->setDefaultAction(update);
+        msiQaActionButton_->show();
 #endif
         connect(update, &QAction::triggered, this, [this] {
             const auto instance = instance_;

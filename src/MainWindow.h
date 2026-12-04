@@ -281,8 +281,8 @@ private:
     int gearRow_ = -1;
     QTextEdit *log_ = nullptr;
     QSystemTrayIcon *tray_ = nullptr;
-#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
-    QToolButton *msiUpdateButton_ = nullptr;
+#if defined(BIMERON_QA91_ACCESSIBLE_PICKER) || defined(BIMERON_QA91_ACCESSIBLE_REVIEW)
+    QToolButton *msiQaActionButton_ = nullptr;
 #endif
     QMenu *trayMenu_ = nullptr;
     QAction *trayStatusAction_ = nullptr;
