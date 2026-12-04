@@ -92,6 +92,14 @@ int main(int argc, char **argv) {
     const auto selfHash = InstallerCore::digest(self).toStdString();
     const auto stable = [&](SERVICE_STATUS_PROCESS &result) { result = live; return true; };
     const auto changed = [&](SERVICE_STATUS_PROCESS &result) { result = live; ++result.dwProcessId; return true; };
+    InstallerPreflight::RunningTrace goodTrace, badTrace;
+    if (!canRetainRunningCore(selfPath, selfHash, live, L"3", stable, L"3", &goodTrace)
+        || std::wstring_view(goodTrace.mapping.stage) != L"class44" || goodTrace.mapping.code != 0
+        || goodTrace.live.code != WAIT_TIMEOUT
+        || canRetainRunningCore(selfPath, std::string(64, '0'), live, L"3", stable, L"3", &badTrace)
+        || std::wstring_view(badTrace.digest.stage) != L"mismatch"
+        || std::wstring_view(badTrace.mapping.stage) != L"not_run"
+        || std::wstring_view(badTrace.live.stage) != L"not_run") return 92;
     if (!canRetainRunningCore(selfPath, selfHash, live, L"2", stable)
         || !canRetainRunningCore(selfPath, selfHash, live, L"3", stable, L"3")
         || canRetainRunningCore(selfPath, selfHash, live, L"2", stable, L"3")
