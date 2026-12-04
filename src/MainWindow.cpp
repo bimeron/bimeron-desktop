@@ -3698,7 +3698,25 @@ void MainWindow::rebuildTrayMenu() {
                     appendLog(tr("Desktop update: source service verification failed"));
                 return;
             }
+#ifdef BIMERON_QA91_ACCESSIBLE_PICKER
+            QDialog dialog(this);
+            dialog.setWindowTitle(tr("Select Desktop update"));
+            QVBoxLayout layout(&dialog);
+            QLineEdit field;
+            field.setAccessibleName(QStringLiteral("QA91 benign MSI full path"));
+            layout.addWidget(&field);
+            QDialogButtonBox buttons(QDialogButtonBox::Open | QDialogButtonBox::Cancel);
+            buttons.button(QDialogButtonBox::Open)->setAccessibleName(QStringLiteral("QA91 accept benign path"));
+            buttons.button(QDialogButtonBox::Cancel)->setAccessibleName(QStringLiteral("QA91 cancel benign selection"));
+            layout.addWidget(&buttons);
+            connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+            connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            if (dialog.exec() != QDialog::Accepted) return;
+            const QString path = field.text();
+            if (!QFileInfo(path).isAbsolute() || !path.endsWith(QStringLiteral(".msi"), Qt::CaseInsensitive)) return;
+#else
             const auto path = QFileDialog::getOpenFileName(this, tr("Select Desktop update"), {}, tr("Windows Installer (*.msi)"));
+#endif
             if (path.isEmpty()) return;
             auto *client = new CoreClient(this);
             connect(client, &CoreClient::failed, this, [this, client] {

@@ -1933,6 +1933,8 @@ For quiet bundled admission a stopped service must still be stopped with PID zer
 
 The acceptance-only TARGET MSI checks the independently pinned running SOURCE at basic and silent UI levels, including direct installation. The UI level grants no update authority. The Windows managed update coordinator keeps its authenticated SOURCE connection after prepare. Once the original Desktop has acknowledged exit and the held staged MSI identity still matches, the coordinator sends one execute request. It displays installation progress from SOURCE. Only SOURCE owns the Windows Installer transaction. A lost terminal response leaves the outcome unknown and permits read-only history lookup. Fresh consent for the Core update belongs to the relaunched Desktop.
 
+For isolated Windows acceptance builds, enable `BIMERON_QA91_ACCESSIBLE_PICKER` on the SOURCE Desktop to expose the full MSI path field to UI Automation. The default build opens the native file picker. Both paths use the existing offer verification and consent flow.
+
 ### Windows coordinator runtime archive
 
 For source provisioning, build the reviewed coordinator and its architecture-matched runtime into an isolated stage. Run

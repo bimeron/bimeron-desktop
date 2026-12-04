@@ -54,6 +54,12 @@ set(BIMERON_DESKTOP_SOURCES
     src/WireGuardForm.cpp src/WireGuardForm.h
 )
 qt_add_executable(bimeron-desktop WIN32 src/main.cpp ${BIMERON_DESKTOP_SOURCES})
+if(WIN32)
+    option(BIMERON_QA91_ACCESSIBLE_PICKER "Use the addressable MSI path field for isolated Windows acceptance" OFF)
+    if(BIMERON_QA91_ACCESSIBLE_PICKER)
+        target_compile_definitions(bimeron-desktop PRIVATE BIMERON_QA91_ACCESSIBLE_PICKER)
+    endif()
+endif()
 file(GLOB_RECURSE BIMERON_ICON_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.ico"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.png"
