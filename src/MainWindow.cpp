@@ -556,6 +556,8 @@ void discardProcess(QProcess *process, QObject *owner) {
 }
 
 MainWindow::~MainWindow() {
+    // QWidget can emit a focus change after MainWindow's profile data is destroyed.
+    disconnect(qApp, &QApplication::focusChanged, profileList_, nullptr);
     // Children are destroyed after this body; stop callbacks and reap running
     // helpers here so their destructors never see a live process.
     for (auto *process : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {

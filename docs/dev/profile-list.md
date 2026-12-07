@@ -21,6 +21,8 @@ label and the flag positions stay fixed. At narrow widths, each label elides
 before the first visible action and expands when the actions are hidden.
 Check that an unknown protocol draws one red warning and that the name,
 warning and focus indicator remain readable in light and dark themes.
+Close the window with a subscription row focused to check focus handling
+during teardown.
 
 The selected row uses a green background only when it represents the active
 connected profile. It uses #E4F5EB in light mode and #28463A in dark mode.
