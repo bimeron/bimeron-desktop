@@ -671,13 +671,20 @@ struct ConnectionManagementTest {
         if (previousRoot.isNull()) qunsetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
         else qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", previousRoot);
 
-        // Visual-check isolates the store and fixture CA. Restore ordinary polling for the real service.
+        // Visual-check skips the startup probes, so discover the CLI and poll the real service explicitly.
+        window.probeXrayCapabilities();
         QTimer poll(&window);
         QObject::connect(&poll, &QTimer::timeout, &window, &MainWindow::poll);
         poll.start(250);
-        require(waitFor([&] {
+        const bool ready = waitFor([&] {
             return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported();
-        }, 12000) && window.cleanDisconnected(), "real Core CLI and service advertise v1 and the VPN is idle");
+        }, 12000) && window.cleanDisconnected();
+        if (!ready) {
+            qWarning("Candidate preflight helloReady=%d statusNeeded=%d validationSupported=%d serviceXrayV1=%d cleanDisconnected=%d",
+                window.helloReady_, window.statusNeeded_, window.xrayValidationSupported(),
+                window.capabilities_.value("xrayJsonSubscription").toInt() == 1, window.cleanDisconnected());
+        }
+        require(ready, "real Core CLI and service advertise v1 and the VPN is idle");
         QString error;
         require(window.importSubscription(url, true, "Scheduled VPN candidate", {}, &error)
             && window.subscriptions_.size() == 1 && window.subscriptions_.first().single
