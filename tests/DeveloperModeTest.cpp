@@ -278,6 +278,20 @@ static void testServerIdentity() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && std::strcmp(argv[1], "subscription") == 0 && std::strcmp(argv[2], "preview") == 0) {
+        QFile input;
+        if (!input.open(stdin, QIODevice::ReadOnly)) return 1;
+        const auto document = QJsonDocument::fromJson(input.read(XraySubscription::MaxBytes + 1));
+        const auto entries = document.isObject() ? QJsonArray{document.object()} : document.array();
+        if (entries.isEmpty()) return 1;
+        QJsonArray results;
+        for (int row = 0; row < entries.size(); ++row) results.append(QJsonObject{{"index", row}});
+        const QJsonObject preview{{"version", 1}, {"sourceShape", document.isObject() ? "object" : "array"},
+            {"normalized", QString::fromUtf8(document.toJson(QJsonDocument::Compact))}, {"entries", results}};
+        const auto output = QJsonDocument(preview).toJson(QJsonDocument::Compact);
+        QThread::msleep(300);
+        return std::fwrite(output.constData(), 1, output.size(), stdout) == size_t(output.size()) ? 0 : 1;
+    }
     // Manual VM acceptance helpers for docs/control-server-identity.md; CTest never runs them.
     if (argc >= 2 && std::strcmp(argv[1], "--control-probe") == 0) {
         QCoreApplication app(argc, argv);

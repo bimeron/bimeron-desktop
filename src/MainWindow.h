@@ -20,6 +20,8 @@
 #include <QSet>
 #include <QJsonArray>
 #include <QDialog>
+#include <functional>
+#include <optional>
 
 class QProgressBar;
 class QTabWidget;
@@ -32,6 +34,7 @@ class QProcess;
 class QSystemTrayIcon;
 class QTimer;
 class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QStackedWidget;
 class QTextEdit;
@@ -69,6 +72,12 @@ private:
     bool createXrayProfile(QWidget *parent, const Subscription *saved = nullptr, int editIndex = -1);
     void editSubscription(int index);
     void refreshSubscription(int index, QWidget *parent = nullptr);
+    using SubscriptionUpdateDone = std::function<void(const QString &error, bool changed, bool selectionLost)>;
+    void startSubscriptionUpdate(int index, const QString &location, QWidget *parent,
+                                 SubscriptionUpdateDone done, std::optional<int> intervalHours = std::nullopt);
+    void renderSubscriptionRow(QListWidgetItem *item, const Subscription &source);
+    void renderOpenSubscription();
+    void cancelSubscriptionUpdate();
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();
@@ -80,6 +89,7 @@ private:
     bool xraySourceSyntaxSupported() const;
     QJsonArray coreSubscriptionEntries(const QByteArray &payload, int entries) const;
     bool validateSubscription(Subscription &source, QString &error) const;
+    bool finishSubscriptionValidation(Subscription &source, const QJsonArray &results, bool coreSupported, QString &error) const;
     QByteArray coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const;
     void startSubscription(int index);
     void populateAutoConnectSelector();
@@ -284,6 +294,7 @@ private:
     int openSubscription_ = -1;
     int subscriptionReturnScroll_ = 0;
     bool subscriptionBusy_ = false;
+    QObject *subscriptionUpdate_ = nullptr;
     QListWidget *profileList_ = nullptr;
     QListWidget *subscriptionList_ = nullptr;
     QLabel *subscriptionHeader_ = nullptr;

@@ -1204,7 +1204,10 @@ struct ConnectionManagementTest {
 
         writeResponse(QJsonArray{second, first});
         window.refreshSubscription(0);
-        require(window.subscriptions_[0].selected == 0, "HTTPS refresh keeps the unique exact match after reordering");
+        require(window.subscriptionUpdate_ && window.subscriptions_[0].selected == 1,
+            "manual refresh returns before the HTTPS snapshot is applied");
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000)
+            && window.subscriptions_[0].selected == 0, "HTTPS refresh keeps the unique exact match after reordering");
         ProfileStore reopened(root.filePath("profiles"));
         QString error;
         const auto saved = reopened.loadSubscriptions(&error);
@@ -1214,11 +1217,13 @@ struct ConnectionManagementTest {
         require(ProfileStore::writeConfig(response, "{}"), "write malformed managed response");
         respond(QMessageBox::Ok);
         window.refreshSubscription(0);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "invalid HTTPS refresh finishes");
         require(window.subscriptions_[0].entries == saved[0].entries && window.subscriptions_[0].selected == 0,
             "invalid HTTPS refresh keeps the saved list and selection");
         writeResponse(QJsonArray{second, second});
         respond(QMessageBox::Ok);
         window.refreshSubscription(0);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "ambiguous HTTPS refresh finishes");
         require(window.subscriptions_[0].selected == -1, "ambiguous HTTPS refresh requires another choice");
 
         window.openSubscription(0);
@@ -1235,6 +1240,7 @@ struct ConnectionManagementTest {
                 interval->setCurrentIndex(interval->findData(hours));
                 buttons->button(QDialogButtonBox::Save)->click();
                 if (expectError) {
+                    require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "HTTPS URL edit finishes");
                     auto *error = edit->findChild<QLabel *>("subscriptionEditError");
                     require(error->isVisible() && field->text() == location, "failed HTTPS edit keeps draft and displays feedback");
                     buttons->button(QDialogButtonBox::Cancel)->click();
@@ -1313,6 +1319,7 @@ struct ConnectionManagementTest {
             require(!refresh->isEnabled(), "a URL draft cannot refresh the saved source");
             field->setText(url);
             refresh->click();
+            require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "editor refresh finishes");
             edit->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
         });
         window.editSubscription(2);
@@ -1328,6 +1335,7 @@ struct ConnectionManagementTest {
             "scheduled source retains its delay and timestamps across reload");
         respond(QMessageBox::Ok);
         window.refreshSubscription(2);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "identical HTTPS refresh finishes");
         const auto unchangedObject = reopened.loadSubscriptions().at(2);
         require(unchangedObject.payload == updatedObject && unchangedObject.refresh.intervalHours == 1
             && unchangedObject.refresh.lastSuccess > schedule.lastSuccess && unchangedObject.refresh.retryDelaySeconds == 0
@@ -1336,10 +1344,43 @@ struct ConnectionManagementTest {
         writeResponse(QJsonArray{first});
         respond(QMessageBox::Ok);
         window.refreshSubscription(2);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "standalone HTTPS refresh finishes");
         const auto retainedObject = reopened.loadSubscriptions().at(2);
         require(retainedObject.single && retainedObject.selected == 0 && retainedObject.payload == updatedObject
             && retainedObject.refresh == unchangedObject.refresh && window.subscriptions_[2].payload == updatedObject,
             "array response preserves the saved object and schedule");
+
+        require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write background object response");
+        window.profileList_->setCurrentRow(0);
+        window.profileList_->setFocus();
+        const auto heldRow = window.profileList_->currentItem();
+        const auto heldFocus = QApplication::focusWidget();
+        window.validationExecutable_ = window.xrayCliExecutable_ = QCoreApplication::applicationFilePath();
+        window.xrayCliSourceSyntax_ = true;
+        bool backgroundFinished = false;
+        window.startSubscriptionUpdate(2, url, nullptr, [&](const QString &failure, bool changed, bool selectionLost) {
+            require(failure.isEmpty() && changed && !selectionLost, "background refresh succeeds");
+            backgroundFinished = true;
+        });
+        require(window.subscriptionUpdate_ && !QApplication::activeModalWidget(), "background refresh is silent");
+        require(waitFor([&] {
+            const auto *job = window.subscriptionUpdate_;
+            const auto *process = job ? job->findChild<QProcess *>() : nullptr;
+            return process && process->state() == QProcess::Running;
+        }, 26000) && !backgroundFinished && window.subscriptions_[2].payload == updatedObject,
+            "event processing continues while Core validates the candidate");
+        require(waitFor([&] { return backgroundFinished; }, 26000)
+            && window.profileList_->currentItem() == heldRow && QApplication::focusWidget() == heldFocus
+            && reopened.loadSubscriptions().at(2).entries.first() == first,
+            "background refresh persists without moving focus or selection");
+
+        require(ProfileStore::writeConfig(response, updatedObject), "write canceled object response");
+        window.refreshSubscription(2);
+        auto *progress = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        require(progress && progress->findChild<QProgressBar *>("subscriptionDownloadProgress"), "manual refresh exposes Cancel");
+        progress->reject();
+        require(!window.subscriptionUpdate_ && reopened.loadSubscriptions().at(2).entries.first() == first,
+            "canceling refresh preserves the previous snapshot");
     }
 
     static void profileEditorInlineFlag() {
@@ -1558,12 +1599,18 @@ struct ConnectionManagementTest {
         window.subscriptions_[0].location = path;
         const QJsonArray replacement{entry};
         auto respond = [&](QMessageBox::StandardButton button) {
-            QTimer::singleShot(0, &window, [button] {
+            auto *timer = new QTimer(&window);
+            QObject::connect(timer, &QTimer::timeout, &window, [timer, button] {
                 auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                require(box && box->button(button), "subscription refresh confirmation");
+                if (!box) return;
+                timer->stop();
+                timer->deleteLater();
+                require(box->button(button), "subscription refresh confirmation");
                 box->button(button)->click();
             });
+            timer->start(10);
             window.sourceRefresh_->click();
+            require(waitFor([&] { return !window.subscriptionUpdate_; }), "local source refresh finishes");
         };
         respond(QMessageBox::Ok);
         require(window.subscriptions_[0].entries.size() == 2, "read failure retains entries");
@@ -1575,6 +1622,7 @@ struct ConnectionManagementTest {
         window.sessionActive_ = true;
         window.activeProfileId_ = "fixture-active-profile";
         window.sourceRefresh_->click();
+        require(waitFor([&] { return !window.subscriptionUpdate_; }), "replacement source refresh finishes");
         require(window.subscriptions_[0].entries == replacement, "refresh applies replacement without confirmation");
         require(window.sessionActive_ && window.activeProfileId_ == "fixture-active-profile" && window.operation_.isEmpty(),
             "refresh leaves the active connection untouched");
