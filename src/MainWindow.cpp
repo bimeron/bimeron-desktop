@@ -2262,7 +2262,8 @@ void MainWindow::updateProfileActions() {
     const int index = selectedSubscription();
     const bool source = index >= 0;
     const bool group = source && !subscriptions_[index].single;
-    const bool refreshable = group && !subscriptions_[index].location.isEmpty();
+    const bool refreshable = source && (group || subscriptions_[index].remote)
+        && !subscriptions_[index].location.isEmpty();
     if (openListButton_) openListButton_->setVisible(group);
     if (removeProfileButton_) removeProfileButton_->setEnabled(item && item->isSelected());
     const QWidget *focus = QApplication::focusWidget();
@@ -2373,7 +2374,7 @@ int restoredSubscriptionSelection(const Subscription &source, const Subscription
 
 void MainWindow::editSubscription(int index) {
     if (subscriptionBusy_ || openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
-    const Subscription saved = subscriptions_.at(index);
+    Subscription saved = subscriptions_.at(index);
     if (!saved.remote) {
         if (saved.location.isEmpty()) createXrayProfile(this, &saved, index);
         return;
@@ -2390,6 +2391,18 @@ void MainWindow::editSubscription(int index) {
     label->setBuddy(url);
     layout->addWidget(label);
     layout->addWidget(url);
+    auto *intervalLabel = new QLabel(tr("Refresh interval"));
+    auto *interval = new QComboBox;
+    interval->setObjectName("subscriptionRefreshInterval");
+    interval->addItems({tr("Manual"), tr("Every hour"), tr("Every 6 hours"), tr("Every day")});
+    intervalLabel->setBuddy(interval);
+    interval->setEnabled(false);
+    auto *intervalHint = new QLabel(tr("Automatic refresh is unavailable."));
+    intervalHint->setWordWrap(true);
+    interval->setAccessibleDescription(intervalHint->text());
+    layout->addWidget(intervalLabel);
+    layout->addWidget(interval);
+    layout->addWidget(intervalHint);
     auto *feedback = new QLabel;
     feedback->setObjectName("subscriptionEditError");
     feedback->setWordWrap(true);
@@ -2403,6 +2416,8 @@ void MainWindow::editSubscription(int index) {
     clone->setObjectName("cloneSubscription");
     clone->setFocusPolicy(Qt::StrongFocus);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    auto *refresh = buttons->addButton(tr("Update now"), QDialogButtonBox::ActionRole);
+    refresh->setObjectName("refreshSubscriptionNow");
     auto *actions = new QHBoxLayout;
     actions->addWidget(clone);
     actions->addStretch();
@@ -2410,6 +2425,13 @@ void MainWindow::editSubscription(int index) {
     layout->addLayout(actions);
 
     connect(url, &QLineEdit::textChanged, feedback, &QWidget::hide);
+    connect(url, &QLineEdit::textChanged, refresh, [&, refresh](const QString &text) {
+        refresh->setEnabled(text.trimmed() == saved.location);
+    });
+    connect(refresh, &QPushButton::clicked, &dialog, [&] {
+        refreshSubscription(index, &dialog);
+        saved = subscriptions_.at(index);
+    });
     connect(clone, &QToolButton::clicked, &dialog, [&] {
         if (createXrayProfile(&dialog, &saved)) dialog.accept();
     });
@@ -2458,27 +2480,30 @@ void MainWindow::editSubscription(int index) {
     dialog.exec();
 }
 
-void MainWindow::refreshSubscription(int index) {
+void MainWindow::refreshSubscription(int index, QWidget *parent) {
     if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const auto &source = subscriptions_[index];
-    if (source.location.isEmpty() || source.single) return;
+    if (source.location.isEmpty() || (source.single && !source.remote)) return;
+    if (!parent) parent = this;
     QString error;
     Subscription refreshed;
-    refreshed.payload = readSubscription(this, source.location, source.remote, &error);
+    refreshed.payload = readSubscription(parent, source.location, source.remote, &error);
     if (refreshed.payload.isEmpty() || !validateSubscription(refreshed, error)) {
-        if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+        if (!error.isEmpty()) QMessageBox::warning(parent, tr("Refresh subscription"), error);
         return;
     }
-    if (refreshed.single) {
-        QMessageBox::warning(this, tr("Refresh subscription"), tr("Expected an Xray JSON array. The previous list was retained."));
+    if (refreshed.single != source.single) {
+        QMessageBox::warning(parent, tr("Refresh subscription"),
+            source.single ? tr("Expected an Xray JSON object. The previous profile was retained.")
+                          : tr("Expected an Xray JSON array. The previous list was retained."));
         return;
     }
     const auto &entries = refreshed.entries;
     const auto &diagnostics = refreshed.diagnostics;
     const int selected = restoredSubscriptionSelection(source, refreshed);
     if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
-        QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
+        QMessageBox::information(parent, tr("Refresh subscription"), tr("The subscription is up to date."));
         return;
     }
     const bool selectionLost = source.selected >= 0 && selected < 0;
@@ -2488,13 +2513,16 @@ void MainWindow::refreshSubscription(int index) {
     sources[index].normalized = refreshed.normalized;
     sources[index].selected = selected;
     sources[index].diagnostics = diagnostics;
-    if (!saveSubscriptions(std::move(sources))) return;
+    if (!saveSubscriptions(std::move(sources), &error)) {
+        QMessageBox::warning(parent, tr("Refresh subscription"), error);
+        return;
+    }
     const int scroll = profileList_->verticalScrollBar()->value();
     rebuildSubscriptionRows();
     profileList_->setCurrentRow(profiles_.size() + index);
     profileList_->verticalScrollBar()->setValue(scroll);
     if (selectionLost)
-        QMessageBox::information(this, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
+        QMessageBox::information(parent, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
 }
 
 void MainWindow::addProfile() {

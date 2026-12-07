@@ -68,7 +68,7 @@ private:
                             QString *feedback = nullptr, const Subscription *snapshot = nullptr);
     bool createXrayProfile(QWidget *parent, const Subscription *saved = nullptr, int editIndex = -1);
     void editSubscription(int index);
-    void refreshSubscription(int index);
+    void refreshSubscription(int index, QWidget *parent = nullptr);
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();

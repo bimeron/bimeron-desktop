@@ -96,6 +96,10 @@ On Linux and Windows, Connect requires v1 from both the local CLI probe and the 
 
 ## Editing imported HTTPS sources
 
+The [first stage of Desktop #112](https://github.com/bimeron/bimeron-desktop/issues/112) adds **Update now** to the HTTPS source editor for objects and arrays. It refreshes the saved URL and is disabled while the URL has unsaved changes. The row refresh button and F5 also support HTTPS objects. A response must preserve the saved shape. Download, validation and write failures preserve the snapshot and selection. Active connections continue using their staged configuration. A clone made after a successful refresh uses the updated snapshot.
+
+The HTTPS editor shows a disabled refresh interval with Manual selected. The prepared choices are Manual, Every hour, Every 6 hours and Every day. Interval changes and refresh timestamps depend on later stages that add storage and scheduling.
+
 Desktop issue [113](https://github.com/bimeron/bimeron-desktop/issues/113) extends the existing row pencil to imported HTTPS sources. The URL dialog opens with the saved URL. Cancel and an unchanged trimmed URL leave the store untouched and do not fetch. Save downloads and validates a different URL before committing its location and snapshot together. The original object or array shape is required. For arrays, an exact and unique usable match restores the prior selection. For objects, the standalone entry remains selected. A download, validation or write failure keeps the saved source and URL draft available. Active connections retain their staged configuration.
 
 The icon-only Clone action opens the existing Xray JSON editor with the entire last saved payload. Saving creates an independent local source without fetching either URL and selects the new source. Canceling the editor returns to the URL draft. The left-side Clone button and right-side Save and Cancel buttons support keyboard navigation and translated labels. Tests cover HTTPS replacement, invalid input, cancellation and local clone independence with synthetic sources. The managed loopback HTTPS fixture also checks shape mismatch, a locked store and byte-for-byte cloning of a group.

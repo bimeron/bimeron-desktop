@@ -1232,6 +1232,33 @@ struct ConnectionManagementTest {
             && edited[1].payload == updated && edited[1].name == "Edited clone"
             && !edited[1].remote && edited[1].location.isEmpty() && !edited[1].single && edited[1].selected == 0,
             "group clone edits persist exact bytes and restore the unique selected entry");
+
+        require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write standalone HTTPS response");
+        require(window.importSubscription(url, true, "Standalone HTTPS"), "import standalone HTTPS object");
+        const auto updatedObject = QJsonDocument(second).toJson();
+        require(ProfileStore::writeConfig(response, updatedObject), "write updated standalone HTTPS response");
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = QApplication::activeModalWidget();
+            auto *interval = edit->findChild<QComboBox *>("subscriptionRefreshInterval");
+            require(interval && !interval->isEnabled() && interval->count() == 4 && interval->currentIndex() == 0,
+                "HTTPS editor displays the unavailable schedule with Manual selected");
+            auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
+            auto *refresh = edit->findChild<QPushButton *>("refreshSubscriptionNow");
+            require(refresh && refresh->isEnabled(), "saved object can refresh from its editor");
+            field->setText(replacedUrl);
+            require(!refresh->isEnabled(), "a URL draft cannot refresh the saved source");
+            field->setText(url);
+            refresh->click();
+            edit->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+        });
+        window.editSubscription(2);
+        require(reopened.loadSubscriptions().at(2).payload == updatedObject, "standalone refresh commits updated bytes");
+        writeResponse(QJsonArray{first});
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(2);
+        const auto retainedObject = reopened.loadSubscriptions().at(2);
+        require(retainedObject.single && retainedObject.selected == 0 && retainedObject.payload == updatedObject
+            && window.subscriptions_[2].payload == updatedObject, "array response preserves the saved object");
     }
 
     static void profileEditorInlineFlag() {
