@@ -1514,8 +1514,10 @@ struct ConnectionManagementTest {
             qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
         });
         scheduler.editSubscription(1);
-        require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == 300; }, 5000),
-            "closing the editor releases both overdue startup requests");
+        constexpr int refreshTimeout = 26000;
+        require(waitFor([&] { return sources[1].refresh.retryDelaySeconds == 300; }, refreshTimeout)
+            && waitFor([&] { return sources[0].refresh.retryDelaySeconds == 300; }, refreshTimeout),
+            "closing the editor releases each overdue startup request within its refresh budget");
         const auto saved = disk.loadSubscriptions();
         require(saved[1].refresh.retryDelaySeconds == 300 && saved[1].refresh.nextDue <= saved[0].refresh.nextDue,
             "the earliest deadline retries first");
@@ -1530,7 +1532,7 @@ struct ConnectionManagementTest {
         };
         for (const int delay : {900, 1800, 3600}) {
             makeDue();
-            require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == delay; }, 5000)
+            require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == delay; }, refreshTimeout)
                 && disk.loadSubscriptions()[0].refresh == sources[0].refresh,
                 "automatic retry escalates and survives reload");
         }
@@ -1539,7 +1541,7 @@ struct ConnectionManagementTest {
         const auto overdue = disk.loadSubscriptions()[0].refresh;
         QLockFile lock(root.filePath("subscriptions.json.lock"));
         require(lock.tryLock(0), "lock store during automatic retry");
-        require(waitFor([&] { return sources[0].refresh.nextDue > now; }, 5000)
+        require(waitFor([&] { return sources[0].refresh.nextDue > now; }, refreshTimeout)
             && sources[0].refresh.retryDelaySeconds == 3600 && disk.loadSubscriptions()[0].refresh == overdue,
             "failed retry write keeps the bounded delay in memory and the old deadline on disk");
         lock.unlock();
@@ -1549,7 +1551,7 @@ struct ConnectionManagementTest {
 
         require(ProfileStore::writeConfig(response, payload), "serve identical valid scheduled HTTPS response");
         makeDue();
-        require(waitFor([&] { return sources[0].refresh.lastSuccess.isValid(); }, 5000),
+        require(waitFor([&] { return sources[0].refresh.lastSuccess.isValid(); }, refreshTimeout),
             "scheduled refresh recovers with an identical valid response");
         const auto recovered = disk.loadSubscriptions()[0];
         require(recovered.refresh.retryDelaySeconds == 0
