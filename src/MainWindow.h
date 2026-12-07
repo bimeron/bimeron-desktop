@@ -65,8 +65,9 @@ private:
     void updateDevelopment();
     void refreshProfiles();
     bool importSubscription(const QString &location, bool remote, QString name = {}, QByteArray text = {},
-                            QString *feedback = nullptr);
-    bool createXrayProfile(QWidget *parent);
+                            QString *feedback = nullptr, const Subscription *snapshot = nullptr);
+    bool createXrayProfile(QWidget *parent, const Subscription *clone = nullptr);
+    void editSubscription(int index);
     void refreshSubscription(int index);
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
