@@ -347,6 +347,15 @@ private:
     static bool probeWireGuard(const QString &executable, const QString &profilePath, const QString &profileText,
                                QByteArray *data, bool *definitive);
     QString activeProfileId_;
+    struct XrayStartIdentity {
+        QString profileId;
+        QString instance;
+        QUuid sourceId;
+        QByteArray payload;
+        QJsonObject entry;
+        int index = -1;
+    } xrayStartIdentity_;
+    void updateConnectedProfileSelection();
     bool lastProxyMode_ = false;
     QString reconnectProfileAfterUpdate_;
     QString reconnectResultProfileId_;

@@ -622,6 +622,7 @@ int main(int argc, char **argv) {
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
+        ConnectionManagementTest::connectedProfileSelection();
         ConnectionManagementTest::xraySubscriptionEdit();
         ConnectionManagementTest::xrayManagedHttps();
         return 0;
@@ -833,6 +834,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::xraySubscriptionNavigation();
     ConnectionManagementTest::xraySubscriptionSummaryFlags();
     ConnectionManagementTest::profileEditorInlineFlag();
+    ConnectionManagementTest::connectedProfileSelection();
     ConnectionManagementTest::xraySubscriptionEdit();
     ConnectionManagementTest::xrayManagedHttps();
     ConnectionManagementTest::xrayJsoncCandidate();

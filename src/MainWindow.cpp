@@ -198,19 +198,19 @@ public:
             if (action->isVisible() && action->geometry().intersects(option.rect))
                 right = qMin(right, action->geometry().left() - 7);
         }
-        if (right == option.rect.right() && !unknown && flag.isNull() && selectedFlag.isNull()) {
-            QStyledItemDelegate::paint(painter, option, index);
-            return;
-        }
         QStyleOptionViewItem row = option;
         initStyleOption(&row, index);
         // initStyleOption converts newlines to Unicode line separators.
         const QString text = index.data(Qt::DisplayRole).toString();
         const QString name = text.section('\n', 0, 0);
         const QString detail = text.section('\n', 1, 1);
+        const bool hasDetail = unknown || text.contains('\n');
         const QWidget *widget = row.widget;
         const QStyle *style = widget ? widget->style() : QApplication::style();
-        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        // Use the same item insets even when the selection border changes.
+        QStyleOptionViewItem layout = row;
+        layout.state &= ~(QStyle::State_Selected | QStyle::State_HasFocus | QStyle::State_MouseOver);
+        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &layout, widget);
         textRect.setRight(qMin(textRect.right(), right));
         row.text.clear();
         style->drawControl(QStyle::CE_ItemViewItem, &row, painter, widget);
@@ -218,20 +218,33 @@ public:
         painter->save();
         painter->setClipRect(textRect, Qt::IntersectClip);
         painter->setFont(row.font);
-        painter->setPen(row.palette.color(QPalette::Text));
-        const QFontMetrics metrics(row.font);
-        const auto drawLine = [&](QRect rect, const QString &label, const QIcon &icon) {
+        const auto group = !(row.state & QStyle::State_Enabled) ? QPalette::Disabled
+            : (row.state & QStyle::State_Active) ? QPalette::Active : QPalette::Inactive;
+        // The list stylesheet uses the normal text color over its selection fill.
+        const bool connectedSelection = row.state.testFlag(QStyle::State_Selected)
+            && widget && widget->property("connectedSelection").toBool();
+        painter->setPen(connectedSelection ? QColor(appDarkMode() ? "#e8edf5" : "#152238")
+            : row.palette.color(group, QPalette::Text));
+        const QFontMetrics metrics(row.font, painter->device());
+        const int textHeight = metrics.height() + (hasDetail ? metrics.lineSpacing() : 0);
+        const int firstBaseline = row.rect.top() + (row.rect.height() - textHeight) / 2 + metrics.ascent();
+        const auto drawLine = [&](int baseline, const QString &label, const QIcon &icon) {
+            int left = textRect.left();
             if (!icon.isNull()) {
-                icon.paint(painter, QRect(rect.left(), rect.center().y() - 5, 16, 11));
-                rect.adjust(20, 0, 0, 0);
+                const int iconTop = baseline - metrics.ascent() + (metrics.height() - 11) / 2;
+                icon.paint(painter, QRect(left, iconTop, 16, 11));
+                left += 20;
             }
-            if (rect.width() > 0)
-                painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
+            const int width = textRect.right() - left + 1;
+            if (width > 0)
+                painter->drawText(QPoint(left, baseline), metrics.elidedText(label, Qt::ElideRight, width));
         };
-        drawLine(textRect.adjusted(0, 2, 0, -textRect.height() / 2), name, flag);
-        if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
-        drawLine(textRect.adjusted(0, textRect.height() / 2, 0, -2),
-            unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
+        drawLine(firstBaseline, name, flag);
+        if (hasDetail) {
+            if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
+            drawLine(firstBaseline + metrics.lineSpacing(),
+                unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
+        }
         painter->restore();
     }
 
@@ -247,6 +260,7 @@ QString themedStyle(QString style) {
         {"#f7f9fc", "#263244"}, {"#f7fbff", "#30445d"},
         {"#f2f7fd", "#30445d"}, {"#edf5ff", "#30445d"},
         {"#e1edfb", "#365579"}, {"#dcecff", "#365579"},
+        {"#e4f5eb", "#28463a"},
         {"#edf1f5", "#2b3544"}, {"#dce5ef", "#40516a"},
         {"#d6dee7", "#40516a"},
         {"#e5ebf2", "#40516a"}, {"#ccd8e5", "#52647c"},
@@ -696,6 +710,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
         QListWidget:focus, QTextEdit:focus { border-color: #1677ff; }
         QListWidget::item { min-height: 48px; padding: 2px 0; border-bottom: 1px solid #edf1f5; }
         QListWidget::item:selected { color: #152238; background: #edf5ff; border: none; }
+        QListWidget[connectedSelection="true"]::item:selected { background: #e4f5eb; }
     )");
 #ifdef Q_OS_LINUX
     applicationStyle += QStringLiteral(R"(
@@ -1077,6 +1092,7 @@ QWidget *MainWindow::profilesPage() {
     connect(subscriptionList_, &QListWidget::itemSelectionChanged, this, [this, rememberSubscriptionEntry] {
         const auto selection = subscriptionList_->selectedItems();
         if (!selection.isEmpty()) rememberSubscriptionEntry(selection.first());
+        updateConnectedProfileSelection();
     });
     nativeStatusLabel_ = new QLabel;
     nativeStatusLabel_->setTextFormat(Qt::PlainText);
@@ -2188,6 +2204,7 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
     Subscription source = snapshot ? *snapshot : Subscription{};
     if (snapshot) {
         source.diagnostics.resize(source.entries.size());
+        source.runtimeId = QUuid::createUuid();
     } else {
         source.payload = location.isEmpty() ? std::move(text) : readSubscription(this, location, remote, &error);
         if ((!location.isEmpty() && source.payload.isEmpty()) || !validateSubscription(source, error)) {
@@ -2409,6 +2426,7 @@ void MainWindow::editSubscription(int index) {
                                      : tr("Expected an Xray JSON array. The previous list was retained.");
             } else {
                 replacement.name = saved.name;
+                replacement.runtimeId = saved.runtimeId;
                 replacement.location = location;
                 replacement.remote = true;
                 replacement.selected = restoredSubscriptionSelection(saved, replacement);
@@ -3027,6 +3045,7 @@ bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *saved, i
                 replacement.payload = draft.toUtf8();
                 if (!validateSubscription(replacement, feedback)) return false;
                 replacement.selected = restoredSubscriptionSelection(*saved, replacement);
+                replacement.runtimeId = saved->runtimeId;
             }
             replacement.name = name->text().simplified();
             if (replacement.name.isEmpty() && replacement.single)
@@ -3715,7 +3734,8 @@ void MainWindow::startSubscription(int index) {
                 : tr("Core could not import the selected Xray JSON profile.");
             appendLog(detail);
             connectionLabel_->setText(detail);
-        } else if (index < subscriptions_.size() && subscriptions_[index].payload == source.payload
+        } else if (index < subscriptions_.size() && subscriptions_[index].runtimeId == source.runtimeId
+                   && subscriptions_[index].payload == source.payload
                    && subscriptions_[index].selected == source.selected && xrayConnectionSupported()
                    && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
                    && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
@@ -3725,6 +3745,8 @@ void MainWindow::startSubscription(int index) {
                 appendLog(error);
                 connectionLabel_->setText(tr("Could not save the private Xray JSON record."));
             } else {
+                xrayStartIdentity_ = {ProfileStore::identity(startReadyPath_), instance_, source.runtimeId,
+                    source.payload, source.entries.at(source.selected).toObject(), source.selected};
                 startReadyXray_ = true;
                 startReadyResume_ = {};
                 startWireGuardData_.clear();
@@ -4729,7 +4751,9 @@ void MainWindow::handleStatus(const QJsonObject &status) {
     if (statsAttempt_ != attempt) statsClock_.invalidate();
     statsAttempt_ = attempt;
     const auto session = status.value("Session").toObject();
-    sessionActive_ = session.value("active").toBool();
+    const bool active = session.value("active").toBool();
+    if (sessionActive_ && !active) xrayStartIdentity_ = {};
+    sessionActive_ = active;
     sessionMode_ = session.value("mode").toString();
     if (recoveryVerified_ && session.value("id").toString() != recoveredSession_) recoveryVerified_ = false;
     nativeSession_ = session.value("backend").toString() == "ikev2";
@@ -4885,7 +4909,40 @@ void MainWindow::retryReconnectNow() {
     poll();
 }
 
+void MainWindow::updateConnectedProfileSelection() {
+    const auto setHighlight = [](QListWidget *list, bool connected) {
+        if (!list || list->property("connectedSelection").toBool() == connected) return;
+        list->setProperty("connectedSelection", connected);
+        list->style()->unpolish(list);
+        list->style()->polish(list);
+        list->viewport()->update();
+    };
+    const bool connected = helloReady_ && !statusNeeded_ && !nativeOwnerBlocked_ && state_ == "connected"
+        && sessionActive_ && !activeProfileId_.isEmpty();
+    const auto matchesXray = [&](int sourceIndex, int entryIndex) {
+        if (!connected || xrayStartIdentity_.profileId != activeProfileId_
+            || xrayStartIdentity_.instance != instance_ || sourceIndex < 0 || entryIndex < 0) return false;
+        const auto &source = subscriptions_.at(sourceIndex);
+        if (source.runtimeId != xrayStartIdentity_.sourceId || entryIndex >= source.entries.size()
+            || !source.diagnostics.value(entryIndex).isEmpty()) return false;
+        return source.payload == xrayStartIdentity_.payload ? entryIndex == xrayStartIdentity_.index
+            : XraySubscription::uniqueMatch(source.entries, xrayStartIdentity_.entry) == entryIndex;
+    };
+    const auto *item = profileList_->currentItem();
+    const int row = profileList_->currentRow();
+    const int sourceIndex = selectedSubscription();
+    const bool mainMatch = connected && item && item->isSelected()
+        && (row < profiles_.size() ? profiles_.at(row).id == activeProfileId_
+            : sourceIndex >= 0 && matchesXray(sourceIndex, subscriptions_.at(sourceIndex).selected));
+    const auto *entry = subscriptionList_->currentItem();
+    const bool nestedMatch = entry && entry->isSelected()
+        && matchesXray(openSubscription_, subscriptionList_->currentRow());
+    setHighlight(profileList_, mainMatch);
+    setHighlight(subscriptionList_, nestedMatch);
+}
+
 void MainWindow::updateConnectionButton() {
+    updateConnectedProfileSelection();
     updateCoreAvailability();
     syncEndpointPing();
     const int row = profileList_->currentRow();
@@ -4961,7 +5018,6 @@ void MainWindow::updateProfileAppearance() {
         if (helloReady_ && profiles_[row].id == activeProfileId_ && state_ == "connected") {
             color = appDarkMode() ? "#76d49a" : "#16803c";
             dotColor = "#19c15f";
-            item->setBackground(QColor(appDarkMode() ? "#1d4235" : "#e8f7ed"));
         } else if (helloReady_ && profiles_[row].id == activeProfileId_ && !reconnectView_.problem
                    && (state_ == "connecting" || state_ == "reconnecting" || state_ == "stopping")) {
             color = appDarkMode() ? "#f3cf72" : "#d69200";

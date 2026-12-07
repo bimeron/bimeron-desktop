@@ -37,6 +37,7 @@
 #include <QTabWidget>
 #include <QToolButton>
 #include <QToolTip>
+#include <QPainter>
 #include <QHelpEvent>
 #include <QTableWidget>
 #include <QAction>
@@ -867,6 +868,102 @@ struct ConnectionManagementTest {
         open(false);
     }
 
+    static void checkConnectedProfileSelection() {
+        QTemporaryDir root;
+        require(root.isValid(), "temporary connected selection store");
+        MainWindow window;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.profiles_ = {{"one", "Same name", root.filePath("one.conf")},
+                            {"two", "Same name", root.filePath("two.conf")}};
+        window.profileList_->clear();
+        window.profileList_->addItems({"Same name", "Same name"});
+        QJsonObject first{{"remarks", "Same name"}, {"outbounds", QJsonArray{fixtureVlessOutbound()}}};
+        QJsonObject second = first;
+        second.insert("label", "second");
+        const QJsonArray entries{first, second};
+        Subscription group{"Same name", {}, false, entries, 0, QJsonDocument(entries).toJson()};
+        Subscription clone = group;
+        clone.runtimeId = QUuid::createUuid();
+        window.subscriptions_ = {group, clone};
+        window.rebuildSubscriptionRows();
+        window.show();
+        QApplication::processEvents();
+        QApplication::setActiveWindow(&window);
+        window.helloReady_ = true;
+        window.statusNeeded_ = false;
+        window.instance_ = "test-instance";
+        const auto status = [&](const QString &state, const QString &id, bool active) {
+            window.handleStatus({{"State", state}, {"Session", QJsonObject{
+                {"id", "test-session"}, {"profile_id", id}, {"active", active}}}});
+        };
+        const auto check = [](QListWidget *list, bool expected) {
+            QApplication::processEvents();
+            require(list->property("connectedSelection").toBool() == expected, "connected selection state matches the active identity");
+            const QRect rect = list->visualItemRect(list->currentItem());
+            const auto image = list->viewport()->grab().toImage();
+            const auto ratio = image.devicePixelRatio();
+            const auto point = rect.center() + QPoint(0, 8);
+            const auto color = image.pixelColor(qRound(point.x() * ratio), qRound(point.y() * ratio));
+            const auto green = QColor(appDarkMode() ? "#28463a" : "#e4f5eb");
+            // The offscreen style can shade the selected panel. Native Windows must match the exact fill.
+            const int tolerance = QGuiApplication::platformName() == "offscreen" ? 10 : 0;
+            const bool greenFill = color.isValid() && color.green() > color.blue()
+                && qAbs(color.red() - green.red()) <= tolerance
+                && qAbs(color.green() - green.green()) <= tolerance
+                && qAbs(color.blue() - green.blue()) <= tolerance;
+            if (greenFill != expected)
+                qWarning() << "Profile selection fill:" << color << "connected fill:" << green
+                    << "expected connected:" << expected << "visible:" << list->isVisible();
+            require(greenFill == expected,
+                "profile view paints the connected selection color only for the matching row");
+        };
+        auto *list = window.profileList_;
+        list->setCurrentRow(0);
+        status("connecting", "one", true);
+        check(list, false);
+        status("connected", "one", true);
+        check(list, true);
+        list->setCurrentRow(1);
+        check(list, false);
+        list->setCurrentRow(0);
+        check(list, true);
+        status("disconnected", "one", false);
+        check(list, false);
+
+        window.xrayStartIdentity_ = {"staged", window.instance_, group.runtimeId, group.payload, first, 0};
+        status("connected", "different-record", true);
+        list->setCurrentRow(2);
+        check(list, false);
+        status("connected", "staged", true);
+        check(list, true);
+        list->setCurrentRow(3);
+        check(list, false);
+        window.openSubscription(0);
+        check(window.subscriptionList_, true);
+        window.subscriptionList_->setCurrentRow(1);
+        check(window.subscriptionList_, false);
+        window.closeSubscription();
+        check(list, false);
+        window.openSubscription(0);
+        window.subscriptionList_->setCurrentRow(0);
+        check(window.subscriptionList_, true);
+        status("disconnected", "staged", false);
+        check(window.subscriptionList_, false);
+        status("connected", "staged", true);
+        check(window.subscriptionList_, false);
+    }
+
+    static void connectedProfileSelection() {
+        QSettings settings;
+        const auto previous = settings.value("app/theme");
+        for (const auto &theme : {"light", "dark"}) {
+            settings.setValue("app/theme", theme);
+            checkConnectedProfileSelection();
+        }
+        if (previous.isValid()) settings.setValue("app/theme", previous);
+        else settings.remove("app/theme");
+    }
+
     static void xraySubscriptionEdit() {
         QTemporaryDir root;
         require(root.isValid(), "temporary HTTPS edit store");
@@ -886,6 +983,37 @@ struct ConnectionManagementTest {
         QApplication::processEvents();
         window.updateProfileActions();
         require(window.profileGear_->isVisible(), "standalone HTTPS source exposes the pencil");
+        auto *list = window.profileList_;
+        auto *item = list->currentItem();
+        const QColor textColor("#e900b2");
+        item->setForeground(textColor);
+        const auto textPixels = [&](bool selected) {
+            QStyleOptionViewItem option;
+            option.initFrom(list);
+            option.widget = list;
+            option.rect = list->visualItemRect(item);
+            option.state.setFlag(QStyle::State_Selected, selected);
+            option.state.setFlag(QStyle::State_HasFocus, selected);
+            QImage image(list->viewport()->size(), QImage::Format_RGB32);
+            image.fill(Qt::white);
+            QPainter painter(&image);
+            list->itemDelegate()->paint(&painter, option, list->indexFromItem(item));
+            painter.end();
+            QList<QPoint> pixels;
+            for (int y = option.rect.top(); y <= option.rect.bottom(); ++y) {
+                for (int x = option.rect.left(); x < window.profileGear_->x() - 7; ++x) {
+                    if (image.pixelColor(x, y) == textColor) pixels.append(QPoint(x, y));
+                }
+            }
+            return pixels;
+        };
+        const auto withPencil = textPixels(true);
+        window.profileGear_->hide();
+        const auto withoutPencil = textPixels(false);
+        require(!withPencil.isEmpty() && withPencil == withoutPencil,
+            "both profile labels keep their text coordinates when the pencil appears");
+        item->setData(Qt::ForegroundRole, {});
+        window.updateProfileActions();
 
         QTimer::singleShot(0, &window, [&] {
             auto *edit = QApplication::activeModalWidget();
