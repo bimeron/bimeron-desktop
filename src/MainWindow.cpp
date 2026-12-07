@@ -681,6 +681,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
 
     connect(&core_, &CoreClient::replied, this, &MainWindow::handleReply);
     connect(&core_, &CoreClient::failed, this, &MainWindow::connectionFailure);
+    connect(&endpointPingClient_, &CoreClient::replied, this,
+            [this](const QString &, const QJsonObject &response) { finishEndpointPing(response); });
+    connect(&endpointPingClient_, &CoreClient::failed, this,
+            [this] { finishEndpointPing({}); });
     pollClock_.start();
     startupPreparationPending_ = !developerMode_ && !QCoreApplication::arguments().contains("--visual-check");
     startupDeadline_ = 30000;
@@ -789,6 +793,25 @@ QWidget *MainWindow::profilesPage() {
     connect(retryNowButton_, &QPushButton::clicked, this, &MainWindow::retryReconnectNow);
     availabilityDetails_ = new QPushButton(tr("Fix connection"));
     statusRow->addWidget(availabilityDetails_);
+#ifdef Q_OS_WIN
+    diagnosticFix_ = new QPushButton(tr("Fix"));
+    diagnosticFix_->hide();
+    statusRow->addWidget(diagnosticFix_);
+#endif
+    endpointPingLabel_ = new QLabel(page);
+    endpointPingLabel_->setObjectName("endpointPingLabel");
+    endpointPingLabel_->setTextFormat(Qt::PlainText);
+    statusRow->addWidget(endpointPingLabel_);
+    endpointPingRefresh_ = new QPushButton(tr("Measuring…", "endpoint ping"), page);
+    endpointPingRefresh_->setObjectName("endpointPingRefresh");
+    endpointPingRefresh_->ensurePolished();
+    const int measuringWidth = endpointPingRefresh_->sizeHint().width();
+    endpointPingRefresh_->setText(tr("Refresh"));
+    endpointPingRefresh_->setFixedWidth(qMax(measuringWidth, endpointPingRefresh_->sizeHint().width()));
+    endpointPingRefresh_->setAccessibleName(tr("Refresh VPN endpoint ping"));
+    renderEndpointPing(tr("Unavailable"), false, false);
+    statusRow->addWidget(endpointPingRefresh_);
+    connect(endpointPingRefresh_, &QPushButton::clicked, this, &MainWindow::refreshEndpointPing);
     layout->addLayout(statusRow);
     connect(availabilityDetails_, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
     reconnectDetailLabel_ = new QLabel;
@@ -812,11 +835,7 @@ QWidget *MainWindow::profilesPage() {
 #ifdef Q_OS_WIN
     diagnosticPing_ = new QPushButton(tr("Ping"));
     diagnosticPing_->hide();
-    statusRow->addWidget(diagnosticPing_);
     connect(diagnosticPing_, &QPushButton::clicked, this, [this] { queueDiagnostic("diagnostic_ping"); });
-    diagnosticFix_ = new QPushButton(tr("Fix"));
-    diagnosticFix_->hide();
-    statusRow->addWidget(diagnosticFix_);
     diagnosticDialog_ = new QDialog(this);
     auto *dialog = diagnosticDialog_;
     dialog->setWindowTitle(tr("Diagnostics"));
@@ -834,6 +853,7 @@ QWidget *MainWindow::profilesPage() {
     checkLayout->addWidget(diagnosticStatus_);
     diagnosticProgress_ = new QProgressBar;
     checkLayout->addWidget(diagnosticProgress_);
+    checkLayout->addWidget(diagnosticPing_, 0, Qt::AlignLeft);
     checkLayout->addStretch();
     auto *controls = new QHBoxLayout;
     checkLayout->addLayout(controls);
@@ -3421,6 +3441,8 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     reconnectCause_.clear();
     renderReconnectView();
     helloReady_ = false;
+    endpointPingSupported_ = false;
+    syncEndpointPing();
     statusNeeded_ = true;
     capabilities_ = {};
     diagnostics_.advertise({});
@@ -3880,6 +3902,66 @@ void MainWindow::poll() {
     }
 }
 
+void MainWindow::renderEndpointPing(const QString &result, bool measuring, bool canRefresh) {
+    endpointPingLabel_->setText(tr("Ping · %1").arg(measuring ? QStringLiteral("—") : result));
+    endpointPingRefresh_->setText(measuring ? tr("Measuring…", "endpoint ping") : tr("Refresh"));
+    endpointPingRefresh_->setEnabled(canRefresh && !measuring);
+}
+
+void MainWindow::syncEndpointPing() {
+    QJsonObject binding;
+    if (endpointPingSupported_ && helloReady_ && !controlBlocked() && operation_.isEmpty()
+        && state_ == "connected" && sessionActive_ && sessionMode_ == "vpn" && !nativeSession_
+        && !instance_.isEmpty() && !sessionId_.isEmpty()) {
+        binding = {{"instance", instance_}, {"session", sessionId_}, {"attempt", statsAttempt_},
+                   {"profile_id", activeProfileId_}};
+    }
+    if (binding != endpointPingBinding_) {
+        endpointPingClient_.cancel();
+        endpointPingResult_.clear();
+        endpointPingBinding_ = binding;
+    }
+    const bool ready = !binding.isEmpty() && !statusNeeded_;
+    const QString result = endpointPingResult_.isEmpty() ? tr("Unavailable") : endpointPingResult_;
+    renderEndpointPing(result, endpointPingClient_.busy(), ready);
+}
+
+void MainWindow::refreshEndpointPing() {
+    syncEndpointPing();
+    if (!endpointPingRefresh_->isEnabled()) return;
+    auto arguments = endpointPingBinding_;
+    arguments.remove("profile_id");
+    endpointPingResult_.clear();
+    endpointPingClient_.request("endpoint_ping", arguments);
+    syncEndpointPing();
+}
+
+void MainWindow::finishEndpointPing(const QJsonObject &response) {
+    auto binding = endpointPingBinding_;
+    syncEndpointPing();
+    if (binding.isEmpty() || binding != endpointPingBinding_) return;
+    endpointPingResult_.clear();
+    const auto result = response.value("endpoint_ping").toObject();
+    const auto status = response.value("status").toObject();
+    const auto session = status.value("Session").toObject();
+    const auto instance = response.value("instance");
+    if (response.value("error").toString().isEmpty() && instance == binding.value("instance")
+        && result.value("instance") == instance && result.value("session") == binding.value("session")
+        && result.value("attempt") == binding.value("attempt")
+        && status.value("State") == "connected" && session.value("active").toBool()
+        && session.value("mode") == "vpn" && session.value("profile_id") == binding.value("profile_id")
+        && session.value("id") == binding.value("session") && status.value("Attempt") == binding.value("attempt")) {
+        const auto outcome = result.value("outcome").toString();
+        if (outcome == "timeout" && !result.contains("elapsed_us")) endpointPingResult_ = tr("No reply");
+        if (outcome == "measured") {
+            const auto elapsed = result.value("elapsed_us").toInteger(-1);
+            if (elapsed >= 0) endpointPingResult_ = elapsed < 1000
+                ? tr("<1 ms") : tr("%1 ms").arg(elapsed / 1000);
+        }
+    }
+    syncEndpointPing();
+}
+
 void MainWindow::handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response) {
     if (!diagnosticDialog_) return;
     const auto binding = VpnDiagnostics::generation(instance_, status);
@@ -4165,6 +4247,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     }
     if (command == "hello" && error.isEmpty()) {
         helloReady_ = true;
+        endpointPingSupported_ = response.value("endpoint_ping_version") == QJsonValue(1);
         availabilityFailure_ = CoreClient::Failure::Transport;
         statusNeeded_ = true;
         retryCount_ = 0;
@@ -4639,6 +4722,7 @@ void MainWindow::retryReconnectNow() {
 
 void MainWindow::updateConnectionButton() {
     updateCoreAvailability();
+    syncEndpointPing();
     const int row = profileList_->currentRow();
     // While Core holds protection the only way out is an explicit stop.
     const bool held = reconnectView_.holdDisconnect;
@@ -6408,6 +6492,7 @@ void MainWindow::updateDevelopment() {
     validationExecutable_ = development_->local() ? development_->path() : coreExecutablePath();
     validationIdentity_ = {};
     core_.setEndpoint(development_->local() ? development_->endpoint() : QString{}, development_->processId());
+    endpointPingClient_.setEndpoint(development_->local() ? development_->endpoint() : QString{}, development_->processId());
     state_ = "unknown";
     connectionLabel_->setText(blocked ? tr("Core unavailable") : tr("Connecting to core…"));
     updateConnectionButton();
