@@ -1472,6 +1472,111 @@ struct ConnectionManagementTest {
         require(!window.subscriptionUpdate_ && available == beforeShutdown
             && reopened.loadSubscriptions()[0].entries == QJsonArray{second, first},
             "shutdown cancels validation without scheduling work or replacing the snapshot");
+        xrayScheduledHttps(url, response, first);
+    }
+
+    static void xrayScheduledHttps(const QString &url, const QString &response, const QJsonObject &entry) {
+        QTemporaryDir root;
+        require(root.isValid(), "temporary scheduled HTTPS store");
+        const auto entries = QJsonArray{entry};
+        const auto payload = QJsonDocument(entries).toJson();
+        const auto now = QDateTime::currentDateTimeUtc();
+        QList<Subscription> fixtures;
+        for (int row = 0; row < 4; ++row) {
+            Subscription source;
+            source.name = QString::number(row);
+            source.location = url + "?source=" + source.name;
+            source.remote = true;
+            source.entries = entries;
+            source.payload = payload;
+            source.selected = 0;
+            source.refresh.setInterval(row == 3 ? 0 : 1, now);
+            fixtures.append(source);
+        }
+        fixtures[0].refresh.nextDue = now.addSecs(-10);
+        fixtures[1].refresh.nextDue = now.addSecs(-20);
+        const QString profileRoot = root.filePath("profiles");
+        ProfileStore disk(profileRoot);
+        require(disk.saveSubscriptions(fixtures), "persist schedules before startup");
+        require(ProfileStore::writeConfig(response, "{}"), "serve invalid scheduled HTTPS response");
+
+        const auto previousRoot = qgetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", profileRoot.toUtf8());
+        MainWindow scheduler;
+        if (previousRoot.isNull()) qunsetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        else qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", previousRoot);
+
+        const auto &sources = scheduler.subscriptions_;
+        QTimer::singleShot(0, &scheduler, [&] {
+            require(waitFor([&] { return !scheduler.subscriptionRefreshTimer_->isActive(); })
+                && !scheduler.subscriptionUpdate_ && sources[1].refresh == fixtures[1].refresh,
+                "an overdue request waits for the editor without polling or increasing the retry delay");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        scheduler.editSubscription(1);
+        require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == 300; }, 5000),
+            "closing the editor releases both overdue startup requests");
+        const auto saved = disk.loadSubscriptions();
+        require(saved[1].refresh.retryDelaySeconds == 300 && saved[1].refresh.nextDue <= saved[0].refresh.nextDue,
+            "the earliest deadline retries first");
+        require(saved[0].payload == payload && saved[0].selected == 0 && saved[1].payload == payload
+            && saved[1].selected == 0 && saved[2].refresh == fixtures[2].refresh && saved[3].refresh == SubscriptionRefresh{},
+            "failed refresh retains snapshots and selections while future and manual sources wait");
+
+        const auto makeDue = [&] {
+            auto due = sources;
+            due[0].refresh.nextDue = QDateTime::currentDateTimeUtc().addSecs(-1);
+            require(scheduler.saveSubscriptions(due), "advance scheduled retry fixture");
+        };
+        for (const int delay : {900, 1800, 3600}) {
+            makeDue();
+            require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == delay; }, 5000)
+                && disk.loadSubscriptions()[0].refresh == sources[0].refresh,
+                "automatic retry escalates and survives reload");
+        }
+
+        makeDue();
+        const auto overdue = disk.loadSubscriptions()[0].refresh;
+        QLockFile lock(root.filePath("subscriptions.json.lock"));
+        require(lock.tryLock(0), "lock store during automatic retry");
+        require(waitFor([&] { return sources[0].refresh.nextDue > now; }, 5000)
+            && sources[0].refresh.retryDelaySeconds == 3600 && disk.loadSubscriptions()[0].refresh == overdue,
+            "failed retry write keeps the bounded delay in memory and the old deadline on disk");
+        lock.unlock();
+        require(waitFor([&] {
+            return !scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 1000;
+        }), "the in-memory deadline prevents an immediate retry");
+
+        require(ProfileStore::writeConfig(response, payload), "serve identical valid scheduled HTTPS response");
+        makeDue();
+        require(waitFor([&] { return sources[0].refresh.lastSuccess.isValid(); }, 5000),
+            "scheduled refresh recovers with an identical valid response");
+        const auto recovered = disk.loadSubscriptions()[0];
+        require(recovered.refresh.retryDelaySeconds == 0
+            && recovered.refresh.nextDue == recovered.refresh.lastSuccess.addSecs(3600)
+            && recovered.payload == payload && recovered.selected == 0,
+            "recovery persists the normal interval and preserves the selected snapshot");
+
+        makeDue();
+        const auto beforeCancellation = sources[0].refresh;
+        require(waitFor([&] { return scheduler.subscriptionUpdate_; }), "start an overdue request before editing");
+        QTimer::singleShot(0, &scheduler, [&] {
+            require(!scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 0,
+                "opening the editor cancels the request and leaves a short delay");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        scheduler.editSubscription(0);
+        require(!scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 0
+            && sources[0].refresh == beforeCancellation,
+            "closing the editor preserves the cancellation delay and saved retry state");
+
+        scheduler.quitRequested_ = true;
+        scheduler.subscriptionRefreshTimer_->stop();
+        scheduler.runScheduledSubscriptionRefresh();
+        emit scheduler.subscriptionUpdateAvailable();
+        require(!scheduler.subscriptionUpdate_ && !scheduler.subscriptionRefreshTimer_->isActive()
+            && disk.loadSubscriptions()[0].refresh == beforeCancellation,
+            "shutdown prevents a due refresh from restarting");
     }
 
     static void profileEditorInlineFlag() {

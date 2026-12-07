@@ -574,6 +574,7 @@ struct SubscriptionUpdateJob : QObject {
 }
 
 MainWindow::~MainWindow() {
+    subscriptionRefreshTimer_->stop();
     // QWidget can emit a focus change after MainWindow's profile data is destroyed.
     disconnect(qApp, &QApplication::focusChanged, profileList_, nullptr);
     quitRequested_ = true;
@@ -813,6 +814,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     });
     QString subscriptionError;
     subscriptions_ = store_.loadSubscriptions(&subscriptionError);
+    subscriptionRefreshTimer_ = new QTimer(this);
+    subscriptionRefreshTimer_->setSingleShot(true);
+    subscriptionRefreshTimer_->setTimerType(Qt::PreciseTimer);
+    connect(subscriptionRefreshTimer_, &QTimer::timeout, this, &MainWindow::runScheduledSubscriptionRefresh);
+    connect(this, &MainWindow::subscriptionUpdateAvailable, this, [this] {
+        if (!subscriptionRefreshTimer_->isActive()) scheduleSubscriptionRefresh();
+    });
+    scheduleSubscriptionRefresh();
     if (!subscriptionError.isEmpty()) appendLog(subscriptionError);
     refreshProfiles();
     geoDataUpdater_ = new GeoDataUpdater([this] { return validationExecutable_; }, [this] { return profiles_; }, this);
@@ -2413,7 +2422,71 @@ bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedbac
         return false;
     }
     subscriptions_ = std::move(sources);
+    scheduleSubscriptionRefresh();
     return true;
+}
+
+void MainWindow::scheduleSubscriptionRefresh() {
+    if (!quitRequested_) subscriptionRefreshTimer_->start(0);
+}
+
+void MainWindow::runScheduledSubscriptionRefresh() {
+    if (quitRequested_) return;
+    const auto now = QDateTime::currentDateTimeUtc();
+    qsizetype next = -1;
+    QDateTime deadline;
+    for (qsizetype i = 0; i < subscriptions_.size(); ++i) {
+        const auto &source = subscriptions_.at(i);
+        const auto &refresh = source.refresh;
+        if (!source.remote || !SubscriptionRefresh::validInterval(refresh.intervalHours)
+            || refresh.intervalHours == 0 || !XraySubscription::validUrl(QUrl(source.location, QUrl::StrictMode)))
+            continue;
+        const auto due = refresh.nextDue.isValid() ? refresh.nextDue : now;
+        if (next < 0 || due < deadline) {
+            next = i;
+            deadline = due;
+        }
+    }
+    if (next < 0) return;
+    if (deadline > now) {
+        // Recheck wall time after sleep even on platforms whose Qt timer pauses in suspend.
+        subscriptionRefreshTimer_->start(int(qMin<qint64>(now.msecsTo(deadline), 60000)));
+        return;
+    }
+    const auto &source = subscriptions_.at(next);
+    const auto location = source.location;
+    // A deferred start resumes when the job or editor signals availability.
+    startSubscriptionUpdate(int(next), location, nullptr,
+        [this, id = source.runtimeId, location, refresh = source.refresh](
+            const QString &error, bool, bool, bool cancelled) {
+            if (cancelled) {
+                subscriptionRefreshTimer_->start(1000);
+                return;
+            }
+            if (!error.isEmpty()) {
+                const auto current = std::find_if(subscriptions_.cbegin(), subscriptions_.cend(),
+                    [&](const Subscription &saved) {
+                        return saved.runtimeId == id && saved.remote && saved.location == location
+                            && saved.refresh == refresh;
+                    });
+                if (current != subscriptions_.cend()) {
+                    const auto row = current - subscriptions_.cbegin();
+                    auto retry = refresh;
+                    constexpr int delays[] = {300, 900, 1800, 3600};
+                    retry.retryDelaySeconds = *std::upper_bound(
+                        std::begin(delays), std::prev(std::end(delays)), refresh.retryDelaySeconds);
+                    retry.nextDue = QDateTime::currentDateTimeUtc().addSecs(retry.retryDelaySeconds);
+                    auto sources = subscriptions_;
+                    sources[row].refresh = retry;
+                    QString writeError;
+                    if (!saveSubscriptions(std::move(sources), &writeError)) {
+                        subscriptions_[row].refresh = retry;
+                        appendLog(tr("Could not save the automatic subscription retry deadline."));
+                    }
+                }
+            }
+            scheduleSubscriptionRefresh();
+        });
 }
 
 namespace {
@@ -2459,7 +2532,7 @@ void MainWindow::editSubscription(int index) {
     interval->addItem(tr("Every day"), 24);
     interval->setCurrentIndex(interval->findData(saved.refresh.intervalHours));
     intervalLabel->setBuddy(interval);
-    auto *intervalHint = new QLabel(tr("Automatic refresh will begin when the scheduler is available."));
+    auto *intervalHint = new QLabel(tr("Automatic refresh runs in the background while Desktop is open."));
     intervalHint->setWordWrap(true);
     interval->setAccessibleDescription(intervalHint->text());
     layout->addWidget(intervalLabel);
@@ -3338,6 +3411,7 @@ bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *saved, i
         const auto persist = [&] {
             if (editIndex < 0)
                 return importSubscription({}, false, name->text(), snapshot ? QByteArray{} : draft.toUtf8(), &feedback, snapshot);
+            const auto available = qScopeGuard([this] { if (!quitRequested_) emit subscriptionUpdateAvailable(); });
             const QScopedValueRollback busy(subscriptionBusy_, true);
             Subscription replacement = snapshot ? *snapshot : Subscription{};
             if (!snapshot) {
@@ -5698,6 +5772,7 @@ void MainWindow::rebuildTrayMenu() {
 void MainWindow::showWindow() {
     if (quitRequested_)
         return;
+    if (subscriptionRefreshTimer_ && !subscriptionRefreshTimer_->isActive()) scheduleSubscriptionRefresh();
     showNormal();
     raise();
     activateWindow();
@@ -5705,6 +5780,7 @@ void MainWindow::showWindow() {
 
 void MainWindow::exitForManagedUpdate() {
     quitRequested_ = true;
+    subscriptionRefreshTimer_->stop();
     finishSubscriptionUpdate();
     core_.cancel();
     QCoreApplication::exit(0);
@@ -5746,6 +5822,7 @@ void MainWindow::requestShutdown() {
         instance_ = currentInstance;
         autoConnectAttempted_ = true;
         quitRequested_ = true;
+        subscriptionRefreshTimer_->stop();
         finishSubscriptionUpdate();
         hide();
         if (tray_)

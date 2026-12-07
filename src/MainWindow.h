@@ -84,6 +84,8 @@ private:
     void renderOpenSubscription();
     void finishSubscriptionUpdate(const QString &error = {}, bool changed = false, bool selectionLost = false,
                                   bool cancelled = true);
+    void scheduleSubscriptionRefresh();
+    void runScheduledSubscriptionRefresh();
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();
@@ -297,6 +299,7 @@ private:
     CoreClient endpointPingClient_;
     CoreUpdater updater_{this};
     QList<Subscription> subscriptions_;
+    QTimer *subscriptionRefreshTimer_ = nullptr;
     int openSubscription_ = -1;
     int subscriptionReturnScroll_ = 0;
     bool subscriptionBusy_ = false;
