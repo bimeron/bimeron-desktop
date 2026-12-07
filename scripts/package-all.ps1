@@ -1,4 +1,4 @@
-param([switch]$WindowsOnly)
+param([switch]$WindowsOnly, [string]$RetainedCoreDirectory)
 
 $ErrorActionPreference = "Stop"
 
@@ -45,7 +45,13 @@ foreach ($preset in @("windows-amd64-release", "windows-arm64-release")) {
     $target = $preset -replace "-release$", ""
     $broker = Join-Path $sourceRoot ".tools/core/$target/bimeron.exe"
     $brokerDigest = (Get-FileHash -LiteralPath $broker -Algorithm SHA256).Hash.ToLowerInvariant()
-    cmake --preset $preset "-DBIMERON_REPAIR_BROKER=$broker" "-DBIMERON_REPAIR_BROKER_SHA256=$brokerDigest" -DBIMERON_REQUIRE_CORE=ON "-DBIMERON_CORE_ROOT=$(Join-Path $sourceRoot '.tools/core')" `
+    $retainedArchive = ""
+    if ($RetainedCoreDirectory) {
+        $archives = @(Get-ChildItem -LiteralPath $RetainedCoreDirectory -File -Filter "bimeron-*-$target.zip")
+        if ($archives.Count -ne 1) { throw "Expected one retained Core archive for $target in $RetainedCoreDirectory" }
+        $retainedArchive = $archives[0].FullName
+    }
+    cmake --preset $preset "-DBIMERON_RETAINED_CORE_ARCHIVE=$retainedArchive" "-DBIMERON_REPAIR_BROKER=$broker" "-DBIMERON_REPAIR_BROKER_SHA256=$brokerDigest" -DBIMERON_REQUIRE_CORE=ON "-DBIMERON_CORE_ROOT=$(Join-Path $sourceRoot '.tools/core')" `
         -DBIMERON_REQUIRE_GEODATA=ON "-DBIMERON_GEODATA_ROOT=$(Join-Path $sourceRoot '.tools/geodata')"
     if ($LASTEXITCODE -ne 0) { throw "Configure failed: $preset" }
     cmake --build --preset $preset

@@ -72,6 +72,7 @@
 #include <QLocale>
 #include <QMessageBox>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
@@ -109,6 +110,8 @@
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <sddl.h>
+#include "MsiCoordinatorLaunch.h"
+#include "MsiGuiConsent.h"
 #elif defined(Q_OS_LINUX)
 #include <unistd.h>
 #include <sys/socket.h>
@@ -4441,6 +4444,22 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         statusNeeded_ = true;
         retryCount_ = 0;
         capabilities_ = response.value("capabilities").toObject();
+#ifdef Q_OS_WIN
+        msiCoordinator_ = MsiCoordinatorLaunch::descriptor(response);
+        const auto launchArgs = QCoreApplication::arguments();
+        const int rejoin = launchArgs.indexOf("--msi-origin-rejoin");
+        if (!msiRejoinAttempted_ && !development_->local() && !msiCoordinator_.isEmpty() &&
+            rejoin > 0 && launchArgs.count("--msi-origin-rejoin") == 1) {
+            msiRejoinAttempted_ = true;
+            const auto op = launchArgs.value(rejoin + 1);
+            auto association = std::make_unique<QLocalSocket>(this);
+            if (MsiGuiConsent::restartOrigin(op, newInstance, true, association.get())) {
+                msiOriginAssociation_ = association.release();
+                msiEnrolledOperation_ = op;
+                msiEnrolledInstance_ = newInstance;
+            }
+        }
+#endif
         sessionBoundStats_ = response.value("session_bound_stats").toBool();
         daemonSessionGuards_ = response.value("daemon_session_guards").toBool();
         runtimeIdentity_ = coreIdentity(response.value("core").toObject());
@@ -5262,6 +5281,12 @@ bool beginDesktopHandoffLab(bool tray);
 #endif
 
 void MainWindow::rebuildTrayMenu() {
+#ifdef Q_OS_WIN
+    if (updatesMenu_) {
+        updatesMenu_->clear();
+        updatesMenu_->menuAction()->setVisible(false);
+    }
+#endif
     trayMenu_->clear();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
     trayStatusAction_ = trayMenu_->addAction(tr("Status: %1").arg(nativeOwnerBlocked_ ? nativeStatusLabel_->text() : helloReady_
@@ -5285,6 +5310,73 @@ void MainWindow::rebuildTrayMenu() {
     trayMenu_->addSeparator();
     auto *open = trayMenu_->addAction(tr("Open Bimeron"));
     connect(open, &QAction::triggered, this, &MainWindow::showWindow);
+#ifdef Q_OS_WIN
+    if (helloReady_ && !development_->local()) {
+        auto *history = trayMenu_->addAction(tr("Check Desktop update history..."));
+        connect(history, &QAction::triggered, this, [this] {
+            const auto args = QCoreApplication::arguments();
+            const int index = args.indexOf("--msi-core-operation");
+            const QString operation = QInputDialog::getText(this, tr("Desktop update history"),
+                tr("Operation ID"), QLineEdit::Normal, index > 0 ? args.value(index + 1) : QString());
+            if (!operation.isEmpty() && helloReady_ && !development_->local())
+                QMessageBox::information(this, tr("Desktop update history"), MsiGuiConsent::history(operation, instance_));
+        });
+    }
+    if (helloReady_ && !development_->local() && !msiCoordinator_.isEmpty()) {
+        const auto args = QCoreApplication::arguments();
+        if (!updatesMenu_) updatesMenu_ = menuBar()->addMenu(tr("&Updates"));
+        updatesMenu_->menuAction()->setVisible(true);
+        const int opIndex = args.indexOf("--msi-core-operation");
+        if (opIndex > 0 && args.count("--msi-core-operation") == 1 &&
+            ControlServerIdentity::lowerHex(args.value(opIndex + 1), 32)) {
+            auto *review = trayMenu_->addAction(tr("Review pending Core update"));
+            updatesMenu_->addAction(review);
+            connect(review, &QAction::triggered, this, [this, operation = args.value(opIndex + 1)] {
+                if (helloReady_ && !development_->local() && !controlBlocked())
+                    appendLog(MsiGuiConsent::prompt(this, operation, instance_));
+            });
+        }
+        auto *update = trayMenu_->addAction(tr("Update Desktop from MSI..."));
+        updatesMenu_->addAction(update);
+        connect(update, &QAction::triggered, this, [this] {
+            const auto instance = instance_;
+            const auto slot = msiCoordinator_;
+            if (development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ || nativeSession_ ||
+                controlBlocked() || statusNeeded_ || !operation_.isEmpty() || cleanupBlocked_ ||
+                repairSession_ || coreUpdateCommand_ || coreUpdateAwaitingResult_ || serviceCommandProcess_ || linuxServiceProcess_)
+                return;
+            if (msiEnrolledOperation_.isEmpty() || msiEnrolledInstance_ != instance) {
+                if (!msiRejoinAttempted_ && MsiGuiConsent::restartOrigin(QUuid::createUuid().toString(QUuid::Id128), instance, false))
+                    exitForManagedUpdate();
+                else
+                    appendLog(tr("Desktop update: source service verification failed"));
+                return;
+            }
+            const auto path = QFileDialog::getOpenFileName(this, tr("Select Desktop update"), {}, tr("Windows Installer (*.msi)"));
+            if (path.isEmpty()) return;
+            auto *client = new CoreClient(this);
+            connect(client, &CoreClient::failed, this, [this, client] {
+                client->deleteLater();
+                appendLog(tr("Desktop update: source service verification failed"));
+            });
+            connect(client, &CoreClient::replied, this, [this, client, path, instance, slot](const QString &, const QJsonObject &reply) {
+                client->deleteLater();
+                std::unique_ptr<QLocalSocket> association(msiOriginAssociation_);
+                msiOriginAssociation_ = nullptr;
+                if (!association || development_->local() || development_->busy() || development_->needsCleanup() || nativeOwnerBlocked_ ||
+                    nativeSession_ || repairSession_ || coreUpdateCommand_ || coreUpdateAwaitingResult_ ||
+                    serviceCommandProcess_ || linuxServiceProcess_ || controlBlocked() || statusNeeded_ || !operation_.isEmpty() ||
+                    cleanupBlocked_ || !helloReady_ || instance_ != instance ||
+                    reply.value("instance").toString() != instance || !reply.value("error").toString().isEmpty() ||
+                    !MsiCoordinatorLaunch::start(path, msiEnrolledOperation_, reply, slot, *association))
+                    appendLog(tr("Desktop update: verified coordinator unavailable"));
+                else
+                    exitForManagedUpdate();
+            });
+            client->request("hello");
+        });
+    }
+#endif
 #ifdef BIMERON_MSI_HANDOFF_LAB_DIRECTIVE
     auto *labUpdate = trayMenu_->addAction(tr("Update Desktop (lab)"));
     connect(labUpdate, &QAction::triggered, this, [this] {
@@ -5308,6 +5400,11 @@ void MainWindow::showWindow() {
     showNormal();
     raise();
     activateWindow();
+}
+
+void MainWindow::exitForManagedUpdate() {
+    core_.cancel();
+    QCoreApplication::exit(0);
 }
 
 void MainWindow::requestShutdown() {

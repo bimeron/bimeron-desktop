@@ -1,0 +1,2 @@
+execute_process(COMMAND "@Python3_EXECUTABLE@" "@CMAKE_SOURCE_DIR@/scripts/target-gui-inventory.py"
+    generate "@BIMERON_PACKAGE_ARCH@" "${CPACK_TEMPORARY_DIRECTORY}" "@BIMERON_GUI_INVENTORY@" COMMAND_ERROR_IS_FATAL ANY)

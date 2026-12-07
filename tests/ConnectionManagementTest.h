@@ -3683,7 +3683,7 @@ struct ConnectionManagementTest {
         dialog->reject();
     }
 
-    static int quitFixture(QApplication &app, bool stop) {
+    static int quitFixture(QApplication &app, bool stop, bool managed) {
         QLocalServer server;
         require(server.listen("bimeron-exit-" + QUuid::createUuid().toString()), "exit fixture endpoint");
         MainWindow window;
@@ -3709,10 +3709,13 @@ struct ConnectionManagementTest {
             require(!close.isAccepted() && !window.quitRequested_ && requests == 0, "close to tray must leave Core alone");
         }
         QSettings().setValue("app/stopCoreOnExit", stop);
-        QTimer::singleShot(0, &window, [&] { window.requestShutdown(); });
+        QTimer::singleShot(0, &window, [&] {
+            if (managed) window.exitForManagedUpdate();
+            else window.requestShutdown();
+        });
         QTimer::singleShot(3000, &window, [] { require(false, "explicit quit must complete"); });
         app.exec();
-        require(requests == (stop ? 1 : 0), "exit must honor only the explicit stop policy");
+        require(requests == (stop && !managed ? 1 : 0), "exit must honor only the explicit stop policy");
         return 0;
     }
 
@@ -4461,6 +4464,39 @@ struct ConnectionManagementTest {
         require(!window.importProfile(source) && dialogs == 1 && window.profiles_.size() == 1,
             "GUI rejects invalid UTF-8 before validation/storage");
     }
+#ifdef Q_OS_WIN
+    static void managedUpdateMenu() {
+        MainWindow window;
+        if (!window.trayMenu_) window.trayMenu_ = new QMenu(&window);
+        window.helloReady_ = true;
+        window.statusNeeded_ = true;
+        window.msiCoordinator_ = {{"fixture", true}};
+        window.rebuildTrayMenu();
+        auto *menu = window.updatesMenu_;
+        const bool review = QCoreApplication::arguments().contains("--msi-core-operation");
+        const int count = review ? 2 : 1;
+        require(menu && menu->menuAction()->isVisible() && menu->actions().size() == count,
+                "eligible main-window menu exposes the operation-specific actions");
+        for (auto *action : menu->actions())
+            require(window.trayMenu_->actions().contains(action), "both menus use the same action");
+        if (review)
+            require(menu->actions().first()->text() == window.tr("Review pending Core update"),
+                    "pending operation exposes the standard review action");
+        QPointer<QAction> update = menu->actions().last();
+        require(update->text() == window.tr("Update Desktop from MSI..."), "standard update action");
+        int triggers = 0;
+        QObject::connect(update, &QAction::triggered, &window, [&] { ++triggers; });
+        menu->setActiveAction(update);
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(menu, &enter);
+        require(triggers == 1, "Enter triggers the shared action once");
+        window.rebuildTrayMenu();
+        require(update.isNull() && menu->actions().size() == count, "rebuild releases the previous action");
+        window.msiCoordinator_ = {};
+        window.rebuildTrayMenu();
+        require(menu->actions().isEmpty() && !menu->menuAction()->isVisible(), "capability loss removes the entry");
+    }
+#endif
     static void run() {
         const QString wireGuardCore = qEnvironmentVariable("BIMERON_WIREGUARD_CORE");
         if (!wireGuardCore.isEmpty()) wireGuardRouting(wireGuardCore);
@@ -5177,9 +5213,11 @@ struct ConnectionManagementTest {
 
         transport();
         sshAuthentication();
-        for (const QString policy : {QStringLiteral("keep"), QStringLiteral("stop")}) {
+        for (const QString policy : {QStringLiteral("keep"), QStringLiteral("stop"), QStringLiteral("managed")}) {
             QProcess process;
-            process.start(QCoreApplication::applicationFilePath(), {"--visual-check", "--connection-quit", policy});
+            QStringList args{"--visual-check", "--connection-quit", policy == "managed" ? QStringLiteral("stop") : policy};
+            if (policy == "managed") args.append("--managed-update-exit");
+            process.start(QCoreApplication::applicationFilePath(), args);
             require(process.waitForFinished(5000) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0,
                     "isolated exit-policy fixture");
         }

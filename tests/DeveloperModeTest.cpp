@@ -650,6 +650,12 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::xrayCandidate(importCandidateHttps, resumeCandidateHttps);
         return 0;
     }
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--managed-update-menu")) {
+        ConnectionManagementTest::managedUpdateMenu();
+        return 0;
+    }
+#endif
     if (app.arguments().contains("--repair-quit-ownership")) {
         ConnectionManagementTest::repairQuitOwnership();
         return 0;
@@ -706,7 +712,8 @@ int main(int argc, char **argv) {
         return ConnectionManagementTest::profileGeometry(app, app.arguments().value(profileGeometry + 1));
     const int quitFixture = app.arguments().indexOf("--connection-quit");
     if (quitFixture >= 0)
-        return ConnectionManagementTest::quitFixture(app, app.arguments().value(quitFixture + 1) == "stop");
+        return ConnectionManagementTest::quitFixture(app, app.arguments().value(quitFixture + 1) == "stop",
+            app.arguments().contains("--managed-update-exit"));
     const int preview = app.arguments().indexOf("--connection-preview");
     if (preview >= 0)
         return ConnectionManagementTest::preview(app, app.arguments().value(preview + 1), app.arguments().value(preview + 2));
