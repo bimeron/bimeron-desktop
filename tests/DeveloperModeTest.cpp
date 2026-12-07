@@ -652,7 +652,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (app.arguments().contains("--xray-candidate")) {
-        ConnectionManagementTest::xrayCandidate();
+        const auto replacement = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_REFRESH_SOURCE");
+        if (replacement.isEmpty()) ConnectionManagementTest::xrayCandidate();
+        else ConnectionManagementTest::xrayCandidateScheduledRefresh(replacement);
         return 0;
     }
     const bool importCandidateHttps = app.arguments().contains("--xray-candidate-import-https");

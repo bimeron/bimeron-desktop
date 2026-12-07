@@ -644,6 +644,132 @@ struct ConnectionManagementTest {
             "Desktop stopped and real Core reported clean disconnection");
     }
 
+    static void xrayCandidateScheduledRefresh(const QString &replacement) {
+        require(QCoreApplication::arguments().contains("--visual-check"), "scheduled candidate requires an isolated visual-check store");
+        const auto url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
+        const auto response = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_BODY");
+        const QUrl endpoint(url, QUrl::StrictMode);
+        require(XraySubscription::validUrl(endpoint) && endpoint.host() == "localhost"
+            && QFileInfo(qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA")).isReadable(),
+            "provide a trusted localhost HTTPS fixture");
+        const auto read = [](const QString &path, qsizetype limit) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.read(limit + 1) : QByteArray{};
+        };
+        const auto a = read(response, XraySubscription::MaxBytes);
+        const auto b = read(replacement, XraySubscription::MaxBytes);
+        require(a != b && a.size() <= XraySubscription::MaxBytes && b.size() <= XraySubscription::MaxBytes
+            && QJsonDocument::fromJson(a).isObject() && QJsonDocument::fromJson(b).isObject(),
+            "provide two distinct strict Xray JSON objects with runnable VPN outbounds");
+
+        QTemporaryDir root;
+        require(root.isValid(), "isolated scheduled candidate store");
+        const auto profileRoot = root.filePath("profiles");
+        const auto previousRoot = qgetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", profileRoot.toUtf8());
+        MainWindow window;
+        if (previousRoot.isNull()) qunsetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        else qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", previousRoot);
+
+        // Visual-check isolates the store and fixture CA. Restore ordinary polling for the real service.
+        QTimer poll(&window);
+        QObject::connect(&poll, &QTimer::timeout, &window, &MainWindow::poll);
+        poll.start(250);
+        require(waitFor([&] {
+            return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported();
+        }, 12000) && window.cleanDisconnected(), "real Core CLI and service advertise v1 and the VPN is idle");
+        QString error;
+        require(window.importSubscription(url, true, "Scheduled VPN candidate", {}, &error)
+            && window.subscriptions_.size() == 1 && window.subscriptions_.first().single
+            && window.subscriptions_.first().payload == a, "import snapshot A through verified HTTPS");
+
+        const auto connected = [&] {
+            return window.state_ == "connected" && window.sessionActive_ && window.sessionMode_ == "vpn"
+                && !window.statusNeeded_ && window.operation_.isEmpty() && !window.sessionId_.isEmpty();
+        };
+        const auto stopped = [&] { return window.cleanDisconnected() && window.operation_.isEmpty(); };
+        const auto check = [&](bool passed, const char *message) {
+            if (!passed && window.sessionActive_) {
+                qWarning("%s", message);
+                if (waitFor([&] { return window.connectButton_->isEnabled(); }, 12000)) {
+                    window.connectButton_->click();
+                    require(waitFor(stopped, 20000), "real Core did not disconnect after the failed check");
+                }
+            }
+            require(passed, message);
+        };
+        const auto stagedRecord = [&](const QString &id) {
+            const QDir directory(profileRoot);
+            for (const auto &file : directory.entryList({"xray-*.json"}, QDir::Files)) {
+                const auto path = directory.filePath(file);
+                if (ProfileStore::identity(path) == id) return read(path, 2 * XraySubscription::MaxBytes);
+            }
+            return QByteArray{};
+        };
+
+        window.connectButton_->click();
+        check(waitFor(connected, 20000), "connect a real VPN using snapshot A");
+        const auto sessionA = window.sessionId_;
+        const auto instance = window.instance_;
+        const auto profileA = window.activeProfileId_;
+        const auto recordA = stagedRecord(profileA);
+        check(!instance.isEmpty() && window.xrayStartIdentity_.payload == a
+            && window.xrayStartIdentity_.profileId == profileA && !recordA.isEmpty(), "Core uses the staged A record");
+        qInfo("Candidate VPN connected using snapshot A");
+
+        bool interrupted = false;
+        bool freshStatus = false;
+        const auto stillA = [&] {
+            return window.state_ == "connected" && window.sessionActive_ && window.instance_ == instance
+                && window.sessionId_ == sessionA && window.activeProfileId_ == profileA;
+        };
+        const auto observation = QObject::connect(&window.core_, &CoreClient::replied, &window,
+            [&](const QString &command, const QJsonObject &reply) {
+                if (!reply.value("status").isObject()) return;
+                interrupted |= !stillA();
+                if (command == "status") freshStatus = true;
+            });
+        check(ProfileStore::writeConfig(response, b), "publish snapshot B through the loopback fixture");
+        auto sources = window.subscriptions_;
+        const auto now = QDateTime::currentDateTimeUtc();
+        sources[0].refresh.setInterval(1, now);
+        sources[0].refresh.nextDue = now.addSecs(-1);
+        check(window.saveSubscriptions(std::move(sources), &error), "make the test subscription due for the real scheduler");
+        check(waitFor([&] {
+            const auto &source = window.subscriptions_.first();
+            return !window.subscriptionUpdate_ && source.payload == b && source.refresh.lastSuccess.isValid();
+        }, 26000), "the scheduler commits snapshot B while A is active");
+        freshStatus = false;
+        window.statusNeeded_ = true;
+        window.poll();
+        check(waitFor([&] { return freshStatus && !window.statusNeeded_; }, 12000)
+            && !interrupted && stillA() && window.xrayStartIdentity_.payload == a && stagedRecord(profileA) == recordA,
+            "the same live session and staged A record survive the update to B");
+        const auto saved = ProfileStore(profileRoot).loadSubscriptions();
+        check(saved.size() == 1 && saved.first().payload == b && saved.first().selected == 0
+            && saved.first().refresh.lastSuccess.isValid(), "snapshot B and its next schedule survive reopening the store");
+        qInfo("Scheduled refresh saved B while the VPN stayed on A");
+
+        const auto trafficDone = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_TRAFFIC_DONE");
+        if (!trafficDone.isEmpty())
+            check(waitFor([&] { return QFileInfo::exists(trafficDone); }, 90000) && !interrupted && stillA(),
+                "operator confirms traffic after refresh while A is still active");
+        QObject::disconnect(observation);
+        window.connectButton_->click();
+        require(waitFor(stopped, 20000), "disconnect snapshot A cleanly");
+
+        window.connectButton_->click();
+        check(waitFor(connected, 20000), "reconnect a real VPN using snapshot B");
+        const auto recordB = stagedRecord(window.activeProfileId_);
+        check(window.sessionId_ != sessionA && window.instance_ == instance && window.activeProfileId_ != profileA
+            && window.xrayStartIdentity_.payload == b && window.xrayStartIdentity_.profileId == window.activeProfileId_
+            && !recordB.isEmpty() && recordB != recordA && stagedRecord(profileA) == recordA,
+            "new session uses the staged B record and the A record remains intact");
+        qInfo("Candidate VPN reconnected with a new session using snapshot B");
+        window.connectButton_->click();
+        require(waitFor(stopped, 20000), "disconnect snapshot B cleanly");
+    }
+
     static void xrayJsoncCandidate() {
         const auto core = qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE");
         if (core.isEmpty()) return;
