@@ -65,8 +65,9 @@ private:
     void updateDevelopment();
     void refreshProfiles();
     bool importSubscription(const QString &location, bool remote, QString name = {}, QByteArray text = {},
-                            QString *feedback = nullptr);
-    bool createXrayProfile(QWidget *parent);
+                            QString *feedback = nullptr, const Subscription *snapshot = nullptr);
+    bool createXrayProfile(QWidget *parent, const Subscription *saved = nullptr, int editIndex = -1);
+    void editSubscription(int index);
     void refreshSubscription(int index);
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
@@ -346,6 +347,15 @@ private:
     static bool probeWireGuard(const QString &executable, const QString &profilePath, const QString &profileText,
                                QByteArray *data, bool *definitive);
     QString activeProfileId_;
+    struct XrayStartIdentity {
+        QString profileId;
+        QString instance;
+        QUuid sourceId;
+        QByteArray payload;
+        QJsonObject entry;
+        int index = -1;
+    } xrayStartIdentity_;
+    void updateConnectedProfileSelection();
     bool lastProxyMode_ = false;
     QString reconnectProfileAfterUpdate_;
     QString reconnectResultProfileId_;

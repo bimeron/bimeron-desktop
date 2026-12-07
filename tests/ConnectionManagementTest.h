@@ -33,9 +33,11 @@
 #include "WindowPlacement.h"
 #include <cstdlib>
 #include <QLayout>
+#include <QLockFile>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QToolTip>
+#include <QPainter>
 #include <QHelpEvent>
 #include <QTableWidget>
 #include <QAction>
@@ -835,6 +837,275 @@ struct ConnectionManagementTest {
         std::puts("Profile 122 reopen and malformed model/store preservation passed");
     }
 
+    static void editLocalXrayClone(MainWindow &window, const Subscription &saved, const QByteArray &updated) {
+        QApplication::processEvents();
+        QApplication::setActiveWindow(&window);
+        window.profileList_->setFocus();
+        window.profileList_->scrollToItem(window.profileList_->currentItem());
+        window.updateProfileActions();
+        require(window.profileGear_->isVisible(), "local clone exposes the pencil");
+        require(!window.sourceRefresh_->isVisible(), "local clone has no refresh action");
+        const auto open = [&](bool change) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
+                auto *name = editor->findChild<QLineEdit *>("xrayProfileName");
+                auto *buttons = editor->findChild<QDialogButtonBox *>();
+                require(editor->windowTitle() == window.tr("Edit Xray JSON") && json && name && buttons,
+                    "local pencil opens the Xray edit mode");
+                require(name->text() == (change ? saved.name : QStringLiteral("Edited clone"))
+                    && json->toPlainText().toUtf8() == (change ? saved.payload : updated),
+                    "local editor opens the saved name and JSON");
+                if (change) {
+                    name->setText("Edited clone");
+                    json->setPlainText(QString::fromUtf8(updated));
+                }
+                buttons->button(change ? QDialogButtonBox::Save : QDialogButtonBox::Cancel)->click();
+            });
+            window.profileGear_->click();
+        };
+        open(true);
+        open(false);
+    }
+
+    static void checkConnectedProfileSelection() {
+        QTemporaryDir root;
+        require(root.isValid(), "temporary connected selection store");
+        MainWindow window;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.profiles_ = {{"one", "Same name", root.filePath("one.conf")},
+                            {"two", "Same name", root.filePath("two.conf")}};
+        window.profileList_->clear();
+        window.profileList_->addItems({"Same name", "Same name"});
+        QJsonObject first{{"remarks", "Same name"}, {"outbounds", QJsonArray{fixtureVlessOutbound()}}};
+        QJsonObject second = first;
+        second.insert("label", "second");
+        const QJsonArray entries{first, second};
+        Subscription group{"Same name", {}, false, entries, 0, QJsonDocument(entries).toJson()};
+        Subscription clone = group;
+        clone.runtimeId = QUuid::createUuid();
+        window.subscriptions_ = {group, clone};
+        window.rebuildSubscriptionRows();
+        window.show();
+        QApplication::processEvents();
+        QApplication::setActiveWindow(&window);
+        window.helloReady_ = true;
+        window.statusNeeded_ = false;
+        window.instance_ = "test-instance";
+        const auto status = [&](const QString &state, const QString &id, bool active) {
+            window.handleStatus({{"State", state}, {"Session", QJsonObject{
+                {"id", "test-session"}, {"profile_id", id}, {"active", active}}}});
+        };
+        const auto check = [](QListWidget *list, bool expected) {
+            QApplication::processEvents();
+            require(list->property("connectedSelection").toBool() == expected, "connected selection state matches the active identity");
+            const QRect rect = list->visualItemRect(list->currentItem());
+            const auto image = list->viewport()->grab().toImage();
+            const auto ratio = image.devicePixelRatio();
+            const auto point = rect.center() + QPoint(0, 8);
+            const auto color = image.pixelColor(qRound(point.x() * ratio), qRound(point.y() * ratio));
+            const auto green = QColor(appDarkMode() ? "#28463a" : "#e4f5eb");
+            // The offscreen style can shade the selected panel. Native Windows must match the exact fill.
+            const int tolerance = QGuiApplication::platformName() == "offscreen" ? 10 : 0;
+            const bool greenFill = color.isValid() && color.green() > color.blue()
+                && qAbs(color.red() - green.red()) <= tolerance
+                && qAbs(color.green() - green.green()) <= tolerance
+                && qAbs(color.blue() - green.blue()) <= tolerance;
+            if (greenFill != expected)
+                qWarning() << "Profile selection fill:" << color << "connected fill:" << green
+                    << "expected connected:" << expected << "visible:" << list->isVisible();
+            require(greenFill == expected,
+                "profile view paints the connected selection color only for the matching row");
+        };
+        auto *list = window.profileList_;
+        list->setCurrentRow(0);
+        status("connecting", "one", true);
+        check(list, false);
+        status("connected", "one", true);
+        check(list, true);
+        list->setCurrentRow(1);
+        check(list, false);
+        list->setCurrentRow(0);
+        check(list, true);
+        status("disconnected", "one", false);
+        check(list, false);
+
+        window.xrayStartIdentity_ = {"staged", window.instance_, group.runtimeId, group.payload, first, 0};
+        status("connected", "different-record", true);
+        list->setCurrentRow(2);
+        check(list, false);
+        status("connected", "staged", true);
+        check(list, true);
+        list->setCurrentRow(3);
+        check(list, false);
+        window.openSubscription(0);
+        check(window.subscriptionList_, true);
+        window.subscriptionList_->setCurrentRow(1);
+        check(window.subscriptionList_, false);
+        window.closeSubscription();
+        check(list, false);
+        window.openSubscription(0);
+        window.subscriptionList_->setCurrentRow(0);
+        check(window.subscriptionList_, true);
+        status("disconnected", "staged", false);
+        check(window.subscriptionList_, false);
+        status("connected", "staged", true);
+        check(window.subscriptionList_, false);
+    }
+
+    static void connectedProfileSelection() {
+        QSettings settings;
+        const auto previous = settings.value("app/theme");
+        for (const auto &theme : {"light", "dark"}) {
+            settings.setValue("app/theme", theme);
+            checkConnectedProfileSelection();
+        }
+        if (previous.isValid()) settings.setValue("app/theme", previous);
+        else settings.remove("app/theme");
+    }
+
+    static void xraySubscriptionEdit() {
+        QTemporaryDir root;
+        require(root.isValid(), "temporary HTTPS edit store");
+        MainWindow window;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        const QString savedUrl = "https://subscription.invalid/saved";
+        const QJsonObject entry{{"remarks", "Saved object"}, {"outbounds", QJsonArray{fixtureVlessOutbound()}}};
+        const auto payload = QJsonDocument(entry).toJson();
+        require(window.importSubscription({}, false, "Saved", payload), "seed saved HTTPS snapshot");
+        auto sources = window.subscriptions_;
+        sources[0].remote = true;
+        sources[0].location = savedUrl;
+        require(window.saveSubscriptions(sources), "seed HTTPS source metadata");
+        window.show();
+        window.profileList_->setFocus();
+        QApplication::processEvents();
+        window.updateProfileActions();
+        require(window.profileGear_->isVisible(), "standalone HTTPS source exposes the pencil");
+        auto *list = window.profileList_;
+        auto *item = list->currentItem();
+        const QColor textColor("#e900b2");
+        item->setForeground(textColor);
+        const auto textPixels = [&](bool selected) {
+            QStyleOptionViewItem option;
+            option.initFrom(list);
+            option.widget = list;
+            option.rect = list->visualItemRect(item);
+            option.state.setFlag(QStyle::State_Selected, selected);
+            option.state.setFlag(QStyle::State_HasFocus, selected);
+            QImage image(list->viewport()->size(), QImage::Format_RGB32);
+            image.fill(Qt::white);
+            QPainter painter(&image);
+            list->itemDelegate()->paint(&painter, option, list->indexFromItem(item));
+            painter.end();
+            QList<QPoint> pixels;
+            for (int y = option.rect.top(); y <= option.rect.bottom(); ++y) {
+                for (int x = option.rect.left(); x < window.profileGear_->x() - 7; ++x) {
+                    if (image.pixelColor(x, y) == textColor) pixels.append(QPoint(x, y));
+                }
+            }
+            return pixels;
+        };
+        const auto withPencil = textPixels(true);
+        window.profileGear_->hide();
+        const auto withoutPencil = textPixels(false);
+        require(!withPencil.isEmpty() && withPencil == withoutPencil,
+            "both profile labels keep their text coordinates when the pencil appears");
+        item->setData(Qt::ForegroundRole, {});
+        window.updateProfileActions();
+
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = QApplication::activeModalWidget();
+            auto *url = edit->findChild<QLineEdit *>("subscriptionEditUrl");
+            auto *buttons = edit->findChild<QDialogButtonBox *>();
+            require(url && url->text() == savedUrl && buttons, "pencil prefills saved URL");
+            buttons->button(QDialogButtonBox::Save)->click();
+        });
+        window.profileGear_->click();
+        require(window.subscriptions_[0].location == savedUrl, "unchanged Save keeps saved source");
+
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            auto *url = edit->findChild<QLineEdit *>("subscriptionEditUrl");
+            auto *buttons = edit->findChild<QDialogButtonBox *>();
+            auto *clone = edit->findChild<QToolButton *>("cloneSubscription");
+            require(clone && !clone->icon().isNull() && clone->text().isEmpty()
+                && clone->toolTip() == window.tr("Clone") && clone->accessibleName() == clone->toolTip()
+                && clone->geometry().right() < buttons->geometry().left(), "accessible clone button on the left");
+            const auto icon = clone->icon().pixmap(clone->iconSize()).toImage();
+            const auto interior = icon.pixelColor(3 * icon.width() / 5, 3 * icon.height() / 5);
+            require(icon.hasAlphaChannel() && icon.pixelColor(0, icon.height() - 1).alpha() == 0
+                && interior.alpha() == 0, "clone icon has transparent background and interior at the current DPI");
+            const auto rendered = clone->grab().toImage();
+            int bluePixels = 0;
+            for (int y = rendered.height() / 4; y < 3 * rendered.height() / 4; ++y) {
+                for (int x = rendered.width() / 4; x < 3 * rendered.width() / 4; ++x) {
+                    const auto color = rendered.pixelColor(x, y);
+                    if (color.blue() > 140 && color.red() < 100 && color.green() > 85) ++bluePixels;
+                }
+            }
+            require(bluePixels >= 18, "actual clone button paints the blue outlines at its normal size");
+            url->setText("https://secret@subscription.invalid/draft");
+            buttons->button(QDialogButtonBox::Save)->click();
+            auto *error = edit->findChild<QLabel *>("subscriptionEditError");
+            require(error->isVisible() && !error->text().contains("secret")
+                && url->text().contains("secret") && window.subscriptions_[0].location == savedUrl,
+                "invalid URL preserves the draft and saved source with redacted feedback");
+            QTimer::singleShot(0, edit, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
+                require(json && json->toPlainText() == QString::fromUtf8(payload), "clone opens saved JSON despite URL draft");
+                require(editor->windowTitle() == "Clone Xray JSON"
+                    && editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->text() == "Clone",
+                    "English clone title and primary action are distinct");
+                editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+            });
+            clone->click();
+            require(edit->isVisible() && url->text().contains("secret"), "cancel clone restores URL draft");
+            buttons->button(QDialogButtonBox::Cancel)->click();
+        });
+        window.editProfile(window.profileList_->currentRow());
+        require(window.subscriptions_.size() == 1 && window.subscriptions_[0].location == savedUrl,
+            "cancel discards only the URL draft");
+
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json"), "load Russian Xray editor labels");
+        QCoreApplication::installTranslator(&translator);
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = QApplication::activeModalWidget();
+            edit->findChild<QLineEdit *>("subscriptionEditUrl")->setText("https://subscription.invalid/draft");
+            QTimer::singleShot(0, edit, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
+                auto draft = json->toPlainText();
+                draft.replace("Saved object", "Cloned object");
+                json->setPlainText(draft);
+                auto *submit = editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+                require(editor->windowTitle() == QStringLiteral("Клонирование Xray JSON")
+                    && submit->text() == QStringLiteral("Клонировать"), "Russian clone title and primary action");
+                submit->click();
+            });
+            edit->findChild<QToolButton *>("cloneSubscription")->click();
+        });
+        window.editProfile(window.profileList_->currentRow());
+        ProfileStore reopened(root.filePath("profiles"));
+        const auto stored = reopened.loadSubscriptions();
+        require(stored.size() == 2 && stored[0].location == savedUrl && stored[0].payload == payload
+            && stored[0].remote && !stored[1].remote && stored[1].location.isEmpty()
+            && stored[1].entries[0].toObject().value("remarks") == "Cloned object",
+            "edited clone is an independent local source across reload");
+        QByteArray updated = stored[1].payload;
+        updated.replace("Cloned object", "Edited object");
+        editLocalXrayClone(window, stored[1], updated);
+        const auto edited = reopened.loadSubscriptions();
+        require(edited.size() == 2 && edited[0].payload == payload && edited[0].location == savedUrl
+            && edited[1].payload == updated && edited[1].name == "Edited clone"
+            && !edited[1].remote && edited[1].location.isEmpty() && edited[1].single && edited[1].selected == 0,
+            "standalone clone edits persist exact bytes in the same source");
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     static void xrayManagedHttps() {
         const QString url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
         if (url.isEmpty()) return;
@@ -890,6 +1161,77 @@ struct ConnectionManagementTest {
         respond(QMessageBox::Ok);
         window.refreshSubscription(0);
         require(window.subscriptions_[0].selected == -1, "ambiguous HTTPS refresh requires another choice");
+
+        window.openSubscription(0);
+        window.subscriptionList_->setCurrentRow(0);
+        window.closeSubscription();
+        const QString replacedUrl = url + "?replacement=1";
+        const auto editUrl = [&](const QString &location, bool expectError) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *edit = QApplication::activeModalWidget();
+                auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
+                auto *buttons = edit->findChild<QDialogButtonBox *>();
+                field->setText(location);
+                buttons->button(QDialogButtonBox::Save)->click();
+                if (expectError) {
+                    auto *error = edit->findChild<QLabel *>("subscriptionEditError");
+                    require(error->isVisible() && field->text() == location, "failed HTTPS edit keeps draft and displays feedback");
+                    buttons->button(QDialogButtonBox::Cancel)->click();
+                }
+            });
+            window.editProfile(window.profileList_->currentRow());
+        };
+        writeResponse(QJsonArray{first, second});
+        editUrl(replacedUrl, false);
+        const auto replaced = reopened.loadSubscriptions();
+        require(replaced.size() == 1 && replaced[0].location == replacedUrl
+            && replaced[0].entries == QJsonArray{first, second} && replaced[0].selected == 1,
+            "new HTTPS location, validated snapshot and unique selection commit together");
+        require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write valid object response");
+        editUrl(url, true);
+        const auto retained = reopened.loadSubscriptions();
+        require(retained.size() == 1 && retained[0].location == replacedUrl
+            && retained[0].payload == replaced[0].payload && retained[0].selected == 1,
+            "shape mismatch retains saved location, snapshot and selection");
+        writeResponse(QJsonArray{second, first});
+        QLockFile lock(root.filePath("subscriptions.json.lock"));
+        require(lock.tryLock(0), "lock source index during HTTPS edit");
+        editUrl(url, true);
+        lock.unlock();
+        const auto afterWriteFailure = reopened.loadSubscriptions();
+        require(afterWriteFailure.size() == 1 && afterWriteFailure[0].location == replacedUrl
+            && afterWriteFailure[0].payload == replaced[0].payload
+            && window.subscriptions_[0].location == replacedUrl && window.subscriptions_[0].payload == replaced[0].payload,
+            "store failure retains saved and live location and payload");
+
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = QApplication::activeModalWidget();
+            QTimer::singleShot(0, edit, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
+                require(json && json->toPlainText() == QString::fromUtf8(replaced[0].payload),
+                    "group clone editor receives all saved entries in order");
+                respond(QMessageBox::Yes);
+                editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+            });
+            edit->findChild<QToolButton *>("cloneSubscription")->click();
+        });
+        window.editProfile(window.profileList_->currentRow());
+        const auto cloned = reopened.loadSubscriptions();
+        require(cloned.size() == 2 && cloned[0].location == replacedUrl && cloned[0].payload == replaced[0].payload
+            && !cloned[1].remote && cloned[1].location.isEmpty() && !cloned[1].single
+            && cloned[1].payload == replaced[0].payload, "unchanged group clone keeps full saved payload locally");
+        window.openSubscription(1);
+        window.subscriptionList_->setCurrentRow(1);
+        window.closeSubscription();
+        const auto selectedClone = reopened.loadSubscriptions().at(1);
+        const auto updated = QJsonDocument(QJsonArray{second, first}).toJson();
+        editLocalXrayClone(window, selectedClone, updated);
+        const auto edited = reopened.loadSubscriptions();
+        require(edited.size() == 2 && edited[0].payload == replaced[0].payload && edited[0].location == replacedUrl
+            && edited[1].payload == updated && edited[1].name == "Edited clone"
+            && !edited[1].remote && edited[1].location.isEmpty() && !edited[1].single && edited[1].selected == 0,
+            "group clone edits persist exact bytes and restore the unique selected entry");
     }
 
     static void profileEditorInlineFlag() {

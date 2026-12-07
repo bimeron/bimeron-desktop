@@ -41,6 +41,7 @@
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QIconEngine>
 #include <QTabWidget>
 #include <QDir>
 #include <QEvent>
@@ -197,19 +198,19 @@ public:
             if (action->isVisible() && action->geometry().intersects(option.rect))
                 right = qMin(right, action->geometry().left() - 7);
         }
-        if (right == option.rect.right() && !unknown && flag.isNull() && selectedFlag.isNull()) {
-            QStyledItemDelegate::paint(painter, option, index);
-            return;
-        }
         QStyleOptionViewItem row = option;
         initStyleOption(&row, index);
         // initStyleOption converts newlines to Unicode line separators.
         const QString text = index.data(Qt::DisplayRole).toString();
         const QString name = text.section('\n', 0, 0);
         const QString detail = text.section('\n', 1, 1);
+        const bool hasDetail = unknown || text.contains('\n');
         const QWidget *widget = row.widget;
         const QStyle *style = widget ? widget->style() : QApplication::style();
-        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &row, widget);
+        // Use the same item insets even when the selection border changes.
+        QStyleOptionViewItem layout = row;
+        layout.state &= ~(QStyle::State_Selected | QStyle::State_HasFocus | QStyle::State_MouseOver);
+        QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &layout, widget);
         textRect.setRight(qMin(textRect.right(), right));
         row.text.clear();
         style->drawControl(QStyle::CE_ItemViewItem, &row, painter, widget);
@@ -217,20 +218,33 @@ public:
         painter->save();
         painter->setClipRect(textRect, Qt::IntersectClip);
         painter->setFont(row.font);
-        painter->setPen(row.palette.color(QPalette::Text));
-        const QFontMetrics metrics(row.font);
-        const auto drawLine = [&](QRect rect, const QString &label, const QIcon &icon) {
+        const auto group = !(row.state & QStyle::State_Enabled) ? QPalette::Disabled
+            : (row.state & QStyle::State_Active) ? QPalette::Active : QPalette::Inactive;
+        // The list stylesheet uses the normal text color over its selection fill.
+        const bool connectedSelection = row.state.testFlag(QStyle::State_Selected)
+            && widget && widget->property("connectedSelection").toBool();
+        painter->setPen(connectedSelection ? QColor(appDarkMode() ? "#e8edf5" : "#152238")
+            : row.palette.color(group, QPalette::Text));
+        const QFontMetrics metrics(row.font, painter->device());
+        const int textHeight = metrics.height() + (hasDetail ? metrics.lineSpacing() : 0);
+        const int firstBaseline = row.rect.top() + (row.rect.height() - textHeight) / 2 + metrics.ascent();
+        const auto drawLine = [&](int baseline, const QString &label, const QIcon &icon) {
+            int left = textRect.left();
             if (!icon.isNull()) {
-                icon.paint(painter, QRect(rect.left(), rect.center().y() - 5, 16, 11));
-                rect.adjust(20, 0, 0, 0);
+                const int iconTop = baseline - metrics.ascent() + (metrics.height() - 11) / 2;
+                icon.paint(painter, QRect(left, iconTop, 16, 11));
+                left += 20;
             }
-            if (rect.width() > 0)
-                painter->drawText(rect, Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, rect.width()));
+            const int width = textRect.right() - left + 1;
+            if (width > 0)
+                painter->drawText(QPoint(left, baseline), metrics.elidedText(label, Qt::ElideRight, width));
         };
-        drawLine(textRect.adjusted(0, 2, 0, -textRect.height() / 2), name, flag);
-        if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
-        drawLine(textRect.adjusted(0, textRect.height() / 2, 0, -2),
-            unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
+        drawLine(firstBaseline, name, flag);
+        if (hasDetail) {
+            if (unknown) painter->setPen(QColor(appDarkMode() ? "#ff9a92" : "#c62828"));
+            drawLine(firstBaseline + metrics.lineSpacing(),
+                unknown ? QObject::tr("Unknown protocol") : detail, selectedFlag);
+        }
         painter->restore();
     }
 
@@ -246,6 +260,7 @@ QString themedStyle(QString style) {
         {"#f7f9fc", "#263244"}, {"#f7fbff", "#30445d"},
         {"#f2f7fd", "#30445d"}, {"#edf5ff", "#30445d"},
         {"#e1edfb", "#365579"}, {"#dcecff", "#365579"},
+        {"#e4f5eb", "#28463a"},
         {"#edf1f5", "#2b3544"}, {"#dce5ef", "#40516a"},
         {"#d6dee7", "#40516a"},
         {"#e5ebf2", "#40516a"}, {"#ccd8e5", "#52647c"},
@@ -272,6 +287,33 @@ QToolButton *profileActionButton(QWidget *parent, const QString &icon, const QSt
     button->setStyleSheet(themedStyle("QToolButton { border: 1px solid #c7d5e5; border-radius: 6px; background: white; } QToolButton:hover { background: #edf5ff; border-color: #77aef4; } QToolButton:pressed { background: #dcecff; border-color: #1677ff; }"));
     return button;
 }
+
+class CloneIcon final : public QIconEngine {
+public:
+    QIconEngine *clone() const override { return new CloneIcon; }
+
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override {
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, result.rect(), mode, state);
+        painter.end();
+        return result;
+    }
+
+    void paint(QPainter *painter, const QRect &rect, QIcon::Mode, QIcon::State) override {
+        painter->save();
+        painter->translate(rect.topLeft());
+        painter->scale(rect.width() / 14.0, rect.height() / 14.0);
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(QColor("#1677ff"), 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QPointF back[] = {{5, 9.5}, {1.5, 9.5}, {1.5, 1.5}, {9.5, 1.5}, {9.5, 5}};
+        painter->drawPolyline(back, 5);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRoundedRect(QRectF(5, 5, 7.5, 7.5), 0.7, 0.7);
+        painter->restore();
+    }
+};
 
 class ConnectionButtonContainer final : public QWidget {
 public:
@@ -514,6 +556,8 @@ void discardProcess(QProcess *process, QObject *owner) {
 }
 
 MainWindow::~MainWindow() {
+    // QWidget can emit a focus change after MainWindow's profile data is destroyed.
+    disconnect(qApp, &QApplication::focusChanged, profileList_, nullptr);
     // Children are destroyed after this body; stop callbacks and reap running
     // helpers here so their destructors never see a live process.
     for (auto *process : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
@@ -668,6 +712,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
         QListWidget:focus, QTextEdit:focus { border-color: #1677ff; }
         QListWidget::item { min-height: 48px; padding: 2px 0; border-bottom: 1px solid #edf1f5; }
         QListWidget::item:selected { color: #152238; background: #edf5ff; border: none; }
+        QListWidget[connectedSelection="true"]::item:selected { background: #e4f5eb; }
     )");
 #ifdef Q_OS_LINUX
     applicationStyle += QStringLiteral(R"(
@@ -1049,6 +1094,7 @@ QWidget *MainWindow::profilesPage() {
     connect(subscriptionList_, &QListWidget::itemSelectionChanged, this, [this, rememberSubscriptionEntry] {
         const auto selection = subscriptionList_->selectedItems();
         if (!selection.isEmpty()) rememberSubscriptionEntry(selection.first());
+        updateConnectedProfileSelection();
     });
     nativeStatusLabel_ = new QLabel;
     nativeStatusLabel_->setTextFormat(Qt::PlainText);
@@ -1861,8 +1907,11 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void MainWindow::editProfile(int row) {
-    if (row < 0 || row >= profiles_.size())
+    if (row >= profiles_.size()) {
+        editSubscription(row - profiles_.size());
         return;
+    }
+    if (row < 0) return;
     QFile source(profiles_[row].path);
     if (!source.open(QIODevice::ReadOnly)) {
         QMessageBox::warning(this, tr("Profile could not be opened"), source.errorString());
@@ -2144,7 +2193,8 @@ bool MainWindow::validateSubscription(Subscription &source, QString &error) cons
 }
 
 
-bool MainWindow::importSubscription(const QString &location, bool remote, QString name, QByteArray text, QString *feedback) {
+bool MainWindow::importSubscription(const QString &location, bool remote, QString name, QByteArray text,
+                                    QString *feedback, const Subscription *snapshot) {
     if (subscriptionBusy_ || openSubscription_ >= 0) return false;
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
@@ -2153,11 +2203,16 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
         else if (!message.isEmpty()) QMessageBox::warning(this, title, message);
     };
     QString error;
-    Subscription source;
-    source.payload = location.isEmpty() ? std::move(text) : readSubscription(this, location, remote, &error);
-    if ((!location.isEmpty() && source.payload.isEmpty()) || !validateSubscription(source, error)) {
-        showError(error);
-        return false;
+    Subscription source = snapshot ? *snapshot : Subscription{};
+    if (snapshot) {
+        source.diagnostics.resize(source.entries.size());
+        source.runtimeId = QUuid::createUuid();
+    } else {
+        source.payload = location.isEmpty() ? std::move(text) : readSubscription(this, location, remote, &error);
+        if ((!location.isEmpty() && source.payload.isEmpty()) || !validateSubscription(source, error)) {
+            showError(error);
+            return false;
+        }
     }
     const auto &entries = source.entries;
     const auto &diagnostics = source.diagnostics;
@@ -2212,15 +2267,15 @@ void MainWindow::updateProfileActions() {
     const bool show = item && item->isSelected() && profileList_->isVisible()
         && row.intersects(profileList_->viewport()->rect())
         && (focus == profileList_ || focus == profileGear_ || focus == sourceRefresh_ || focus == sourceOpen_);
-    profileGear_->setVisible(show && !source);
+    const bool editable = !source || subscriptions_[index].remote || subscriptions_[index].location.isEmpty();
+    profileGear_->setVisible(show && editable);
     sourceRefresh_->setVisible(show && refreshable);
     sourceOpen_->setVisible(show && group);
     profileList_->viewport()->update();
     if (!show) return;
     profileGear_->move(profileActionPosition(row, profileGear_));
-    sourceRefresh_->move(profileActionPosition(row, sourceRefresh_));
-    sourceOpen_->move(refreshable ? sourceRefresh_->pos() - QPoint(sourceOpen_->width() + 6, 0)
-        : profileActionPosition(row, sourceOpen_));
+    sourceRefresh_->move(profileGear_->pos() - QPoint(editable ? profileGear_->width() + 6 : 0, 0));
+    sourceOpen_->move(sourceRefresh_->pos() - QPoint(refreshable ? sourceRefresh_->width() + 6 : 0, 0));
     profileGear_->raise();
     sourceRefresh_->raise();
     sourceOpen_->raise();
@@ -2304,6 +2359,102 @@ bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedbac
     return true;
 }
 
+namespace {
+int restoredSubscriptionSelection(const Subscription &source, const Subscription &replacement) {
+    if (replacement.single) return 0;
+    if (source.selected < 0) return -1;
+    const int match = XraySubscription::uniqueMatch(replacement.entries, source.entries.at(source.selected));
+    return match >= 0 && replacement.diagnostics[match].isEmpty() ? match : -1;
+}
+}
+
+void MainWindow::editSubscription(int index) {
+    if (subscriptionBusy_ || openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
+    const Subscription saved = subscriptions_.at(index);
+    if (!saved.remote) {
+        if (saved.location.isEmpty()) createXrayProfile(this, &saved, index);
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Edit subscription"));
+    dialog.setMinimumWidth(440);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *label = new QLabel(tr("Subscription URL"));
+    auto *url = new QLineEdit;
+    url->setObjectName("subscriptionEditUrl");
+    url->setMaxLength(static_cast<int>(qMax<qsizetype>(64 * 1024 + 1, saved.location.size())));
+    url->setText(saved.location);
+    label->setBuddy(url);
+    layout->addWidget(label);
+    layout->addWidget(url);
+    auto *feedback = new QLabel;
+    feedback->setObjectName("subscriptionEditError");
+    feedback->setWordWrap(true);
+    feedback->setTextFormat(Qt::PlainText);
+    feedback->setStyleSheet(themedStyle("color: #c62828"));
+    feedback->hide();
+    layout->addWidget(feedback);
+
+    auto *clone = profileActionButton(&dialog, {}, tr("Clone"));
+    clone->setIcon(QIcon(new CloneIcon));
+    clone->setObjectName("cloneSubscription");
+    clone->setFocusPolicy(Qt::StrongFocus);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    auto *actions = new QHBoxLayout;
+    actions->addWidget(clone);
+    actions->addStretch();
+    actions->addWidget(buttons);
+    layout->addLayout(actions);
+
+    connect(url, &QLineEdit::textChanged, feedback, &QWidget::hide);
+    connect(clone, &QToolButton::clicked, &dialog, [&] {
+        if (createXrayProfile(&dialog, &saved)) dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const QString location = url->text().trimmed();
+        if (location == saved.location) {
+            dialog.accept();
+            return;
+        }
+        const QScopedValueRollback busy(subscriptionBusy_, true);
+        feedback->hide();
+        QString error;
+        Subscription replacement;
+        replacement.payload = readSubscription(&dialog, location, true, &error);
+        if (!replacement.payload.isEmpty() && validateSubscription(replacement, error)) {
+            if (replacement.single != saved.single) {
+                error = saved.single ? tr("Expected an Xray JSON object. The previous profile was retained.")
+                                     : tr("Expected an Xray JSON array. The previous list was retained.");
+            } else {
+                replacement.name = saved.name;
+                replacement.runtimeId = saved.runtimeId;
+                replacement.location = location;
+                replacement.remote = true;
+                replacement.selected = restoredSubscriptionSelection(saved, replacement);
+                auto sources = subscriptions_;
+                sources[index] = replacement;
+                if (saveSubscriptions(std::move(sources), &error)) {
+                    const int scroll = profileList_->verticalScrollBar()->value();
+                    rebuildSubscriptionRows();
+                    profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
+                    profileList_->verticalScrollBar()->setValue(scroll);
+                    if (saved.selected >= 0 && replacement.selected < 0)
+                        QMessageBox::information(&dialog, tr("Edit subscription"), tr("Choose a profile before connecting again."));
+                    dialog.accept();
+                    return;
+                }
+            }
+        }
+        if (!error.isEmpty()) {
+            feedback->setText(error);
+            feedback->show();
+        }
+    });
+    url->setFocus();
+    dialog.exec();
+}
+
 void MainWindow::refreshSubscription(int index) {
     if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
     const QScopedValueRollback busy(subscriptionBusy_, true);
@@ -2322,8 +2473,7 @@ void MainWindow::refreshSubscription(int index) {
     }
     const auto &entries = refreshed.entries;
     const auto &diagnostics = refreshed.diagnostics;
-    int selected = source.selected < 0 ? -1 : XraySubscription::uniqueMatch(entries, source.entries.at(source.selected));
-    if (selected >= 0 && !diagnostics[selected].isEmpty()) selected = -1;
+    const int selected = restoredSubscriptionSelection(source, refreshed);
     if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
         QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
         return;
@@ -2742,9 +2892,11 @@ void MainWindow::createNativeProfile() {
     }
 }
 
-bool MainWindow::createXrayProfile(QWidget *parent) {
+bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *saved, int editIndex) {
+    const bool cloning = saved && editIndex < 0;
     QDialog dialog(parent);
-    dialog.setWindowTitle(tr("XRAY JSON"));
+    dialog.setWindowTitle(cloning ? tr("Clone Xray JSON")
+        : editIndex >= 0 ? tr("Edit Xray JSON") : tr("XRAY JSON"));
     auto *layout = new QVBoxLayout(&dialog);
     auto *name = new QLineEdit;
     name->setObjectName("xrayProfileName");
@@ -2770,6 +2922,7 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
     layout->addWidget(error);
     error->hide();
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    if (cloning) buttons.button(QDialogButtonBox::Save)->setText(tr("Clone"));
     auto *paste = new QPushButton(tr("Paste from clipboard"));
     paste->setObjectName("pasteXrayJson");
     auto *actions = new QHBoxLayout;
@@ -2876,9 +3029,42 @@ bool MainWindow::createXrayProfile(QWidget *parent) {
             if (json->toPlainText() == draft) setHint(preview.entries, preview.single);
         });
     });
+    if (saved) {
+        name->setText(saved->name);
+        json->setPlainText(QString::fromUtf8(saved->payload));
+    }
+    const auto initialText = json->toPlainText();
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         QString feedback;
-        if (importSubscription({}, false, name->text(), json->toPlainText().toUtf8(), &feedback)) dialog.accept();
+        const auto draft = json->toPlainText();
+        const Subscription *snapshot = draft == initialText ? saved : nullptr;
+        const auto persist = [&] {
+            if (editIndex < 0)
+                return importSubscription({}, false, name->text(), snapshot ? QByteArray{} : draft.toUtf8(), &feedback, snapshot);
+            const QScopedValueRollback busy(subscriptionBusy_, true);
+            Subscription replacement = snapshot ? *snapshot : Subscription{};
+            if (!snapshot) {
+                replacement.payload = draft.toUtf8();
+                if (!validateSubscription(replacement, feedback)) return false;
+                replacement.selected = restoredSubscriptionSelection(*saved, replacement);
+                replacement.runtimeId = saved->runtimeId;
+            }
+            replacement.name = name->text().simplified();
+            if (replacement.name.isEmpty() && replacement.single)
+                replacement.name = replacement.entries.first().toObject().value("remarks").toString().simplified().left(256);
+            if (replacement.name.isEmpty()) replacement.name = tr("Xray JSON");
+            if (snapshot && replacement.name == saved->name) return true;
+            auto sources = subscriptions_;
+            sources[editIndex] = std::move(replacement);
+            if (!saveSubscriptions(std::move(sources), &feedback)) return false;
+            const int scroll = profileList_->verticalScrollBar()->value();
+            rebuildSubscriptionRows();
+            profileList_->setCurrentRow(profiles_.size() + editIndex, QItemSelectionModel::ClearAndSelect);
+            profileList_->verticalScrollBar()->setValue(scroll);
+            return true;
+        };
+        if (persist())
+            dialog.accept();
         else if (!feedback.isEmpty()) {
             error->setText(feedback);
             error->show();
@@ -3550,7 +3736,8 @@ void MainWindow::startSubscription(int index) {
                 : tr("Core could not import the selected Xray JSON profile.");
             appendLog(detail);
             connectionLabel_->setText(detail);
-        } else if (index < subscriptions_.size() && subscriptions_[index].payload == source.payload
+        } else if (index < subscriptions_.size() && subscriptions_[index].runtimeId == source.runtimeId
+                   && subscriptions_[index].payload == source.payload
                    && subscriptions_[index].selected == source.selected && xrayConnectionSupported()
                    && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
                    && !cleanupBlocked_ && (state_ == "disconnected" || state_ == "failed")) {
@@ -3560,6 +3747,8 @@ void MainWindow::startSubscription(int index) {
                 appendLog(error);
                 connectionLabel_->setText(tr("Could not save the private Xray JSON record."));
             } else {
+                xrayStartIdentity_ = {ProfileStore::identity(startReadyPath_), instance_, source.runtimeId,
+                    source.payload, source.entries.at(source.selected).toObject(), source.selected};
                 startReadyXray_ = true;
                 startReadyResume_ = {};
                 startWireGuardData_.clear();
@@ -4564,7 +4753,9 @@ void MainWindow::handleStatus(const QJsonObject &status) {
     if (statsAttempt_ != attempt) statsClock_.invalidate();
     statsAttempt_ = attempt;
     const auto session = status.value("Session").toObject();
-    sessionActive_ = session.value("active").toBool();
+    const bool active = session.value("active").toBool();
+    if (sessionActive_ && !active) xrayStartIdentity_ = {};
+    sessionActive_ = active;
     sessionMode_ = session.value("mode").toString();
     if (recoveryVerified_ && session.value("id").toString() != recoveredSession_) recoveryVerified_ = false;
     nativeSession_ = session.value("backend").toString() == "ikev2";
@@ -4720,7 +4911,40 @@ void MainWindow::retryReconnectNow() {
     poll();
 }
 
+void MainWindow::updateConnectedProfileSelection() {
+    const auto setHighlight = [](QListWidget *list, bool connected) {
+        if (!list || list->property("connectedSelection").toBool() == connected) return;
+        list->setProperty("connectedSelection", connected);
+        list->style()->unpolish(list);
+        list->style()->polish(list);
+        list->viewport()->update();
+    };
+    const bool connected = helloReady_ && !statusNeeded_ && !nativeOwnerBlocked_ && state_ == "connected"
+        && sessionActive_ && !activeProfileId_.isEmpty();
+    const auto matchesXray = [&](int sourceIndex, int entryIndex) {
+        if (!connected || xrayStartIdentity_.profileId != activeProfileId_
+            || xrayStartIdentity_.instance != instance_ || sourceIndex < 0 || entryIndex < 0) return false;
+        const auto &source = subscriptions_.at(sourceIndex);
+        if (source.runtimeId != xrayStartIdentity_.sourceId || entryIndex >= source.entries.size()
+            || !source.diagnostics.value(entryIndex).isEmpty()) return false;
+        return source.payload == xrayStartIdentity_.payload ? entryIndex == xrayStartIdentity_.index
+            : XraySubscription::uniqueMatch(source.entries, xrayStartIdentity_.entry) == entryIndex;
+    };
+    const auto *item = profileList_->currentItem();
+    const int row = profileList_->currentRow();
+    const int sourceIndex = selectedSubscription();
+    const bool mainMatch = connected && item && item->isSelected()
+        && (row < profiles_.size() ? profiles_.at(row).id == activeProfileId_
+            : sourceIndex >= 0 && matchesXray(sourceIndex, subscriptions_.at(sourceIndex).selected));
+    const auto *entry = subscriptionList_->currentItem();
+    const bool nestedMatch = entry && entry->isSelected()
+        && matchesXray(openSubscription_, subscriptionList_->currentRow());
+    setHighlight(profileList_, mainMatch);
+    setHighlight(subscriptionList_, nestedMatch);
+}
+
 void MainWindow::updateConnectionButton() {
+    updateConnectedProfileSelection();
     updateCoreAvailability();
     syncEndpointPing();
     const int row = profileList_->currentRow();
@@ -4796,7 +5020,6 @@ void MainWindow::updateProfileAppearance() {
         if (helloReady_ && profiles_[row].id == activeProfileId_ && state_ == "connected") {
             color = appDarkMode() ? "#76d49a" : "#16803c";
             dotColor = "#19c15f";
-            item->setBackground(QColor(appDarkMode() ? "#1d4235" : "#e8f7ed"));
         } else if (helloReady_ && profiles_[row].id == activeProfileId_ && !reconnectView_.problem
                    && (state_ == "connecting" || state_ == "reconnecting" || state_ == "stopping")) {
             color = appDarkMode() ? "#f3cf72" : "#d69200";

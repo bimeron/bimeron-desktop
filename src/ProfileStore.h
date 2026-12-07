@@ -5,6 +5,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QUuid>
 
 struct Profile {
     QString id;
@@ -22,6 +23,7 @@ struct Subscription {
     bool single = false;
     QStringList diagnostics;
     QByteArray normalized;
+    QUuid runtimeId = QUuid::createUuid();
 };
 
 struct ProfileConnectionInfo {
