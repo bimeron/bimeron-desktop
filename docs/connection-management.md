@@ -8,6 +8,26 @@ service probe; backend/mutation invalidation still rejects stale results. A read
 disconnected Core needs no repair. Interrupted developer restoration remains an
 explicit, separately gated action; IPC failure never silently switches endpoints.
 
+## VPN endpoint ping
+
+On Windows and Linux, Refresh in the Profiles connection status row requests an
+ICMP round-trip measurement from Core for the active VPN endpoint. The button is
+disabled until the request finishes. Replies below one millisecond show as
+`<1 ms`. A probe that receives no reply shows **No reply**. When the connection
+or Core cannot provide a measurement, the row shows **Unavailable**. A connection
+change clears the previous result.
+
+On Windows, the TCP connect-time check remains available in the Diagnostics
+dialog's Check tab when supported by Core.
+
+IPC 1 hello advertises `endpoint_ping_version: 1`. Desktop sends
+`endpoint_ping` with the active `instance`, `session`, and `attempt` on a
+separate verified control connection with a five-second IPC deadline. The
+`endpoint_ping` result echoes those fields and reports `measured`, `timeout`
+or `unavailable` as its `outcome`. Only `measured` carries the nonnegative
+integer `elapsed_us`. Values below 1000 show as `<1 ms`. Larger values show in
+whole milliseconds. Desktop drops results for retired connections.
+
 ## Contract
 
 The active protected Core endpoint is authoritative. Startup performs IPC 1 hello

@@ -78,6 +78,128 @@ struct ConnectionManagementTest {
         return 0;
     }
 
+    static void endpointPingLayout() {
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json"), "load Russian ping labels");
+        QCoreApplication::installTranslator(&translator);
+        QLocalServer server;
+        require(server.listen("bimeron-endpoint-ping-" + QUuid::createUuid().toString()), "ping fixture endpoint");
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{
+            {"State", "connected"}, {"Attempt", 1}, {"Session", QJsonObject{
+                {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
+        window.handleReply("hello", hello);
+        window.statusNeeded_ = false;
+        window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
+        window.show();
+        QApplication::processEvents();
+        const auto *label = window.endpointPingLabel_;
+        auto *refresh = window.endpointPingRefresh_;
+        require(label->isVisible() && refresh->isVisible(), "ping appears in the connection status row");
+        require(label->textFormat() == Qt::PlainText && !label->font().bold(), "ping uses regular plain text");
+        require(label->text() == QStringLiteral("Пинг · Недоступно") && !refresh->isEnabled(),
+                "older Core leaves endpoint ping unavailable");
+        require(refresh->text() == QStringLiteral("Обновить") && refresh->icon().isNull(), "refresh is a text button");
+        require(label->geometry().right() < refresh->geometry().left(), "ping text sits left of refresh");
+        const int refreshWidth = refresh->width();
+#ifdef Q_OS_WIN
+        auto *diagnostics = window.findChild<QPushButton *>("openDiagnostics");
+        require(diagnostics && diagnostics->geometry().right() == refresh->geometry().right(),
+                "refresh and diagnostics align at the right edge");
+        hello.insert("diagnostics", QJsonObject{{"version", 1}, {"actions", QJsonArray{"ping"}}});
+        window.handleReply("hello", hello);
+        window.statusNeeded_ = false;
+        diagnostics->click();
+        window.diagnosticTabs_->setCurrentIndex(0);
+        require(window.diagnosticPing_->isVisible() && window.diagnosticPing_->isEnabled(),
+                "legacy TCP ping remains available in Diagnostics on older Core");
+        window.diagnosticPing_->click();
+        require(waitFor([&] { return server.hasPendingConnections(); }), "diagnostic ping opens the control pipe");
+        auto *socket = server.nextPendingConnection();
+        require(waitFor([&] { return socket->canReadLine(); }), "diagnostic ping sends a request");
+        const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+        require(request.value("command") == "diagnostic_ping" && request.value("instance") == "fixture"
+            && request.value("session") == "session" && request.value("attempt") == 1,
+                "legacy TCP ping retains its command and arguments");
+        window.core_.cancel();
+        window.diagnosticDialog_->close();
+#endif
+        QLocalServer pingServer;
+        require(pingServer.listen("bimeron-icmp-" + QUuid::createUuid().toString()), "ICMP fixture endpoint");
+        window.endpointPingClient_.setEndpoint(pingServer.serverName());
+        hello.insert("endpoint_ping_version", 1);
+        window.handleReply("hello", hello);
+        window.handleReply("status", hello);
+        const auto startPing = [&](const QString &session, int attempt) {
+            require(refresh->isEnabled(), "supported active VPN can refresh ping");
+            refresh->click();
+            require(label->text() == QStringLiteral("Пинг · —") && refresh->text() == QStringLiteral("Измеряем…")
+                && !refresh->isEnabled() && refresh->width() == refreshWidth, "pending ping keeps its button width");
+            require(waitFor([&] { return pingServer.hasPendingConnections(); }), "endpoint ping connects to Core");
+            auto *peer = pingServer.nextPendingConnection();
+            require(waitFor([&] { return peer->canReadLine(); }), "endpoint ping sends a request");
+            const auto request = QJsonDocument::fromJson(peer->readLine()).object();
+            require(request.value("command") == "endpoint_ping" && request.value("instance") == "fixture"
+                && request.value("session") == session && request.value("attempt") == attempt
+                && request.size() == 6, "endpoint ping sends only the v1 generation arguments");
+            return std::make_pair(peer, request.value("id"));
+        };
+        const auto replyPing = [&](QLocalSocket *peer, const QJsonValue &id, QJsonObject result, bool stale = false) {
+            QJsonObject reply{{"version", 1}, {"id", id}, {"instance", "fixture"}, {"status", hello.value("status")}};
+            if (stale) reply.insert("error", "stale_binding");
+            else reply.insert("endpoint_ping", result);
+            peer->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            peer->flush();
+        };
+        QJsonObject result{{"instance", "fixture"}, {"session", "session"}, {"attempt", 1}};
+        const auto checkResult = [&](const QString &outcome, QJsonValue elapsed, const QString &expected) {
+            const auto [peer, id] = startPing("session", 1);
+            result.insert("outcome", outcome);
+            if (elapsed.isNull()) result.remove("elapsed_us");
+            else result.insert("elapsed_us", elapsed);
+            replyPing(peer, id, result);
+            require(waitFor([&] { return refresh->isEnabled(); }), "endpoint ping completes and restores refresh");
+            require(label->text() == expected && refresh->text() == QStringLiteral("Обновить")
+                && refresh->width() == refreshWidth, "endpoint ping renders the localized result");
+        };
+        checkResult("measured", 68400, QStringLiteral("Пинг · 68 мс"));
+        checkResult("measured", 0, QStringLiteral("Пинг · <1 мс"));
+        checkResult("timeout", QJsonValue(), QStringLiteral("Пинг · Нет ответа"));
+        checkResult("unavailable", QJsonValue(), QStringLiteral("Пинг · Недоступно"));
+        checkResult("measured", 0.5, QStringLiteral("Пинг · Недоступно"));
+        result.insert("attempt", 0);
+        checkResult("measured", 12000, QStringLiteral("Пинг · Недоступно"));
+        const auto [peer, id] = startPing("session", 1);
+        replyPing(peer, id, {}, true);
+        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · Недоступно"),
+                "stale_binding completes the probe without displaying a measurement");
+
+        const auto [retiredPeer, retiredId] = startPing("session", 1);
+        auto status = hello.value("status").toObject();
+        auto session = status.value("Session").toObject();
+        session.insert("id", "next-session");
+        session.insert("profile_id", "next-profile");
+        status.insert("Session", session);
+        status.insert("Attempt", 2);
+        hello.insert("status", status);
+        window.handleReply("status", hello);
+        require(!window.endpointPingClient_.busy() && refresh->isEnabled() && label->text() == QStringLiteral("Пинг · Недоступно"),
+                "switching profiles cancels a pending ping and clears the row");
+        const auto [newPeer, newId] = startPing("next-session", 2);
+        result = {{"instance", "fixture"}, {"session", "next-session"}, {"attempt", 2},
+                  {"outcome", "measured"}, {"elapsed_us", 17000}};
+        replyPing(newPeer, newId, result);
+        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · 17 мс"),
+                "the new generation accepts its own result");
+        replyPing(retiredPeer, retiredId, {}, true);
+        QApplication::processEvents();
+        require(refresh->isEnabled() && label->text() == QStringLiteral("Пинг · 17 мс"),
+                "late stale_binding from the retired connection preserves the new result");
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     static void diagnosticContract() {
         const auto load = [](const QString &name, const QByteArray &digest) {
             QFile file(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("fixtures/" + name));
