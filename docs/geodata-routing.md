@@ -39,8 +39,13 @@ groups still exist. A failed check keeps the current file and shows "Last check
 failed". Only the current and previous managed copies are kept; own files are
 never deleted. After an automatic download is applied, or after Apply saves a
 download from the database manager, the application asks whether to reconnect
-the active managed VPN. Now stops that session, waits for cleanup, and starts
-the same profile with the new databases. Later is the default. Escape and
+the active managed VPN. On Windows, the prompt opens centered on the visible
+main window, including when Bimeron is on a secondary display. On X11, the
+window manager can adjust the requested position. On native Wayland, the
+compositor controls the position of the separate dialog.
+
+Now stops that session, waits for cleanup, and starts the same profile with the
+new databases. Later is the default. Escape and
 closing the question have the same effect as Later. The current VPN keeps its
 loaded databases and the new selection takes effect on the next manual
 connection. A disconnected VPN uses the new selection on its next connection.

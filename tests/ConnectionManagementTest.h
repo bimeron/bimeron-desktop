@@ -2128,7 +2128,15 @@ struct ConnectionManagementTest {
         window.poll();
         require(waitFor(synchronized), "GeoData IPC synchronization");
 
+        const auto screens = QApplication::screens();
+        const QString platform = QApplication::platformName();
+        const bool checkPlacement = platform == "windows" || platform == "offscreen";
+        window.show();
         for (const QString action : {QString("now"), QString("later"), QString("escape"), QString("close"), QString("return")}) {
+            auto *screen = action == "later" ? screens.last() : screens.first();
+            window.move(screen->availableGeometry().topLeft() + QPoint(47, 71));
+            if (checkPlacement)
+                require(waitFor([&] { return window.screen() == screen; }), "main window reaches the target screen");
             consent = action == "now";
             mutations.clear();
             status = statusFor("connected", "old-session", true);
@@ -2157,6 +2165,14 @@ struct ConnectionManagementTest {
                 auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
                 if (!box || box->objectName() != "geoDataReconnect") return;
                 answer.stop();
+                const QPoint parentCenter = window.frameGeometry().center();
+                const QPoint dialogCenter = box->frameGeometry().center();
+                const QPoint delta = dialogCenter - parentCenter;
+                qInfo() << "GeoData reconnect placement:" << action << box->screen()->name()
+                        << "main:" << parentCenter << "dialog:" << dialogCenter << "delta:" << delta;
+                if (checkPlacement)
+                    require(box->screen() == screen && std::abs(delta.x()) <= 1 && std::abs(delta.y()) <= 1,
+                            "GeoData reconnect dialog is centered over the main window on the target screen");
                 prompted = true;
                 expectedPath = selection->paths().value("geoip");
                 expectedSitePath = selection->paths().value("geosite");

@@ -3153,6 +3153,13 @@ void MainWindow::offerGeoDataReconnect() {
     auto *later = box.addButton(tr("Later"), QMessageBox::RejectRole);
     box.setDefaultButton(later);
     box.setEscapeButton(later);
+    if (isVisible() && !isMinimized()) {
+        box.adjustSize();
+        // Create the native window so its frame is included before placement.
+        box.winId();
+        const QRect frame = box.frameGeometry();
+        box.move(frame.topLeft() + frameGeometry().center() - frame.center());
+    }
     box.exec();
     if (box.clickedButton() != now) return;
     if (!sessionActive_ || instance_ != instance || sessionId_ != sessionId || activeProfileId_ != profileId) {
