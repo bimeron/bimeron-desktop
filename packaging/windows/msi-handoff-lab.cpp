@@ -17,7 +17,7 @@
 #ifdef BIMERON_MSI_HANDOFF_LAB_EXECUTION
 #include "installer-preflight-process.h"
 #include "msi-handoff-outcome.h"
-#include "msi-handoff-lab-process.h"
+#include "process-with-inherited-handles.h"
 #include "TrustedCore.h"
 
 #include <shellapi.h>
@@ -209,7 +209,7 @@ InstallerPreflight::FileHandle launchDesktop(const Identity &gui, const QString 
     HANDLE inherited = ready.get();
     const auto command = QStringLiteral("\"%1\" --restart --msi-handoff-lab-%2 %3")
         .arg(QString::fromStdWString(path), mode, QString::number(quintptr(inherited))).toStdWString();
-    auto child = MsiHandoff::startLabProcess(path, command, &inherited, 1);
+    auto child = MsiHandoff::startProcessWithInheritedHandles(path, command, &inherited, 1);
     DWORD ownerSession = 0, childSession = 0;
     if (!child || !ProcessIdToSessionId(GetCurrentProcessId(), &ownerSession)
         || !ProcessIdToSessionId(GetProcessId(child.get()), &childSession) || childSession != ownerSession) return {};

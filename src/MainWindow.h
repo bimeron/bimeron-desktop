@@ -164,6 +164,7 @@ private:
     void probeXrayCapabilities();
     void updateCoreIdentity();
     void requestShutdown();
+    void exitForManagedUpdate();
     void saveDiagnostics();
     bool runServiceCommand(const QStringList &arguments, const QString &description, bool startup = false);
     enum class CoreUpdateGate { Allowed, Busy, Unsupported };
@@ -330,6 +331,9 @@ private:
     QPushButton *openListButton_ = nullptr;
     QTextEdit *log_ = nullptr;
     QSystemTrayIcon *tray_ = nullptr;
+#ifdef Q_OS_WIN
+    QMenu *updatesMenu_ = nullptr;
+#endif
     QMenu *trayMenu_ = nullptr;
     QAction *trayStatusAction_ = nullptr;
     QAction *trayTrafficAction_ = nullptr;
@@ -397,6 +401,12 @@ private:
     bool sessionBoundStats_ = false;
     QString sessionId_;
     QJsonObject capabilities_;
+#ifdef Q_OS_WIN
+    QJsonObject msiCoordinator_;
+    QString msiEnrolledOperation_, msiEnrolledInstance_;
+    class QLocalSocket *msiOriginAssociation_ = nullptr;
+    bool msiRejoinAttempted_ = false;
+#endif
     bool autoConnectAttempted_ = false;
     qint64 previousUp_ = 0;
     qint64 previousDown_ = 0;

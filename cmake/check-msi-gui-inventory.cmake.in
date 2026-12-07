@@ -1,0 +1,5 @@
+find_program(dark dark HINTS "${CPACK_WIX_ROOT}/bin" "${CPACK_WIX_ROOT}" REQUIRED)
+foreach(package IN LISTS CPACK_PACKAGE_FILES)
+    execute_process(COMMAND "@Python3_EXECUTABLE@" "@CMAKE_SOURCE_DIR@/scripts/target-gui-inventory.py"
+        verify "@BIMERON_PACKAGE_ARCH@" "${package}" "${dark}" COMMAND_ERROR_IS_FATAL ANY)
+endforeach()

@@ -1848,6 +1848,14 @@ require the pinned production keys and a stable release. Isolated local builds
 can use their own keys and prereleases. An invalid configured input fails the
 build. Omitting it leaves the additional admission path disabled.
 
+The managed MSI is limited to 64 MiB. Its complete installed tree is limited to 160 MiB,
+with at most 128 files of at most 64 MiB each and a 64 KiB canonical inventory.
+
+For the Windows package presets, pass `-RetainedCoreDirectory <directory>` to
+`scripts/package-all.ps1`. Supply exactly one reviewed release ZIP for each Windows
+architecture beside its signed update manifest. Omitting the directory clears any
+cached retained archive for both presets.
+
 With Desktop closed and the expected service registration, a quiet install
 (`/qn`) can retain a running, distinct Core whose protected image matches this
 digest. The preflight log records `core_deferred_admin_required`. Core stays
@@ -1945,4 +1953,38 @@ Quiet admission of a running bundled or signed-compatible retained Core requires
 
 For quiet bundled admission a stopped service must still be stopped with PID zero after hashing. Transitional states defer. Before WiX runs, CPack verifies the final staged Core against the effective digest compiled into the preflight DLL, including a lab override.
 
+The Windows managed update coordinator keeps its authenticated SOURCE connection after prepare. Once the original Desktop has acknowledged exit and the held staged MSI identity still matches, the coordinator sends one execute request. It displays installation progress from SOURCE. Only SOURCE owns the Windows Installer transaction. A lost terminal response leaves the outcome unknown and permits read-only history lookup. Fresh consent for the Core update belongs to the relaunched Desktop.
+
+### Windows coordinator runtime archive
+
+The coordinator executable ships in the separate runtime archive and is excluded from the Desktop MSI payload.
+
+For source provisioning, build the reviewed coordinator and its architecture-matched runtime into an isolated stage. Run
+`python scripts/package-msi-coordinator.py <amd64|arm64> <stage> <new-output.zip> <reviewed-relative-members...>`.
+The package contains the explicit file list and a compact LF-terminated UTF-8
+`runtime-inventory.json`. Each entry records its relative path, size and SHA-256.
+The coordinator basename is `bimeron-msi-coordinator.exe`. Record the exact ZIP
+SHA-256 as `runtime_archive_sha256` in the version 2 Desktop coordinator role.
+Source provisioning requires this archive-bearing role. The updater uses its
+version 1 Core role. Sign only after reviewing the exact payload and validating
+the helper's actual module loads on the supported Windows installation.
+
+### Windows target GUI inventory
+
+CPack generates the fixed MSI Binary stream `BimeronTargetGuiInventoryV1` from the
+final installation stage before WiX links the package. Its compact UTF-8 JSON
+ends with LF. The keys are `schema` (1), `architecture` (amd64 or arm64) and
+`files`. Each entry contains `path`, `size` and `sha256`, in that order, sorted
+by ASCII installation-relative path. The inventory covers every installed file
+under INSTALL_ROOT, including the five required Qt, Monocypher and miniz notices.
+Windows installation excludes the preflight linker's .exp and .lib outputs.
+The linked cabinet must match the full inventory within its file and size limits.
+
+Windows packaging requires Python 3.11+ and the WiX v3 decompiler beside the
+linker. The CPack post-build check decompiles the linked MSI, reconstructs
+destinations from its directories/components, reads extracted cabinet members
+and compares the regenerated inventory byte for byte with the Binary stream.
+A mismatch fails packaging. SOURCE must separately authenticate the signed
+parent and exact MSI, verify machine registration and the actual installed
+closure, restrict dynamic loading to approved roots and retain it through launch.
 Windows diagnostics use the Windows SDK DNS and WMI libraries. The Desktop and its integration test embed the same versioned DNS catalogue as a Qt resource. The catalogue is part of the executable on all targets.

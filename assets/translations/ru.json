@@ -1,4 +1,11 @@
 {
+  "&Updates": "&Обновления",
+  "Update Desktop from MSI...": "Обновить Desktop из MSI...",
+  "Select Desktop update": "Выберите обновление Desktop",
+  "Windows Installer (*.msi)": "Установщик Windows (*.msi)",
+  "Desktop update: source service verification failed": "Обновление Desktop: не удалось проверить исходную службу",
+  "Desktop update: verified coordinator unavailable": "Обновление Desktop: проверенный координатор недоступен",
+  "Desktop update coordinator started": "Координатор обновления Desktop запущен",
   "The connection changed. The previous check was interrupted.": "Подключение изменилось. Предыдущая проверка прервана.",
   "The requested action could not be completed.": "Не удалось выполнить действие.",
   "The report could not be read.": "Не удалось прочитать отчёт.",

@@ -7,8 +7,9 @@
 #include <vector>
 
 namespace MsiHandoff {
-inline InstallerPreflight::FileHandle startLabProcess(const std::wstring &path, std::wstring command,
-                                                       HANDLE *handles, size_t handleCount) {
+inline InstallerPreflight::FileHandle startProcessWithInheritedHandles(const std::wstring &path, std::wstring command,
+                                                       HANDLE *handles, size_t handleCount, DWORD flags = 0,
+                                                       void *environment = nullptr, const wchar_t *directory = nullptr, InstallerPreflight::FileHandle *thread = nullptr) {
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
     if (!size) return {};
@@ -24,8 +25,9 @@ inline InstallerPreflight::FileHandle startLabProcess(const std::wstring &path, 
     startup.lpAttributeList = list;
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process)) return {};
-    CloseHandle(process.hThread);
+                        EXTENDED_STARTUPINFO_PRESENT | flags, environment, directory, &startup.StartupInfo, &process)) return {};
+    if (thread) thread->reset(process.hThread);
+    else CloseHandle(process.hThread);
     return InstallerPreflight::FileHandle(process.hProcess);
 }
 

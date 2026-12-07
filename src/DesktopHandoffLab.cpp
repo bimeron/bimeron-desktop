@@ -1,6 +1,6 @@
 #include "DesktopHandoffDirective.h"
 #include "TrustedCore.h"
-#include "../packaging/windows/msi-handoff-lab-process.h"
+#include "../packaging/windows/process-with-inherited-handles.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -55,7 +55,7 @@ bool beginDesktopHandoffLab(bool tray) {
     const auto command = QStringLiteral("\"%1\" --from-desktop-%2 %3 %4").arg(
         QString::fromStdWString(exe), tray ? QStringLiteral("tray") : QStringLiteral("window"),
         QString::number(quintptr(origin.get())), name).toStdWString();
-    const auto child = MsiHandoff::startLabProcess(exe, command, &inherited, 1);
+    const auto child = MsiHandoff::startProcessWithInheritedHandles(exe, command, &inherited, 1);
     if (!child || !server.waitForNewConnection(10000)) return false;
     const std::unique_ptr<QLocalSocket> socket(server.nextPendingConnection());
     server.close();

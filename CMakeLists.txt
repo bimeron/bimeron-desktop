@@ -110,7 +110,13 @@ if(WIN32)
 endif()
 target_link_libraries(bimeron-desktop PRIVATE Qt6::Widgets Qt6::Network core-update)
 if(WIN32)
-    target_link_libraries(bimeron-desktop PRIVATE shell32 advapi32 ole32)
+    add_executable(bimeron-msi-coordinator packaging/windows/msi-coordinator.cpp src/ControlServerIdentity.cpp)
+    target_include_directories(bimeron-msi-coordinator PRIVATE src)
+    target_link_libraries(bimeron-msi-coordinator PRIVATE Qt6::Core Qt6::Network advapi32 bcrypt msi shell32)
+    if(MSVC)
+        target_link_options(bimeron-msi-coordinator PRIVATE /DEPENDENTLOADFLAG:0xA00)
+    endif()
+    target_link_libraries(bimeron-desktop PRIVATE shell32 advapi32 ole32 bcrypt uuid)
 endif()
 target_compile_definitions(bimeron-desktop PRIVATE
     BIMERON_GUI_VERSION="${PROJECT_VERSION}"
@@ -204,9 +210,12 @@ if(BUILD_TESTING)
         BIMERON_GUI_VERSION="${PROJECT_VERSION}"
         BIMERON_CORE_UPDATE_PUBLIC_KEYS="")
     if(WIN32)
-        target_link_libraries(developer-mode-test PRIVATE advapi32 shell32 ole32)
+        target_link_libraries(developer-mode-test PRIVATE advapi32 shell32 ole32 bcrypt uuid)
     endif()
     add_test(NAME developer-mode-test COMMAND developer-mode-test --visual-check)
+    if(WIN32)
+        add_test(NAME managed-update-menu-test COMMAND developer-mode-test --managed-update-menu)
+    endif()
     if(NOT WIN32)
         set_tests_properties(developer-mode-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
@@ -216,7 +225,7 @@ if(BUILD_TESTING)
     target_include_directories(core-update-test PRIVATE src third_party/monocypher third_party/miniz)
     target_link_libraries(core-update-test PRIVATE core-update)
     if(WIN32)
-        target_link_libraries(core-update-test PRIVATE advapi32 shell32 user32)
+        target_link_libraries(core-update-test PRIVATE Qt6::Widgets advapi32 shell32 user32)
     endif()
     target_compile_definitions(core-update-test PRIVATE
         BIMERON_CORE_UPDATE_PUBLIC_KEYS="${BIMERON_CORE_UPDATE_KEYS_DEFINE}"
@@ -594,6 +603,9 @@ if(WIN32)
     install(DIRECTORY "$<TARGET_FILE_DIR:bimeron-desktop>/"
         DESTINATION .
         USE_SOURCE_PERMISSIONS
+        PATTERN "bimeron-msi-coordinator.exe" EXCLUDE
+        PATTERN "bimeron-installer-preflight.exp" EXCLUDE
+        PATTERN "bimeron-installer-preflight.lib" EXCLUDE
         PATTERN "bimeron-xray-worker.exe" EXCLUDE
         PATTERN "XRAY-LICENSE.txt" EXCLUDE
         PATTERN "core-update*" EXCLUDE
@@ -792,6 +804,12 @@ if(WIN32)
         set(BIMERON_LAB_ROLLBACK_SEQUENCE [=[
       <Custom Action="LabRollback" After="InstallFiles">NOT Installed</Custom>]=])
     endif()
+    find_package(Python3 3.11 COMPONENTS Interpreter REQUIRED)
+    set(BIMERON_GUI_INVENTORY "${CMAKE_CURRENT_BINARY_DIR}/target-gui-inventory.json")
+    configure_file(cmake/msi-gui-inventory.cmake.in msi-gui-inventory.cmake @ONLY)
+    configure_file(cmake/check-msi-gui-inventory.cmake.in check-msi-gui-inventory.cmake @ONLY)
+    list(APPEND CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_BINARY_DIR}/msi-gui-inventory.cmake")
+    list(APPEND CPACK_POST_BUILD_SCRIPTS "${CMAKE_CURRENT_BINARY_DIR}/check-msi-gui-inventory.cmake")
     configure_file(packaging/windows/options.wxs "${CMAKE_CURRENT_BINARY_DIR}/bimeron-options.wxs" @ONLY)
     set(CPACK_WIX_EXTRA_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/bimeron-options.wxs")
 else()
@@ -807,6 +825,12 @@ else()
 endif()
 
 if(BUILD_TESTING)
+    if(WIN32)
+        add_executable(msi-owner-association-test tests/MsiOwnerAssociationTest.cpp)
+        target_include_directories(msi-owner-association-test PRIVATE src)
+        target_link_libraries(msi-owner-association-test PRIVATE Qt6::Core Qt6::Network)
+        add_test(NAME msi-owner-association-test COMMAND msi-owner-association-test)
+    endif()
     add_executable(installer-core-test tests/InstallerCoreTest.cpp)
     target_include_directories(installer-core-test PRIVATE src)
     target_link_libraries(installer-core-test PRIVATE Qt6::Core)

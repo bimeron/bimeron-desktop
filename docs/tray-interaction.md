@@ -35,3 +35,5 @@ stop response. A second start of the same profile must not encounter an
 interface left by the previous session or enter a retry loop over that error.
 The GUI logs a persistent core `LastError` once per distinct occurrence rather
 than once per status poll.
+
+On Windows, when the service offers a managed Desktop update, the main window also exposes the tray update actions in the Updates menu. Use Alt+U in English, select the action, and press Enter. Availability, verification and confirmation follow the same handlers as the tray.
