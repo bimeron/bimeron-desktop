@@ -278,16 +278,25 @@ class CloneIcon final : public QIconEngine {
 public:
     QIconEngine *clone() const override { return new CloneIcon; }
 
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override {
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, result.rect(), mode, state);
+        painter.end();
+        return result;
+    }
+
     void paint(QPainter *painter, const QRect &rect, QIcon::Mode, QIcon::State) override {
         painter->save();
         painter->translate(rect.topLeft());
         painter->scale(rect.width() / 14.0, rect.height() / 14.0);
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->setPen(QPen(QColor("#3476b5"), 1.25));
-        const QPointF back[] = {{5.5, 9}, {2, 9}, {2, 1.5}, {9, 1.5}, {9, 4.5}};
+        painter->setPen(QPen(QColor("#1677ff"), 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QPointF back[] = {{5, 9.5}, {1.5, 9.5}, {1.5, 1.5}, {9.5, 1.5}, {9.5, 5}};
         painter->drawPolyline(back, 5);
         painter->setBrush(Qt::NoBrush);
-        painter->drawRect(QRectF(5.5, 4.5, 7, 8));
+        painter->drawRoundedRect(QRectF(5, 5, 7.5, 7.5), 0.7, 0.7);
         painter->restore();
     }
 };
@@ -2239,7 +2248,7 @@ void MainWindow::updateProfileActions() {
     const bool show = item && item->isSelected() && profileList_->isVisible()
         && row.intersects(profileList_->viewport()->rect())
         && (focus == profileList_ || focus == profileGear_ || focus == sourceRefresh_ || focus == sourceOpen_);
-    const bool editable = !source || subscriptions_[index].remote;
+    const bool editable = !source || subscriptions_[index].remote || subscriptions_[index].location.isEmpty();
     profileGear_->setVisible(show && editable);
     sourceRefresh_->setVisible(show && refreshable);
     sourceOpen_->setVisible(show && group);
@@ -2341,9 +2350,12 @@ int restoredSubscriptionSelection(const Subscription &source, const Subscription
 }
 
 void MainWindow::editSubscription(int index) {
-    if (subscriptionBusy_ || openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()
-        || !subscriptions_[index].remote) return;
+    if (subscriptionBusy_ || openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
     const Subscription saved = subscriptions_.at(index);
+    if (!saved.remote) {
+        if (saved.location.isEmpty()) createXrayProfile(this, &saved, index);
+        return;
+    }
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Edit subscription"));
     dialog.setMinimumWidth(440);
@@ -2860,9 +2872,11 @@ void MainWindow::createNativeProfile() {
     }
 }
 
-bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *clone) {
+bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *saved, int editIndex) {
+    const bool cloning = saved && editIndex < 0;
     QDialog dialog(parent);
-    dialog.setWindowTitle(tr("XRAY JSON"));
+    dialog.setWindowTitle(cloning ? tr("Clone Xray JSON")
+        : editIndex >= 0 ? tr("Edit Xray JSON") : tr("XRAY JSON"));
     auto *layout = new QVBoxLayout(&dialog);
     auto *name = new QLineEdit;
     name->setObjectName("xrayProfileName");
@@ -2888,6 +2902,7 @@ bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *clone) {
     layout->addWidget(error);
     error->hide();
     QDialogButtonBox buttons(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    if (cloning) buttons.button(QDialogButtonBox::Save)->setText(tr("Clone"));
     auto *paste = new QPushButton(tr("Paste from clipboard"));
     paste->setObjectName("pasteXrayJson");
     auto *actions = new QHBoxLayout;
@@ -2994,16 +3009,40 @@ bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *clone) {
             if (json->toPlainText() == draft) setHint(preview.entries, preview.single);
         });
     });
-    if (clone) {
-        name->setText(clone->name);
-        json->setPlainText(QString::fromUtf8(clone->payload));
+    if (saved) {
+        name->setText(saved->name);
+        json->setPlainText(QString::fromUtf8(saved->payload));
     }
     const auto initialText = json->toPlainText();
     connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         QString feedback;
         const auto draft = json->toPlainText();
-        const Subscription *snapshot = draft == initialText ? clone : nullptr;
-        if (importSubscription({}, false, name->text(), snapshot ? QByteArray{} : draft.toUtf8(), &feedback, snapshot))
+        const Subscription *snapshot = draft == initialText ? saved : nullptr;
+        const auto persist = [&] {
+            if (editIndex < 0)
+                return importSubscription({}, false, name->text(), snapshot ? QByteArray{} : draft.toUtf8(), &feedback, snapshot);
+            const QScopedValueRollback busy(subscriptionBusy_, true);
+            Subscription replacement = snapshot ? *snapshot : Subscription{};
+            if (!snapshot) {
+                replacement.payload = draft.toUtf8();
+                if (!validateSubscription(replacement, feedback)) return false;
+                replacement.selected = restoredSubscriptionSelection(*saved, replacement);
+            }
+            replacement.name = name->text().simplified();
+            if (replacement.name.isEmpty() && replacement.single)
+                replacement.name = replacement.entries.first().toObject().value("remarks").toString().simplified().left(256);
+            if (replacement.name.isEmpty()) replacement.name = tr("Xray JSON");
+            if (snapshot && replacement.name == saved->name) return true;
+            auto sources = subscriptions_;
+            sources[editIndex] = std::move(replacement);
+            if (!saveSubscriptions(std::move(sources), &feedback)) return false;
+            const int scroll = profileList_->verticalScrollBar()->value();
+            rebuildSubscriptionRows();
+            profileList_->setCurrentRow(profiles_.size() + editIndex, QItemSelectionModel::ClearAndSelect);
+            profileList_->verticalScrollBar()->setValue(scroll);
+            return true;
+        };
+        if (persist())
             dialog.accept();
         else if (!feedback.isEmpty()) {
             error->setText(feedback);

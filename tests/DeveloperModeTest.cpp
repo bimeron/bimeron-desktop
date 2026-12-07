@@ -621,6 +621,11 @@ int main(int argc, char **argv) {
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
+    if (app.arguments().contains("--xray-subscription-edit")) {
+        ConnectionManagementTest::xraySubscriptionEdit();
+        ConnectionManagementTest::xrayManagedHttps();
+        return 0;
+    }
     if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
         require(app.arguments().contains("--visual-check"), "packaged import requires isolated visual-check mode");
         ConnectionManagementTest::xrayPackagedImport(packagedImport);

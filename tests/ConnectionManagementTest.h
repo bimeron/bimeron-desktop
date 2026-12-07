@@ -836,6 +836,37 @@ struct ConnectionManagementTest {
         std::puts("Profile 122 reopen and malformed model/store preservation passed");
     }
 
+    static void editLocalXrayClone(MainWindow &window, const Subscription &saved, const QByteArray &updated) {
+        QApplication::processEvents();
+        QApplication::setActiveWindow(&window);
+        window.profileList_->setFocus();
+        window.profileList_->scrollToItem(window.profileList_->currentItem());
+        window.updateProfileActions();
+        require(window.profileGear_->isVisible(), "local clone exposes the pencil");
+        require(!window.sourceRefresh_->isVisible(), "local clone has no refresh action");
+        const auto open = [&](bool change) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
+                auto *name = editor->findChild<QLineEdit *>("xrayProfileName");
+                auto *buttons = editor->findChild<QDialogButtonBox *>();
+                require(editor->windowTitle() == window.tr("Edit Xray JSON") && json && name && buttons,
+                    "local pencil opens the Xray edit mode");
+                require(name->text() == (change ? saved.name : QStringLiteral("Edited clone"))
+                    && json->toPlainText().toUtf8() == (change ? saved.payload : updated),
+                    "local editor opens the saved name and JSON");
+                if (change) {
+                    name->setText("Edited clone");
+                    json->setPlainText(QString::fromUtf8(updated));
+                }
+                buttons->button(change ? QDialogButtonBox::Save : QDialogButtonBox::Cancel)->click();
+            });
+            window.profileGear_->click();
+        };
+        open(true);
+        open(false);
+    }
+
     static void xraySubscriptionEdit() {
         QTemporaryDir root;
         require(root.isValid(), "temporary HTTPS edit store");
@@ -874,6 +905,19 @@ struct ConnectionManagementTest {
             require(clone && !clone->icon().isNull() && clone->text().isEmpty()
                 && clone->toolTip() == window.tr("Clone") && clone->accessibleName() == clone->toolTip()
                 && clone->geometry().right() < buttons->geometry().left(), "accessible clone button on the left");
+            const auto icon = clone->icon().pixmap(clone->iconSize()).toImage();
+            const auto interior = icon.pixelColor(3 * icon.width() / 5, 3 * icon.height() / 5);
+            require(icon.hasAlphaChannel() && icon.pixelColor(0, icon.height() - 1).alpha() == 0
+                && interior.alpha() == 0, "clone icon has transparent background and interior at the current DPI");
+            const auto rendered = clone->grab().toImage();
+            int bluePixels = 0;
+            for (int y = rendered.height() / 4; y < 3 * rendered.height() / 4; ++y) {
+                for (int x = rendered.width() / 4; x < 3 * rendered.width() / 4; ++x) {
+                    const auto color = rendered.pixelColor(x, y);
+                    if (color.blue() > 140 && color.red() < 100 && color.green() > 85) ++bluePixels;
+                }
+            }
+            require(bluePixels >= 18, "actual clone button paints the blue outlines at its normal size");
             url->setText("https://secret@subscription.invalid/draft");
             buttons->button(QDialogButtonBox::Save)->click();
             auto *error = edit->findChild<QLabel *>("subscriptionEditError");
@@ -884,6 +928,9 @@ struct ConnectionManagementTest {
                 auto *editor = QApplication::activeModalWidget();
                 auto *json = editor->findChild<QPlainTextEdit *>("xrayProfileJson");
                 require(json && json->toPlainText() == QString::fromUtf8(payload), "clone opens saved JSON despite URL draft");
+                require(editor->windowTitle() == "Clone Xray JSON"
+                    && editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->text() == "Clone",
+                    "English clone title and primary action are distinct");
                 editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
             });
             clone->click();
@@ -894,6 +941,9 @@ struct ConnectionManagementTest {
         require(window.subscriptions_.size() == 1 && window.subscriptions_[0].location == savedUrl,
             "cancel discards only the URL draft");
 
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json"), "load Russian Xray editor labels");
+        QCoreApplication::installTranslator(&translator);
         QTimer::singleShot(0, &window, [&] {
             auto *edit = QApplication::activeModalWidget();
             edit->findChild<QLineEdit *>("subscriptionEditUrl")->setText("https://subscription.invalid/draft");
@@ -903,7 +953,10 @@ struct ConnectionManagementTest {
                 auto draft = json->toPlainText();
                 draft.replace("Saved object", "Cloned object");
                 json->setPlainText(draft);
-                editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+                auto *submit = editor->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+                require(editor->windowTitle() == QStringLiteral("Клонирование Xray JSON")
+                    && submit->text() == QStringLiteral("Клонировать"), "Russian clone title and primary action");
+                submit->click();
             });
             edit->findChild<QToolButton *>("cloneSubscription")->click();
         });
@@ -914,6 +967,15 @@ struct ConnectionManagementTest {
             && stored[0].remote && !stored[1].remote && stored[1].location.isEmpty()
             && stored[1].entries[0].toObject().value("remarks") == "Cloned object",
             "edited clone is an independent local source across reload");
+        QByteArray updated = stored[1].payload;
+        updated.replace("Cloned object", "Edited object");
+        editLocalXrayClone(window, stored[1], updated);
+        const auto edited = reopened.loadSubscriptions();
+        require(edited.size() == 2 && edited[0].payload == payload && edited[0].location == savedUrl
+            && edited[1].payload == updated && edited[1].name == "Edited clone"
+            && !edited[1].remote && edited[1].location.isEmpty() && edited[1].single && edited[1].selected == 0,
+            "standalone clone edits persist exact bytes in the same source");
+        QCoreApplication::removeTranslator(&translator);
     }
 
     static void xrayManagedHttps() {
@@ -1031,6 +1093,17 @@ struct ConnectionManagementTest {
         require(cloned.size() == 2 && cloned[0].location == replacedUrl && cloned[0].payload == replaced[0].payload
             && !cloned[1].remote && cloned[1].location.isEmpty() && !cloned[1].single
             && cloned[1].payload == replaced[0].payload, "unchanged group clone keeps full saved payload locally");
+        window.openSubscription(1);
+        window.subscriptionList_->setCurrentRow(1);
+        window.closeSubscription();
+        const auto selectedClone = reopened.loadSubscriptions().at(1);
+        const auto updated = QJsonDocument(QJsonArray{second, first}).toJson();
+        editLocalXrayClone(window, selectedClone, updated);
+        const auto edited = reopened.loadSubscriptions();
+        require(edited.size() == 2 && edited[0].payload == replaced[0].payload && edited[0].location == replacedUrl
+            && edited[1].payload == updated && edited[1].name == "Edited clone"
+            && !edited[1].remote && edited[1].location.isEmpty() && !edited[1].single && edited[1].selected == 0,
+            "group clone edits persist exact bytes and restore the unique selected entry");
     }
 
     static void profileEditorInlineFlag() {

@@ -1244,6 +1244,8 @@
   "Edit subscription": "Изменить подписку",
   "Subscription URL": "URL подписки",
   "Clone": "Клонировать",
+  "Clone Xray JSON": "Клонирование Xray JSON",
+  "Edit Xray JSON": "Редактирование Xray JSON",
   "Expected an Xray JSON object. The previous profile was retained.": "Ожидался объект Xray JSON. Предыдущий профиль сохранён.",
   "Profile settings": "Настройка профиля",
   "Settings": "Настройки",
