@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -13,6 +14,27 @@ struct Profile {
     QString path;
 };
 
+struct SubscriptionRefresh {
+    int intervalHours = 0;
+    QDateTime nextDue;
+    QDateTime lastSuccess;
+    int retryDelaySeconds = 0;
+
+    static bool validInterval(int hours) { return hours == 0 || hours == 1 || hours == 6 || hours == 24; }
+    void setInterval(int hours, const QDateTime &now) {
+        intervalHours = hours;
+        nextDue = hours > 0 ? now.toUTC().addSecs(hours * 3600) : QDateTime{};
+        retryDelaySeconds = 0;
+    }
+
+    void recordSuccess(const QDateTime &now) {
+        lastSuccess = now.toUTC();
+        setInterval(intervalHours, now);
+    }
+
+    bool operator==(const SubscriptionRefresh &) const = default;
+};
+
 struct Subscription {
     QString name;
     QString location;
@@ -24,6 +46,7 @@ struct Subscription {
     QStringList diagnostics;
     QByteArray normalized;
     QUuid runtimeId = QUuid::createUuid();
+    SubscriptionRefresh refresh;
 };
 
 struct ProfileConnectionInfo {

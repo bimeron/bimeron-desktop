@@ -1254,7 +1254,7 @@
   "Every hour": "Каждый час",
   "Every 6 hours": "Каждые 6 часов",
   "Every day": "Каждые сутки",
-  "Automatic refresh is unavailable.": "Автоматическое обновление пока недоступно.",
+  "Automatic refresh will begin when the scheduler is available.": "Автоматическое обновление заработает после подключения планировщика.",
   "Subscription URL": "URL подписки",
   "Clone": "Клонировать",
   "Clone Xray JSON": "Клонирование Xray JSON",

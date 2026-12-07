@@ -437,6 +437,22 @@ QList<Subscription> ProfileStore::loadSubscriptions(QString *error) {
                     if (error) *error = QObject::tr("Could not read saved subscription sources.");
                     return {};
                 }
+                if (item.remote && XraySubscription::validUrl(QUrl(item.location, QUrl::StrictMode))) {
+                    const auto refresh = source.value("refresh").toObject();
+                    const int hours = refresh.value("intervalHours").toInt(-1);
+                    if (SubscriptionRefresh::validInterval(hours)) {
+                        item.refresh.intervalHours = hours;
+                        const auto utc = [&refresh](const char *key) {
+                            const auto timestamp = QDateTime::fromString(refresh.value(key).toString(), Qt::ISODateWithMs);
+                            return timestamp.timeSpec() == Qt::LocalTime ? QDateTime{} : timestamp.toUTC();
+                        };
+                        item.refresh.lastSuccess = utc("lastSuccess");
+                        if (hours > 0) {
+                            item.refresh.nextDue = utc("nextDue");
+                            item.refresh.retryDelaySeconds = qMax(0, refresh.value("retryDelaySeconds").toInt());
+                        }
+                    }
+                }
                 sources.append(item);
             }
             subscriptionsRevision_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
@@ -485,6 +501,14 @@ bool ProfileStore::saveSubscriptions(const QList<Subscription> &sources, QString
             {"payload", QString::fromLatin1(source.payload.toBase64())}, {"selected", source.selected},
             {"diagnostics", QJsonArray::fromStringList(source.diagnostics)}};
         if (!source.normalized.isEmpty()) item.insert("normalized", QString::fromUtf8(source.normalized));
+        if (source.remote && XraySubscription::validUrl(QUrl(source.location, QUrl::StrictMode))) {
+            const auto &refresh = source.refresh;
+            item.insert("refresh", QJsonObject{
+                {"intervalHours", refresh.intervalHours},
+                {"nextDue", refresh.nextDue.toUTC().toString(Qt::ISODateWithMs)},
+                {"lastSuccess", refresh.lastSuccess.toUTC().toString(Qt::ISODateWithMs)},
+                {"retryDelaySeconds", refresh.retryDelaySeconds}});
+        }
         array.append(item);
     }
     const auto data = QJsonDocument(QJsonObject{{"version", 1}, {"sources", array}}).toJson(QJsonDocument::Compact);

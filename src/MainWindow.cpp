@@ -2208,6 +2208,7 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
     QString error;
     Subscription source = snapshot ? *snapshot : Subscription{};
     if (snapshot) {
+        source.refresh = {};
         source.diagnostics.resize(source.entries.size());
         source.runtimeId = QUuid::createUuid();
     } else {
@@ -2394,10 +2395,13 @@ void MainWindow::editSubscription(int index) {
     auto *intervalLabel = new QLabel(tr("Refresh interval"));
     auto *interval = new QComboBox;
     interval->setObjectName("subscriptionRefreshInterval");
-    interval->addItems({tr("Manual"), tr("Every hour"), tr("Every 6 hours"), tr("Every day")});
+    interval->addItem(tr("Manual"), 0);
+    interval->addItem(tr("Every hour"), 1);
+    interval->addItem(tr("Every 6 hours"), 6);
+    interval->addItem(tr("Every day"), 24);
+    interval->setCurrentIndex(interval->findData(saved.refresh.intervalHours));
     intervalLabel->setBuddy(interval);
-    interval->setEnabled(false);
-    auto *intervalHint = new QLabel(tr("Automatic refresh is unavailable."));
+    auto *intervalHint = new QLabel(tr("Automatic refresh will begin when the scheduler is available."));
     intervalHint->setWordWrap(true);
     interval->setAccessibleDescription(intervalHint->text());
     layout->addWidget(intervalLabel);
@@ -2425,6 +2429,7 @@ void MainWindow::editSubscription(int index) {
     layout->addLayout(actions);
 
     connect(url, &QLineEdit::textChanged, feedback, &QWidget::hide);
+    connect(interval, &QComboBox::currentIndexChanged, feedback, &QWidget::hide);
     connect(url, &QLineEdit::textChanged, refresh, [&, refresh](const QString &text) {
         refresh->setEnabled(text.trimmed() == saved.location);
     });
@@ -2438,13 +2443,24 @@ void MainWindow::editSubscription(int index) {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         const QString location = url->text().trimmed();
-        if (location == saved.location) {
-            dialog.accept();
-            return;
-        }
+        const int hours = interval->currentData().toInt();
         const QScopedValueRollback busy(subscriptionBusy_, true);
         feedback->hide();
         QString error;
+        if (location == saved.location) {
+            if (hours == saved.refresh.intervalHours) {
+                dialog.accept();
+                return;
+            }
+            auto sources = subscriptions_;
+            sources[index].refresh.setInterval(hours, QDateTime::currentDateTimeUtc());
+            if (saveSubscriptions(std::move(sources), &error)) dialog.accept();
+            else {
+                feedback->setText(error);
+                feedback->show();
+            }
+            return;
+        }
         Subscription replacement;
         replacement.payload = readSubscription(&dialog, location, true, &error);
         if (!replacement.payload.isEmpty() && validateSubscription(replacement, error)) {
@@ -2456,6 +2472,8 @@ void MainWindow::editSubscription(int index) {
                 replacement.runtimeId = saved.runtimeId;
                 replacement.location = location;
                 replacement.remote = true;
+                replacement.refresh.intervalHours = hours;
+                replacement.refresh.recordSuccess(QDateTime::currentDateTimeUtc());
                 replacement.selected = restoredSubscriptionSelection(saved, replacement);
                 auto sources = subscriptions_;
                 sources[index] = replacement;
@@ -2502,7 +2520,9 @@ void MainWindow::refreshSubscription(int index, QWidget *parent) {
     const auto &entries = refreshed.entries;
     const auto &diagnostics = refreshed.diagnostics;
     const int selected = restoredSubscriptionSelection(source, refreshed);
-    if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
+    const bool unchanged = refreshed.payload == source.payload && selected == source.selected
+        && diagnostics == source.diagnostics && refreshed.normalized == source.normalized;
+    if (unchanged && !source.remote) {
         QMessageBox::information(parent, tr("Refresh subscription"), tr("The subscription is up to date."));
         return;
     }
@@ -2513,8 +2533,13 @@ void MainWindow::refreshSubscription(int index, QWidget *parent) {
     sources[index].normalized = refreshed.normalized;
     sources[index].selected = selected;
     sources[index].diagnostics = diagnostics;
+    if (source.remote) sources[index].refresh.recordSuccess(QDateTime::currentDateTimeUtc());
     if (!saveSubscriptions(std::move(sources), &error)) {
         QMessageBox::warning(parent, tr("Refresh subscription"), error);
+        return;
+    }
+    if (unchanged) {
+        QMessageBox::information(parent, tr("Refresh subscription"), tr("The subscription is up to date."));
         return;
     }
     const int scroll = profileList_->verticalScrollBar()->value();

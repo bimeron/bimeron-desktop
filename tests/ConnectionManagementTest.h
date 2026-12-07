@@ -1025,6 +1025,44 @@ struct ConnectionManagementTest {
         window.profileGear_->click();
         require(window.subscriptions_[0].location == savedUrl, "unchanged Save keeps saved source");
 
+        ProfileStore stale(root.filePath("profiles"));
+        const auto beforeSchedule = stale.loadSubscriptions();
+        const auto editInterval = [&](int hours, QDialogButtonBox::StandardButton action, bool expectError = false) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *interval = editor->findChild<QComboBox *>("subscriptionRefreshInterval");
+                auto *buttons = editor->findChild<QDialogButtonBox *>();
+                require(interval && interval->isEnabled() && interval->count() == 4
+                    && interval->currentData().toInt() == window.subscriptions_[0].refresh.intervalHours,
+                    "editor opens at the saved interval");
+                interval->setCurrentIndex(interval->findData(hours));
+                buttons->button(action)->click();
+                if (expectError) {
+                    require(editor->findChild<QLabel *>("subscriptionEditError")->isVisible(),
+                        "failed schedule save displays feedback");
+                    buttons->button(QDialogButtonBox::Cancel)->click();
+                }
+            });
+            window.editSubscription(0);
+        };
+        editInterval(6, QDialogButtonBox::Cancel);
+        require(window.subscriptions_[0].refresh.intervalHours == 0, "cancel keeps Manual");
+        editInterval(6, QDialogButtonBox::Save);
+        ProfileStore scheduleReader(root.filePath("profiles"));
+        const auto scheduled = scheduleReader.loadSubscriptions().at(0);
+        require(scheduled.location == savedUrl && scheduled.payload == payload && scheduled.selected == 0
+            && scheduled.refresh.intervalHours == 6 && scheduled.refresh.nextDue.isValid()
+            && scheduled.refresh.nextDue.timeSpec() == Qt::UTC && !scheduled.refresh.lastSuccess.isValid(),
+            "interval-only Save commits the schedule without fetching");
+        require(!stale.saveSubscriptions(beforeSchedule), "stale writer cannot restore the previous interval");
+        QLockFile scheduleLock(root.filePath("subscriptions.json.lock"));
+        require(scheduleLock.tryLock(0), "lock schedule store");
+        editInterval(24, QDialogButtonBox::Save, true);
+        scheduleLock.unlock();
+        require(window.subscriptions_[0].refresh == scheduled.refresh
+            && scheduleReader.loadSubscriptions().at(0).refresh == scheduled.refresh,
+            "write failure preserves live and saved schedule");
+
         QTimer::singleShot(0, &window, [&] {
             auto *edit = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             auto *url = edit->findChild<QLineEdit *>("subscriptionEditUrl");
@@ -1092,7 +1130,8 @@ struct ConnectionManagementTest {
         ProfileStore reopened(root.filePath("profiles"));
         const auto stored = reopened.loadSubscriptions();
         require(stored.size() == 2 && stored[0].location == savedUrl && stored[0].payload == payload
-            && stored[0].remote && !stored[1].remote && stored[1].location.isEmpty()
+            && stored[0].remote && stored[0].refresh == scheduled.refresh
+            && !stored[1].remote && stored[1].location.isEmpty() && stored[1].refresh == SubscriptionRefresh{}
             && stored[1].entries[0].toObject().value("remarks") == "Cloned object",
             "edited clone is an independent local source across reload");
         QByteArray updated = stored[1].payload;
@@ -1103,6 +1142,26 @@ struct ConnectionManagementTest {
             && edited[1].payload == updated && edited[1].name == "Edited clone"
             && !edited[1].remote && edited[1].location.isEmpty() && edited[1].single && edited[1].selected == 0,
             "standalone clone edits persist exact bytes in the same source");
+        const QString indexPath = root.filePath("subscriptions.json");
+        QFile index(indexPath);
+        require(index.open(QIODevice::ReadOnly), "read saved schedule index");
+        auto savedIndex = QJsonDocument::fromJson(index.readAll()).object();
+        index.close();
+        auto savedSources = savedIndex.value("sources").toArray();
+        auto savedSource = savedSources.first().toObject();
+        require(!savedSources.at(1).toObject().contains("refresh"), "local clone has no schedule on disk");
+        for (const auto &refresh : {QJsonObject{}, QJsonObject{{"intervalHours", 99}}}) {
+            if (refresh.isEmpty()) savedSource.remove("refresh");
+            else savedSource.insert("refresh", refresh);
+            savedSources[0] = savedSource;
+            savedIndex["sources"] = savedSources;
+            require(ProfileStore::writeConfig(indexPath, QJsonDocument(savedIndex).toJson()),
+                "write legacy or unsupported schedule fixture");
+            const auto compatible = reopened.loadSubscriptions().at(0);
+            require(compatible.refresh == SubscriptionRefresh{} && compatible.payload == payload
+                && compatible.selected == 0 && compatible.location == savedUrl,
+                "legacy and unsupported schedules open in Manual with the profile intact");
+        }
         QCoreApplication::removeTranslator(&translator);
     }
 
@@ -1166,12 +1225,14 @@ struct ConnectionManagementTest {
         window.subscriptionList_->setCurrentRow(0);
         window.closeSubscription();
         const QString replacedUrl = url + "?replacement=1";
-        const auto editUrl = [&](const QString &location, bool expectError) {
+        const auto editUrl = [&](const QString &location, int hours, bool expectError) {
             QTimer::singleShot(0, &window, [&] {
                 auto *edit = QApplication::activeModalWidget();
                 auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
                 auto *buttons = edit->findChild<QDialogButtonBox *>();
                 field->setText(location);
+                auto *interval = edit->findChild<QComboBox *>("subscriptionRefreshInterval");
+                interval->setCurrentIndex(interval->findData(hours));
                 buttons->button(QDialogButtonBox::Save)->click();
                 if (expectError) {
                     auto *error = edit->findChild<QLabel *>("subscriptionEditError");
@@ -1182,25 +1243,28 @@ struct ConnectionManagementTest {
             window.editProfile(window.profileList_->currentRow());
         };
         writeResponse(QJsonArray{first, second});
-        editUrl(replacedUrl, false);
+        editUrl(replacedUrl, 6, false);
         const auto replaced = reopened.loadSubscriptions();
         require(replaced.size() == 1 && replaced[0].location == replacedUrl
-            && replaced[0].entries == QJsonArray{first, second} && replaced[0].selected == 1,
-            "new HTTPS location, validated snapshot and unique selection commit together");
+            && replaced[0].entries == QJsonArray{first, second} && replaced[0].selected == 1
+            && replaced[0].refresh.intervalHours == 6 && replaced[0].refresh.lastSuccess.isValid()
+            && replaced[0].refresh.nextDue == replaced[0].refresh.lastSuccess.addSecs(6 * 3600),
+            "new HTTPS location, validated snapshot, unique selection and schedule commit together");
         require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write valid object response");
-        editUrl(url, true);
+        editUrl(url, 24, true);
         const auto retained = reopened.loadSubscriptions();
         require(retained.size() == 1 && retained[0].location == replacedUrl
-            && retained[0].payload == replaced[0].payload && retained[0].selected == 1,
+            && retained[0].payload == replaced[0].payload && retained[0].selected == 1
+            && retained[0].refresh == replaced[0].refresh,
             "shape mismatch retains saved location, snapshot and selection");
         writeResponse(QJsonArray{second, first});
         QLockFile lock(root.filePath("subscriptions.json.lock"));
         require(lock.tryLock(0), "lock source index during HTTPS edit");
-        editUrl(url, true);
+        editUrl(url, 24, true);
         lock.unlock();
         const auto afterWriteFailure = reopened.loadSubscriptions();
         require(afterWriteFailure.size() == 1 && afterWriteFailure[0].location == replacedUrl
-            && afterWriteFailure[0].payload == replaced[0].payload
+            && afterWriteFailure[0].payload == replaced[0].payload && afterWriteFailure[0].refresh == replaced[0].refresh
             && window.subscriptions_[0].location == replacedUrl && window.subscriptions_[0].payload == replaced[0].payload,
             "store failure retains saved and live location and payload");
 
@@ -1220,7 +1284,7 @@ struct ConnectionManagementTest {
         const auto cloned = reopened.loadSubscriptions();
         require(cloned.size() == 2 && cloned[0].location == replacedUrl && cloned[0].payload == replaced[0].payload
             && !cloned[1].remote && cloned[1].location.isEmpty() && !cloned[1].single
-            && cloned[1].payload == replaced[0].payload, "unchanged group clone keeps full saved payload locally");
+            && cloned[1].payload == replaced[0].payload && cloned[1].refresh == SubscriptionRefresh{}, "unchanged group clone keeps full saved payload locally");
         window.openSubscription(1);
         window.subscriptionList_->setCurrentRow(1);
         window.closeSubscription();
@@ -1240,8 +1304,8 @@ struct ConnectionManagementTest {
         QTimer::singleShot(0, &window, [&] {
             auto *edit = QApplication::activeModalWidget();
             auto *interval = edit->findChild<QComboBox *>("subscriptionRefreshInterval");
-            require(interval && !interval->isEnabled() && interval->count() == 4 && interval->currentIndex() == 0,
-                "HTTPS editor displays the unavailable schedule with Manual selected");
+            require(interval && interval->isEnabled() && interval->count() == 4 && interval->currentIndex() == 0,
+                "HTTPS editor displays Manual by default");
             auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
             auto *refresh = edit->findChild<QPushButton *>("refreshSubscriptionNow");
             require(refresh && refresh->isEnabled(), "saved object can refresh from its editor");
@@ -1252,13 +1316,30 @@ struct ConnectionManagementTest {
             edit->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
         });
         window.editSubscription(2);
-        require(reopened.loadSubscriptions().at(2).payload == updatedObject, "standalone refresh commits updated bytes");
+        const auto afterObjectRefresh = reopened.loadSubscriptions().at(2);
+        require(afterObjectRefresh.payload == updatedObject && afterObjectRefresh.refresh.lastSuccess.isValid(),
+            "standalone refresh commits updated bytes and the success timestamp");
+        auto withDelay = window.subscriptions_;
+        auto &schedule = withDelay[2].refresh;
+        schedule.setInterval(1, schedule.lastSuccess);
+        schedule.lastSuccess = schedule.lastSuccess.addDays(-1);
+        schedule.retryDelaySeconds = 60;
+        require(window.saveSubscriptions(withDelay) && reopened.loadSubscriptions().at(2).refresh == schedule,
+            "scheduled source retains its delay and timestamps across reload");
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(2);
+        const auto unchangedObject = reopened.loadSubscriptions().at(2);
+        require(unchangedObject.payload == updatedObject && unchangedObject.refresh.intervalHours == 1
+            && unchangedObject.refresh.lastSuccess > schedule.lastSuccess && unchangedObject.refresh.retryDelaySeconds == 0
+            && unchangedObject.refresh.nextDue == unchangedObject.refresh.lastSuccess.addSecs(3600),
+            "identical HTTPS response records success and clears delay");
         writeResponse(QJsonArray{first});
         respond(QMessageBox::Ok);
         window.refreshSubscription(2);
         const auto retainedObject = reopened.loadSubscriptions().at(2);
         require(retainedObject.single && retainedObject.selected == 0 && retainedObject.payload == updatedObject
-            && window.subscriptions_[2].payload == updatedObject, "array response preserves the saved object");
+            && retainedObject.refresh == unchangedObject.refresh && window.subscriptions_[2].payload == updatedObject,
+            "array response preserves the saved object and schedule");
     }
 
     static void profileEditorInlineFlag() {
