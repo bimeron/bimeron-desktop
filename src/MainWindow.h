@@ -56,6 +56,9 @@ protected:
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
+Q_SIGNALS:
+    void subscriptionUpdateAvailable();
+
 private:
     friend struct ConnectionManagementTest;
     friend struct StartupPreparationTest;
@@ -72,12 +75,15 @@ private:
     bool createXrayProfile(QWidget *parent, const Subscription *saved = nullptr, int editIndex = -1);
     void editSubscription(int index);
     void refreshSubscription(int index, QWidget *parent = nullptr);
-    using SubscriptionUpdateDone = std::function<void(const QString &error, bool changed, bool selectionLost)>;
-    void startSubscriptionUpdate(int index, const QString &location, QWidget *parent,
-                                 SubscriptionUpdateDone done, std::optional<int> intervalHours = std::nullopt);
+    enum class SubscriptionUpdateStart { Started, Joined, Deferred, Rejected };
+    using SubscriptionUpdateDone = std::function<void(const QString &error, bool changed, bool selectionLost,
+                                                     bool cancelled)>;
+    SubscriptionUpdateStart startSubscriptionUpdate(int index, const QString &location, QWidget *parent,
+        SubscriptionUpdateDone done, std::optional<int> intervalHours = std::nullopt);
     void renderSubscriptionRow(QListWidgetItem *item, const Subscription &source);
     void renderOpenSubscription();
-    void cancelSubscriptionUpdate();
+    void finishSubscriptionUpdate(const QString &error = {}, bool changed = false, bool selectionLost = false,
+                                  bool cancelled = true);
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();
@@ -294,6 +300,7 @@ private:
     int openSubscription_ = -1;
     int subscriptionReturnScroll_ = 0;
     bool subscriptionBusy_ = false;
+    bool subscriptionEditorOpen_ = false;
     QObject *subscriptionUpdate_ = nullptr;
     QListWidget *profileList_ = nullptr;
     QListWidget *subscriptionList_ = nullptr;

@@ -1358,8 +1358,9 @@ struct ConnectionManagementTest {
         window.validationExecutable_ = window.xrayCliExecutable_ = QCoreApplication::applicationFilePath();
         window.xrayCliSourceSyntax_ = true;
         bool backgroundFinished = false;
-        window.startSubscriptionUpdate(2, url, nullptr, [&](const QString &failure, bool changed, bool selectionLost) {
-            require(failure.isEmpty() && changed && !selectionLost, "background refresh succeeds");
+        window.startSubscriptionUpdate(2, url, nullptr, [&](const QString &failure, bool changed, bool selectionLost, bool cancelled) {
+            require(failure.isEmpty() && changed && !selectionLost && !cancelled && !window.subscriptionUpdate_,
+                "background refresh succeeds and releases its slot before notifying the caller");
             backgroundFinished = true;
         });
         require(window.subscriptionUpdate_ && !QApplication::activeModalWidget(), "background refresh is silent");
@@ -1381,6 +1382,96 @@ struct ConnectionManagementTest {
         progress->reject();
         require(!window.subscriptionUpdate_ && reopened.loadSubscriptions().at(2).entries.first() == first,
             "canceling refresh preserves the previous snapshot");
+
+        using Start = MainWindow::SubscriptionUpdateStart;
+        int available = 0;
+        QObject::connect(&window, &MainWindow::subscriptionUpdateAvailable, &window, [&] { ++available; });
+        bool cancelled = false;
+        const auto expectCancellation = [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+            require(failure.isEmpty() && !changed && !selectionLost && stopped && !window.subscriptionUpdate_,
+                "cancelled updates release the slot and do not report errors");
+            cancelled = true;
+        };
+        require(window.startSubscriptionUpdate(2, url, nullptr, expectCancellation) == Start::Started,
+            "background refresh reserves the slot");
+        const auto *job = window.subscriptionUpdate_;
+        require(window.startSubscriptionUpdate(2, url, nullptr, {}) == Start::Deferred
+            && window.startSubscriptionUpdate(0, window.subscriptions_[0].location, &window, {}) == Start::Deferred,
+            "duplicate background requests and unrelated manual requests are deferred");
+        bool manualCancelled = false;
+        require(window.startSubscriptionUpdate(2, url, &window,
+            [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+                expectCancellation(failure, changed, selectionLost, stopped);
+                manualCancelled = true;
+            }) == Start::Joined && window.subscriptionUpdate_ == job,
+            "manual refresh joins the existing request");
+        progress = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        require(progress, "joined refresh exposes progress");
+        progress->reject();
+        require(cancelled && manualCancelled && available == 1, "cancelling a joined refresh notifies both callers once");
+
+        cancelled = false;
+        require(window.startSubscriptionUpdate(2, url, nullptr, expectCancellation) == Start::Started,
+            "start a refresh before editing");
+        QTimer::singleShot(0, &window, [&] {
+            require(cancelled && window.startSubscriptionUpdate(2, url, nullptr, {}) == Start::Deferred,
+                "opening the source editor cancels its existing request and defers automatic dispatch");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        window.editSubscription(2);
+        require(available == 3 && !window.subscriptionEditorOpen_, "closing the editor signals availability");
+
+        require(ProfileStore::writeConfig(response, updatedObject), "write a valid response for stale requests");
+        const auto assertStale = [&](auto change) {
+            cancelled = false;
+            require(window.startSubscriptionUpdate(2, window.subscriptions_[2].location, nullptr, expectCancellation)
+                == Start::Started, "start a request before the source changes");
+            auto sources = window.subscriptions_;
+            change(sources);
+            require(window.saveSubscriptions(sources), "persist the source change before the pending reply");
+            require(waitFor([&] { return cancelled; }, 26000), "stale completion is discarded");
+            const auto persisted = reopened.loadSubscriptions();
+            require(persisted.size() == sources.size() && (sources.size() < 3
+                || (persisted[2].location == sources[2].location && persisted[2].refresh == sources[2].refresh
+                    && persisted[2].payload == sources[2].payload)),
+                "stale completion leaves the latest settings and snapshot intact");
+        };
+        assertStale([](auto &sources) { sources[2].refresh.setInterval(0, QDateTime::currentDateTimeUtc()); });
+        assertStale([&](auto &sources) { sources[2].location = replacedUrl; });
+        require(ProfileStore::writeConfig(response, "{}"), "write an invalid response for the removed source");
+        assertStale([](auto &sources) { sources.removeAt(2); });
+        window.rebuildSubscriptionRows();
+
+        writeResponse(QJsonArray{second, first});
+        window.openSubscription(0);
+        bool groupFinished = false;
+        require(window.startSubscriptionUpdate(0, replacedUrl, nullptr,
+            [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+                require(failure.isEmpty() && changed && !selectionLost && !stopped, "open group refresh succeeds");
+                groupFinished = true;
+            }) == Start::Started, "start a background update while the group is open");
+        window.subscriptionList_->setCurrentRow(0);
+        const auto groupFocus = QApplication::focusWidget();
+        require(waitFor([&] { return groupFinished; }, 26000)
+            && window.openSubscription_ == 0 && window.subscriptionList_->isVisible()
+            && window.subscriptionList_->currentRow() == 1 && QApplication::focusWidget() == groupFocus
+            && reopened.loadSubscriptions()[0].selected == 1,
+            "refresh matches the latest selection and keeps the open group and focus");
+
+        writeResponse(QJsonArray{first, second});
+        require(window.startSubscriptionUpdate(0, replacedUrl, nullptr,
+            [](const QString &, bool, bool, bool) { require(false, "shutdown suppresses refresh callbacks"); })
+            == Start::Started && waitFor([&] {
+                const auto *running = window.subscriptionUpdate_;
+                const auto *process = running ? running->findChild<QProcess *>() : nullptr;
+                return process && process->state() == QProcess::Running;
+            }, 26000), "start Core validation before shutdown");
+        const int beforeShutdown = available;
+        window.quitRequested_ = true;
+        window.finishSubscriptionUpdate();
+        require(!window.subscriptionUpdate_ && available == beforeShutdown
+            && reopened.loadSubscriptions()[0].entries == QJsonArray{second, first},
+            "shutdown cancels validation without scheduling work or replacing the snapshot");
     }
 
     static void profileEditorInlineFlag() {
