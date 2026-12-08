@@ -186,11 +186,9 @@ struct ConnectionManagementTest {
             clickReset("Disconnect VPN and reset the adapter?", "Disconnect and reset");
         });
         button->click();
-        const auto [stalePeer, staleId] = receive("reset_wintun_adapter", "original");
-        respond(stalePeer, staleId, {{"error", "wintun_adapter_changed"}});
-        require(waitFor([&] { return !window.wintunResetPending_; }) && !button->isEnabled()
+        require(!server.hasPendingConnections() && !window.wintunResetPending_ && !button->isEnabled()
             && window.wintunResetFeedback_.contains("adapter changed") && window.wintunMode_ == "first_connect",
-            "stale reset reports the change and preserves the selected mode");
+            "a changed token during confirmation sends no reset and preserves the selected mode");
         snapshot("busy");
         require(window.wintunResetStatus_->text() == "The TUN adapter changed. Check its state before trying again.",
                 "the reset error replaces the state and stays visible after a refresh");
@@ -2450,6 +2448,7 @@ struct ConnectionManagementTest {
                                   {"status", status}};
                 if (command == "hello" && supported)
                     reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1},
+                        {"wintun_adapter_reset", 1},
                         {"windows_network_route_details_contract", routeDetailsSupported ? 1 : 0}};
                 if (command == "observe_windows_network") {
                     require(request.value("instance") == "emergency", "observation is instance-bound");
@@ -2613,6 +2612,52 @@ struct ConnectionManagementTest {
             && title->text() == MainWindow::tr("Protection is held by the current VPN session")
             && retry->isHidden(), "confirmed session hold remains subject to the retry gate");
         status = QJsonObject{{"State", "disconnected"}};
+        auto *resetTun = dialog->findChild<QPushButton *>("emergencyWintunReset");
+        require(resetTun && resetTun->isHidden(), "emergency reset requires an adapter observation");
+        QLocalServer resetServer;
+        require(resetServer.listen("emergency-reset-" + QUuid::createUuid().toString()), "private reset endpoint");
+        window.wintunResetClient_.setEndpoint(resetServer.serverName());
+        window.instance_ = "emergency";
+        window.helloReady_ = true;
+        window.capabilities_.insert("wintun_adapter_reset", 1);
+        const auto adapter = [&](const QString &state, const QString &token, const QString &instance = "emergency") {
+            window.finishWintunReset("get_wintun_adapter_status", {{"instance", instance},
+                {"wintun_adapter_state", state}, {"wintun_adapter_token", token}});
+        };
+        adapter("absent", {});
+        require(resetTun->isHidden(), "absent adapter has no emergency reset");
+        adapter("idle", "foreign-token", "other-core");
+        require(resetTun->isHidden(), "wrong Core instance cannot enable emergency reset");
+        adapter("idle", "idle-token");
+        require(resetTun->isVisible() && resetTun->isEnabled(), "verified idle adapter enables emergency reset");
+        window.wintunAdapterReadAt_ = -1;
+        window.renderWintunReset();
+        require(resetTun->isHidden(), "expired observation cannot enable emergency reset");
+        adapter("active", "active-token");
+        QTimer::singleShot(0, dialog, [&] {
+            auto *prompt = dialog->findChild<QMessageBox *>("confirmWintunReset");
+            require(prompt && prompt->parentWidget() == dialog && !window.wintunResetButton_->isEnabled()
+                && !resetTun->isEnabled(), "active confirmation is modal to the emergency window and gates both actions");
+            window.requestWintunReset(&window);
+            require(!resetServer.hasPendingConnections(), "another entry point cannot request reset during confirmation");
+            for (auto *action : prompt->buttons())
+                if (action->text() == MainWindow::tr("Disconnect and reset")) { action->click(); return; }
+            require(false, "active VPN warning offers Disconnect and reset");
+        });
+        resetTun->click();
+        require(waitFor([&] { return resetServer.hasPendingConnections(); }), "emergency reset reaches the shared IPC client");
+        auto *resetPeer = resetServer.nextPendingConnection();
+        require(waitFor([&] { return resetPeer->canReadLine(); }), "emergency reset request is readable");
+        const auto resetRequest = QJsonDocument::fromJson(resetPeer->readLine()).object();
+        require(resetRequest.value("command") == "reset_wintun_adapter"
+            && resetRequest.value("wintun_adapter_token") == "active-token", "emergency sends the verified adapter token");
+        window.requestWintunReset(&window);
+        require(!resetServer.hasPendingConnections() && !resetTun->isEnabled(), "pending IPC blocks repeats from either entry point");
+        window.wintunResetClient_.cancel();
+        window.finishWintunReset("reset_wintun_adapter", {{"instance", "emergency"}});
+        window.capabilities_.remove("wintun_adapter_reset");
+        window.helloReady_ = false;
+        require(waitFor([&] { return again->isEnabled(); }) && resetTun->isHidden(), "reset completion refreshes and requires new evidence");
         window.sessionActive_ = true; // The last IPC status may predate the SCM stop.
         window.setProperty("emergencyFixtureStopped", true);
         again->click();

@@ -60,6 +60,9 @@ protected:
 
 Q_SIGNALS:
     void subscriptionUpdateAvailable();
+#ifdef Q_OS_WIN
+    void wintunResetChanged();
+#endif
 
 private:
     friend struct ConnectionManagementTest;
@@ -69,9 +72,10 @@ private:
 #ifdef Q_OS_WIN
     void renderWintunMode();
     bool wintunResetSupported() const;
+    bool wintunResetFresh() const;
     void renderWintunReset();
     void pollWintunReset(qint64 now);
-    void requestWintunReset();
+    void requestWintunReset(QWidget *parent);
     void finishWintunReset(const QString &command, const QJsonObject &response);
 #endif
     QWidget *logPage();
@@ -369,6 +373,7 @@ private:
     QPushButton *wintunResetButton_ = nullptr;
     QString wintunAdapterState_;
     QString wintunAdapterToken_;
+    qint64 wintunAdapterReadAt_ = -1;
     QString wintunResetFeedback_;
     qint64 nextWintunResetRead_ = 0;
     bool wintunResetPending_ = false;

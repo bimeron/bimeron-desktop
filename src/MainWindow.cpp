@@ -1484,7 +1484,7 @@ QWidget *MainWindow::settingsPage() {
     resetRow->addWidget(wintunResetStatus_, 1);
     resetRow->addWidget(wintunResetButton_);
     service->addLayout(resetRow);
-    connect(wintunResetButton_, &QPushButton::clicked, this, &MainWindow::requestWintunReset);
+    connect(wintunResetButton_, &QPushButton::clicked, this, [this] { requestWintunReset(this); });
     renderWintunReset();
 #endif
     layout->addWidget(serviceCard);
@@ -4196,10 +4196,15 @@ bool MainWindow::wintunResetSupported() const {
         && capabilities_.value("wintun_adapter_reset") == QJsonValue(1);
 }
 
+bool MainWindow::wintunResetFresh() const {
+    return wintunResetSupported() && !instance_.isEmpty() && !wintunAdapterToken_.isEmpty()
+        && (wintunAdapterState_ == "idle" || wintunAdapterState_ == "active")
+        && wintunAdapterReadAt_ >= 0 && pollClock_.elapsed() - wintunAdapterReadAt_ < 5000;
+}
+
 void MainWindow::renderWintunReset() {
     const bool supported = wintunResetSupported();
-    wintunResetButton_->setEnabled(supported && !wintunResetPending_ && !wintunResetConfirming_
-        && !wintunAdapterToken_.isEmpty());
+    wintunResetButton_->setEnabled(wintunResetFresh() && !wintunResetPending_ && !wintunResetConfirming_);
     const QString status = wintunResetPending_ ? tr("Resetting TUN adapter…")
         : !wintunResetFeedback_.isEmpty() ? wintunResetFeedback_
         : !supported ? tr("TUN adapter reset is unavailable.")
@@ -4212,39 +4217,49 @@ void MainWindow::renderWintunReset() {
     wintunResetStatus_->setText(status);
     wintunResetStatus_->setToolTip(status);
     wintunResetStatus_->setAccessibleName(status);
+    emit wintunResetChanged();
 }
 
 void MainWindow::pollWintunReset(qint64 now) {
+    if (!wintunAdapterToken_.isEmpty() && !wintunResetFresh()) {
+        wintunAdapterToken_.clear();
+        wintunAdapterState_.clear();
+        renderWintunReset();
+    }
     if (!wintunResetSupported() || wintunResetClient_.busy() || now < nextWintunResetRead_) return;
     nextWintunResetRead_ = now + 2000;
     wintunResetClient_.request("get_wintun_adapter_status");
 }
 
-void MainWindow::requestWintunReset() {
-    if (!wintunResetSupported() || !wintunResetButton_->isEnabled()) return;
+void MainWindow::requestWintunReset(QWidget *parent) {
+    if (!wintunResetFresh() || wintunResetPending_ || wintunResetConfirming_) return;
     const QString token = wintunAdapterToken_;
     const QString instance = instance_;
+    const auto generation = connectionGeneration_;
     const bool active = wintunAdapterState_ == "active";
     wintunResetConfirming_ = true;
     renderWintunReset();
-    QMessageBox prompt(QMessageBox::Warning,
+    QPointer<QMessageBox> prompt = new QMessageBox(QMessageBox::Warning,
         active ? tr("Disconnect VPN and reset the adapter?") : tr("Reset TUN adapter?"),
-        tr("Bimeron will create a new adapter on the next connection."), QMessageBox::Cancel, this);
-    prompt.setObjectName("confirmWintunReset");
-    auto *cancel = prompt.button(QMessageBox::Cancel);
-    auto *reset = prompt.addButton(active ? tr("Disconnect and reset") : tr("Reset"), QMessageBox::DestructiveRole);
+        tr("Bimeron will create a new adapter on the next connection."), QMessageBox::Cancel, parent);
+    prompt->setObjectName("confirmWintunReset");
+    auto *cancel = prompt->button(QMessageBox::Cancel);
+    auto *reset = prompt->addButton(active ? tr("Disconnect and reset") : tr("Reset"), QMessageBox::DestructiveRole);
     reset->setAutoDefault(false);
-    prompt.setDefaultButton(QMessageBox::Cancel);
-    prompt.setEscapeButton(cancel);
+    prompt->setDefaultButton(QMessageBox::Cancel);
+    prompt->setEscapeButton(cancel);
     cancel->setFocus();
-    prompt.exec();
+    prompt->exec();
+    const bool confirmed = prompt && prompt->clickedButton() == reset;
+    delete prompt.data();
     wintunResetConfirming_ = false;
     nextWintunResetRead_ = 0;
-    if (prompt.clickedButton() != reset) {
+    if (!confirmed) {
         renderWintunReset();
         return;
     }
-    if (!wintunResetSupported() || instance_ != instance) {
+    if (!wintunResetFresh() || instance_ != instance || generation != connectionGeneration_
+        || token != wintunAdapterToken_) {
         finishWintunReset("reset_wintun_adapter", {{"error", "wintun_adapter_changed"}});
         return;
     }
@@ -4260,6 +4275,7 @@ void MainWindow::finishWintunReset(const QString &command, const QJsonObject &re
     const bool sameService = wintunResetSupported() && response.value("instance") == QJsonValue(instance_);
     wintunAdapterState_.clear();
     wintunAdapterToken_.clear();
+    wintunAdapterReadAt_ = -1;
     if (command == "reset_wintun_adapter") {
         wintunResetPending_ = false;
         if (sameService && error.isEmpty()) {
@@ -4273,8 +4289,10 @@ void MainWindow::finishWintunReset(const QString &command, const QJsonObject &re
         nextWintunResetRead_ = 0;
     } else if (command == "get_wintun_adapter_status" && sameService && error.isEmpty()) {
         wintunAdapterState_ = response.value("wintun_adapter_state").toString();
-        if (wintunAdapterState_ == "idle" || wintunAdapterState_ == "active")
+        if (wintunAdapterState_ == "idle" || wintunAdapterState_ == "active") {
             wintunAdapterToken_ = response.value("wintun_adapter_token").toString();
+            wintunAdapterReadAt_ = pollClock_.elapsed();
+        }
     }
     renderWintunReset();
 }
@@ -4325,9 +4343,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     wintunMode_.clear();
     nextWintunModeRead_ = -1;
     renderWintunMode();
-    wintunResetClient_.cancel();
-    if (wintunResetPending_) wintunResetFeedback_ = tr("Could not confirm the TUN adapter reset.");
-    wintunResetPending_ = false;
+    if (!wintunResetPending_) wintunResetClient_.cancel();
     wintunAdapterState_.clear();
     wintunAdapterToken_.clear();
     nextWintunResetRead_ = 0;
@@ -7725,12 +7741,16 @@ void MainWindow::recoverNetwork() {
     auto *retry = new QPushButton(tr("Retry connection"));
     retry->setObjectName("connectButton");
     retry->setProperty("mode", "connect");
+    auto *resetTun = new QPushButton(tr("Reset TUN adapter…"));
+    resetTun->setObjectName("emergencyWintunReset");
+    resetTun->hide();
     auto *close = new QPushButton(tr("Close"));
-    auto *left = new QHBoxLayout;
+    auto *left = new QBoxLayout(QBoxLayout::LeftToRight);
     left->addWidget(again);
     left->addWidget(serviceDiagnostics);
     left->addWidget(startService);
     left->addWidget(retry);
+    left->addWidget(resetTun);
     left->addStretch();
     footer->addLayout(left);
     footer->addStretch();
@@ -7827,9 +7847,11 @@ void MainWindow::recoverNetwork() {
             }
             field->setFixedHeight(height);
         }
-        const int actionWidth = qMax(serviceDiagnostics->sizeHint().width(), qMax(startService->sizeHint().width(), retry->sizeHint().width()));
-        const bool wrap = width < again->sizeHint().width() + actionWidth + close->sizeHint().width()
-            + left->spacing() + 2 * footer->spacing();
+        int leftWidth = again->sizeHint().width();
+        for (auto *action : {serviceDiagnostics, startService, retry, resetTun})
+            if (!action->isHidden()) leftWidth += left->spacing() + action->sizeHint().width();
+        left->setDirection(width < leftWidth ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        const bool wrap = width < leftWidth + close->sizeHint().width() + 2 * footer->spacing();
         footer->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     };
     const auto preferredHeight = [=] {
@@ -7883,6 +7905,16 @@ void MainWindow::recoverNetwork() {
             && !sessionId_.isEmpty() && session.value("id") == QJsonValue(sessionId_)
             && session.value("active") == QJsonValue(true) && snapshot->instance == instance_
             && view.retryNow;
+    };
+    const auto renderResetTun = [=, this] {
+        const bool current = again->isEnabled() && snapshot->connectionGeneration == connectionGeneration_
+            && snapshot->instance == instance_ && !snapshot->status.isEmpty()
+            && snapshot->capabilities.value("wintun_adapter_reset") == QJsonValue(1);
+        const bool available = current && wintunResetFresh();
+        resetTun->setVisible(available || wintunResetPending_ || wintunResetConfirming_);
+        resetTun->setEnabled(available && !wintunResetPending_ && !wintunResetConfirming_);
+        resetTun->setToolTip(wintunResetStatus_->toolTip());
+        dialog->reflow();
     };
     const auto startAllowed = [this, snapshot, reader] {
         return snapshot->serviceState == SERVICE_STOPPED && !manualServiceStartPending_ && !reader->busy() && !controlBlocked()
@@ -8013,6 +8045,7 @@ void MainWindow::recoverNetwork() {
         }
         again->setEnabled(!checking);
         retry->setVisible(retryAvailable);
+        renderResetTun();
     };
     const auto invalid = tr("Could not determine network state");
     auto *retryDeadline = new QTimer(dialog);
@@ -8031,6 +8064,16 @@ void MainWindow::recoverNetwork() {
         render({}, true);
         reader->request("hello");
     };
+    connect(resetTun, &QPushButton::clicked, dialog, [=, this] {
+        renderResetTun();
+        if (resetTun->isEnabled()) requestWintunReset(dialog);
+    });
+    connect(this, &MainWindow::wintunResetChanged, dialog,
+        [=, this, pending = wintunResetPending_]() mutable {
+            const bool finished = std::exchange(pending, wintunResetPending_) && !wintunResetPending_;
+            renderResetTun();
+            if (finished && !reader->busy() && !snapshot->retrying) read();
+        });
     const auto finishStart = [=, this](const QString &result) {
         *verifyStartUntil = 0;
         *startResult = result;
@@ -8222,7 +8265,8 @@ void MainWindow::recoverNetwork() {
     QWidget::setTabOrder(detailsToggle, again);
     QWidget::setTabOrder(again, startService);
     QWidget::setTabOrder(startService, retry);
-    QWidget::setTabOrder(retry, close);
+    QWidget::setTabOrder(retry, resetTun);
+    QWidget::setTabOrder(resetTun, close);
 #else
     if (QMessageBox::warning(this, tr("Emergency recovery"),
         tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Use this only after a cleanup failure. Continue?"),
