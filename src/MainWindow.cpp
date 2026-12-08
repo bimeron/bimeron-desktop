@@ -114,6 +114,9 @@
 #include <QUuid>
 #include <QVBoxLayout>
 #ifdef Q_OS_WIN
+#include <QButtonGroup>
+#include <QGroupBox>
+#include <QRadioButton>
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <sddl.h>
@@ -479,6 +482,27 @@ protected:
     }
 };
 
+#ifdef Q_OS_WIN
+class WintunResetStatusLabel final : public QLabel {
+public:
+    WintunResetStatusLabel() {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+
+    QSize sizeHint() const override { return {0, fontMetrics().height()}; }
+    QSize minimumSizeHint() const override { return sizeHint(); }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        const QRect area = contentsRect();
+        style()->drawItemText(&painter, area, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+            palette(), isEnabled(), fontMetrics().elidedText(text(), Qt::ElideRight, area.width()), QPalette::WindowText);
+    }
+};
+#endif
+
 class ProfileListOutline final : public QWidget {
 public:
     ProfileListOutline(QWidget *parent, QListWidget *list) : QWidget(parent), list_(list) {
@@ -796,6 +820,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
 
     connect(&core_, &CoreClient::replied, this, &MainWindow::handleReply);
     connect(&core_, &CoreClient::failed, this, &MainWindow::connectionFailure);
+#ifdef Q_OS_WIN
+    connect(&wintunResetClient_, &CoreClient::replied, this, &MainWindow::finishWintunReset);
+    connect(&wintunResetClient_, &CoreClient::failed, this,
+            [this](const QString &command) { finishWintunReset(command, {}); });
+#endif
     connect(&endpointPingClient_, &CoreClient::replied, this,
             [this](const QString &, const QJsonObject &response) { finishEndpointPing(response); });
     connect(&endpointPingClient_, &CoreClient::failed, this,
@@ -1403,6 +1432,61 @@ QWidget *MainWindow::settingsPage() {
     manage->setObjectName("openCoreManagement");
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
+#ifdef Q_OS_WIN
+    auto *wintunGroup = new QGroupBox(tr("TUN adapter creation"));
+    wintunGroup->setObjectName("settingsWintunMode");
+    auto *wintunLayout = new QVBoxLayout(wintunGroup);
+    wintunModeButtons_ = new QButtonGroup(wintunGroup);
+    const auto addMode = [&](const QString &mode, const QString &title, const QString &description) {
+        auto *button = new QRadioButton(title, wintunGroup);
+        button->setObjectName(mode);
+        button->setAccessibleDescription(description);
+        wintunModeButtons_->addButton(button);
+        wintunLayout->addWidget(button);
+
+        auto *hint = new QLabel(description, wintunGroup);
+        hint->setObjectName("sectionHint");
+        hint->setWordWrap(true);
+        hint->setIndent(button->style()->pixelMetric(QStyle::PM_ExclusiveIndicatorWidth, nullptr, button)
+            + button->style()->pixelMetric(QStyle::PM_RadioButtonLabelSpacing, nullptr, button));
+        wintunLayout->addWidget(hint);
+    };
+    addMode("precreate", tr("At service startup"),
+        tr("Creates the adapter when the service starts and reuses it when switching profiles."));
+    addMode("first_connect", tr("On first connection"),
+        tr("Creates the adapter on the first connection and reuses it when switching profiles."));
+    addMode("per_connect", tr("On every connection"),
+        tr("Creates the adapter for each connection and removes it on disconnect."));
+    wintunModeHint_ = new QLabel;
+    wintunModeHint_->setObjectName("sectionHint");
+    wintunModeHint_->setWordWrap(true);
+    wintunLayout->addWidget(wintunModeHint_);
+    service->addWidget(wintunGroup);
+    connect(wintunModeButtons_, &QButtonGroup::buttonClicked, this, [this](QAbstractButton *button) {
+        // Keep keyboard focus in the group while Core acknowledges the first choice.
+        if (!pendingWintunMode_.isEmpty()) {
+            renderWintunMode();
+            return;
+        }
+        const QString mode = button->objectName();
+        if (mode == wintunMode_) return;
+        pendingWintunMode_ = mode;
+        wintunModeSaveFailed_ = false;
+        renderWintunMode();
+        poll();
+    });
+    renderWintunMode();
+    wintunResetStatus_ = new WintunResetStatusLabel;
+    wintunResetStatus_->setObjectName("sectionHint");
+    wintunResetButton_ = new QPushButton(tr("Reset TUN adapter…"));
+    wintunResetButton_->setObjectName("settingsWintunReset");
+    auto *resetRow = new QHBoxLayout;
+    resetRow->addWidget(wintunResetStatus_, 1);
+    resetRow->addWidget(wintunResetButton_);
+    service->addLayout(resetRow);
+    connect(wintunResetButton_, &QPushButton::clicked, this, &MainWindow::requestWintunReset);
+    renderWintunReset();
+#endif
     layout->addWidget(serviceCard);
     coreManagement_ = new QDialog(this);
     coreManagement_->setWindowTitle(tr("Bimeron service"));
@@ -4081,6 +4165,121 @@ void MainWindow::resetMeasurements() {
     if (trayTrafficAction_) trayTrafficAction_->setText(trayTraffic_);
 }
 
+#ifdef Q_OS_WIN
+void MainWindow::renderWintunMode() {
+    const bool serviceReady = helloReady_ && !development_->local();
+    const bool legacy = serviceReady && !capabilities_.contains("wintun_adapter_modes");
+    const bool saving = !pendingWintunMode_.isEmpty();
+    const bool supported = serviceReady && capabilities_.value("wintun_adapter_modes") == QJsonValue(1);
+    const QString mode = legacy ? QStringLiteral("per_connect")
+        : !supported ? QString() : saving ? pendingWintunMode_ : wintunMode_;
+    if (mode.isEmpty() && wintunModeButtons_->checkedButton()) {
+        wintunModeButtons_->setExclusive(false);
+        wintunModeButtons_->checkedButton()->setChecked(false);
+        wintunModeButtons_->setExclusive(true);
+    }
+    for (auto *button : wintunModeButtons_->buttons()) {
+        const bool selected = button->objectName() == mode;
+        if (selected) button->setChecked(true);
+        button->setFocusPolicy(selected ? Qt::StrongFocus : Qt::ClickFocus);
+        button->setEnabled(supported && !wintunMode_.isEmpty());
+    }
+    wintunModeHint_->setText(wintunModeSaveFailed_ ? tr("Could not confirm that the VPN adapter mode was saved.")
+        : saving ? tr("Saving…")
+        : legacy ? tr("This version of Core uses this mode for all Wintun connections.")
+        : mode.isEmpty() ? tr("VPN adapter modes are unavailable.")
+        : tr("Applies to Wintun profiles on the next connection."));
+}
+
+bool MainWindow::wintunResetSupported() const {
+    return helloReady_ && !development_->local() && !nativeOwnerBlocked_
+        && capabilities_.value("wintun_adapter_reset") == QJsonValue(1);
+}
+
+void MainWindow::renderWintunReset() {
+    const bool supported = wintunResetSupported();
+    wintunResetButton_->setEnabled(supported && !wintunResetPending_ && !wintunResetConfirming_
+        && !wintunAdapterToken_.isEmpty());
+    const QString status = wintunResetPending_ ? tr("Resetting TUN adapter…")
+        : !wintunResetFeedback_.isEmpty() ? wintunResetFeedback_
+        : !supported ? tr("TUN adapter reset is unavailable.")
+        : wintunAdapterState_ == "absent" ? tr("TUN adapter absent")
+        : wintunAdapterState_ == "idle" ? tr("TUN adapter idle")
+        : wintunAdapterState_ == "active" ? tr("TUN adapter active")
+        : wintunAdapterState_ == "busy" ? tr("TUN adapter busy")
+        : wintunAdapterState_ == "refreshing" ? tr("Checking TUN adapter state…")
+        : tr("TUN adapter state unavailable");
+    wintunResetStatus_->setText(status);
+    wintunResetStatus_->setToolTip(status);
+    wintunResetStatus_->setAccessibleName(status);
+}
+
+void MainWindow::pollWintunReset(qint64 now) {
+    if (!wintunResetSupported() || wintunResetClient_.busy() || now < nextWintunResetRead_) return;
+    nextWintunResetRead_ = now + 2000;
+    wintunResetClient_.request("get_wintun_adapter_status");
+}
+
+void MainWindow::requestWintunReset() {
+    if (!wintunResetSupported() || !wintunResetButton_->isEnabled()) return;
+    const QString token = wintunAdapterToken_;
+    const QString instance = instance_;
+    const bool active = wintunAdapterState_ == "active";
+    wintunResetConfirming_ = true;
+    renderWintunReset();
+    QMessageBox prompt(QMessageBox::Warning,
+        active ? tr("Disconnect VPN and reset the adapter?") : tr("Reset TUN adapter?"),
+        tr("Bimeron will create a new adapter on the next connection."), QMessageBox::Cancel, this);
+    prompt.setObjectName("confirmWintunReset");
+    auto *cancel = prompt.button(QMessageBox::Cancel);
+    auto *reset = prompt.addButton(active ? tr("Disconnect and reset") : tr("Reset"), QMessageBox::DestructiveRole);
+    reset->setAutoDefault(false);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.setEscapeButton(cancel);
+    cancel->setFocus();
+    prompt.exec();
+    wintunResetConfirming_ = false;
+    nextWintunResetRead_ = 0;
+    if (prompt.clickedButton() != reset) {
+        renderWintunReset();
+        return;
+    }
+    if (!wintunResetSupported() || instance_ != instance) {
+        finishWintunReset("reset_wintun_adapter", {{"error", "wintun_adapter_changed"}});
+        return;
+    }
+    wintunResetClient_.cancel();
+    wintunResetFeedback_.clear();
+    wintunResetPending_ = true;
+    renderWintunReset();
+    wintunResetClient_.request("reset_wintun_adapter", {{"wintun_adapter_token", token}}, 120000);
+}
+
+void MainWindow::finishWintunReset(const QString &command, const QJsonObject &response) {
+    const QString error = response.value("error").toString();
+    const bool sameService = wintunResetSupported() && response.value("instance") == QJsonValue(instance_);
+    wintunAdapterState_.clear();
+    wintunAdapterToken_.clear();
+    if (command == "reset_wintun_adapter") {
+        wintunResetPending_ = false;
+        if (sameService && error.isEmpty()) {
+            wintunResetFeedback_.clear();
+            wintunAdapterState_ = "refreshing";
+        } else {
+            wintunResetFeedback_ = error == "wintun_adapter_changed" || (!response.isEmpty() && !sameService)
+                ? tr("The TUN adapter changed. Check its state before trying again.")
+                : tr("Could not confirm the TUN adapter reset.");
+        }
+        nextWintunResetRead_ = 0;
+    } else if (command == "get_wintun_adapter_status" && sameService && error.isEmpty()) {
+        wintunAdapterState_ = response.value("wintun_adapter_state").toString();
+        if (wintunAdapterState_ == "idle" || wintunAdapterState_ == "active")
+            wintunAdapterToken_ = response.value("wintun_adapter_token").toString();
+    }
+    renderWintunReset();
+}
+#endif
+
 void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     finishGeoDataReconnect(tr("GeoData reconnection interrupted while checking the Core connection"));
     connectionLabel_->setToolTip({});
@@ -4120,6 +4319,20 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     syncEndpointPing();
     statusNeeded_ = true;
     capabilities_ = {};
+#ifdef Q_OS_WIN
+    wintunModeSaveFailed_ |= !pendingWintunMode_.isEmpty();
+    pendingWintunMode_.clear();
+    wintunMode_.clear();
+    nextWintunModeRead_ = -1;
+    renderWintunMode();
+    wintunResetClient_.cancel();
+    if (wintunResetPending_) wintunResetFeedback_ = tr("Could not confirm the TUN adapter reset.");
+    wintunResetPending_ = false;
+    wintunAdapterState_.clear();
+    wintunAdapterToken_.clear();
+    nextWintunResetRead_ = 0;
+    renderWintunReset();
+#endif
     diagnostics_.advertise({});
     diagnosticSent_ = false;
     if (diagnosticCommand_ != "diagnostic_start") diagnosticCommand_.clear();
@@ -4478,7 +4691,7 @@ void MainWindow::poll() {
         refreshServiceStatus();
     }
     if (development_->busy() || development_->failed() || coreUpdateCommand_
-        || serviceCommandProcess_ || linuxServiceProcess_ || quitRequested_ || core_.busy()) return;
+        || serviceCommandProcess_ || linuxServiceProcess_ || quitRequested_) return;
     if (nativeOwnerBlocked_) return;
     if (availabilityIpcCheckQueued_) {
         availabilityIpcCheckQueued_ = false;
@@ -4487,6 +4700,10 @@ void MainWindow::poll() {
         return;
     }
     const qint64 now = pollClock_.elapsed();
+#ifdef Q_OS_WIN
+    pollWintunReset(now);
+#endif
+    if (core_.busy()) return;
     if (!helloReady_) {
         if (now >= retryAt_) core_.request("hello");
         return;
@@ -4514,6 +4731,17 @@ void MainWindow::poll() {
         core_.request("stop", guard, 120000);
         return;
     }
+#ifdef Q_OS_WIN
+    if (!pendingWintunMode_.isEmpty()) {
+        core_.request("set_wintun_adapter_mode", {{"wintun_adapter_mode", pendingWintunMode_}});
+        return;
+    }
+    if (nextWintunModeRead_ >= 0 && now >= nextWintunModeRead_) {
+        nextWintunModeRead_ = -1;
+        core_.request("get_wintun_adapter_mode");
+        return;
+    }
+#endif
     if (retryNowRequested_) {
         retryNowRequested_ = false;
 #ifdef Q_OS_WIN
@@ -4960,6 +5188,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         retryCount_ = 0;
         capabilities_ = response.value("capabilities").toObject();
 #ifdef Q_OS_WIN
+        nextWintunModeRead_ = !development_->local() && capabilities_.value("wintun_adapter_modes") == QJsonValue(1) ? 0 : -1;
+        renderWintunMode();
+        nextWintunResetRead_ = 0;
+        renderWintunReset();
         msiCoordinator_ = MsiCoordinatorLaunch::descriptor(response);
         const auto launchArgs = QCoreApplication::arguments();
         const int rejoin = launchArgs.indexOf("--msi-origin-rejoin");
@@ -5009,6 +5241,25 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     }
     handleStatus(status);
     handleDiagnosticGeneration(command, status, response);
+#ifdef Q_OS_WIN
+    if (command == "get_wintun_adapter_mode" || command == "set_wintun_adapter_mode") {
+        const bool saving = command == "set_wintun_adapter_mode";
+        const QString mode = response.value("wintun_adapter_mode").toString();
+        const auto buttons = wintunModeButtons_->buttons();
+        const bool valid = error.isEmpty() && std::any_of(buttons.cbegin(), buttons.cend(),
+            [&](const QAbstractButton *button) { return button->objectName() == mode; })
+            && (!saving || mode == pendingWintunMode_);
+        wintunMode_ = valid ? mode : QString();
+        if (saving) {
+            pendingWintunMode_.clear();
+            wintunModeSaveFailed_ = !valid;
+        }
+        nextWintunModeRead_ = valid ? -1 : saving ? 0 : pollClock_.elapsed() + 5000;
+        renderWintunMode();
+        QTimer::singleShot(0, this, &MainWindow::poll);
+        return;
+    }
+#endif
     if (command.startsWith("diagnostic_")) {
         diagnosticReply(command, response);
         return;

@@ -27,6 +27,7 @@ class QProgressBar;
 class QTabWidget;
 class QLabel;
 class QAction;
+class QButtonGroup;
 class QCheckBox;
 class QIcon;
 class QMenu;
@@ -65,6 +66,14 @@ private:
     friend struct StartupPreparationTest;
     QWidget *profilesPage();
     QWidget *settingsPage();
+#ifdef Q_OS_WIN
+    void renderWintunMode();
+    bool wintunResetSupported() const;
+    void renderWintunReset();
+    void pollWintunReset(qint64 now);
+    void requestWintunReset();
+    void finishWintunReset(const QString &command, const QJsonObject &response);
+#endif
     QWidget *logPage();
     QWidget *aboutPage();
     QWidget *developmentPage();
@@ -348,6 +357,23 @@ private:
     QLabel *sessionStatsLabel_ = nullptr;
     QLabel *coreVersionLabel_ = nullptr;
     QLabel *serviceStatusLabel_ = nullptr;
+#ifdef Q_OS_WIN
+    QButtonGroup *wintunModeButtons_ = nullptr;
+    QLabel *wintunModeHint_ = nullptr;
+    QString wintunMode_;
+    QString pendingWintunMode_;
+    qint64 nextWintunModeRead_ = -1;
+    bool wintunModeSaveFailed_ = false;
+    CoreClient wintunResetClient_;
+    QLabel *wintunResetStatus_ = nullptr;
+    QPushButton *wintunResetButton_ = nullptr;
+    QString wintunAdapterState_;
+    QString wintunAdapterToken_;
+    QString wintunResetFeedback_;
+    qint64 nextWintunResetRead_ = 0;
+    bool wintunResetPending_ = false;
+    bool wintunResetConfirming_ = false;
+#endif
     QLabel *coreUpdateLabel_ = nullptr;
     QPushButton *serviceInstallButton_ = nullptr;
     QPushButton *serviceStartButton_ = nullptr;

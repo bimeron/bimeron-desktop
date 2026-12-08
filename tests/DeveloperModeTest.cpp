@@ -635,6 +635,11 @@ int main(int argc, char **argv) {
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
 #ifdef Q_OS_WIN
+    if (app.arguments().contains("--wintun-reset-check")) {
+        require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
+        ConnectionManagementTest::wintunReset();
+        return 0;
+    }
     if (app.arguments().contains("--emergency-network-recovery-test")) {
         require(app.arguments().contains("--visual-check"), "emergency tests require isolated visual-check mode");
         ConnectionManagementTest::reconnectPolicyView();
@@ -866,6 +871,10 @@ int main(int argc, char **argv) {
     NativeIKEv2SessionTest::run();
     ConnectionManagementTest::profileGeometry(app, temporary.filePath("profile-geometry.png"));
     ConnectionManagementTest::endpointPingLayout();
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::wintunModeSelector();
+    ConnectionManagementTest::wintunReset();
+#endif
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
