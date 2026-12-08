@@ -215,6 +215,7 @@ private:
     bool repairNetworkRecovery_ = false;
     int repairEventCount_ = 0;
     using RecoveryAction = ConnectionRepair::Action;
+    bool availabilityIpcCheckPending_ = false;
     ConnectionRepair::Snapshot repairSnapshot_;
     std::function<void(ConnectionRepair::Snapshot &)> repairSnapshotTest_;
     ConnectionRepair::Diagnosis repairDiagnosis_{ConnectionRepair::Cause::Checking, RecoveryAction::None, ConnectionRepair::Phase::Diagnosing};

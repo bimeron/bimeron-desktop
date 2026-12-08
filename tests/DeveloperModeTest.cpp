@@ -642,6 +642,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--service-and-ping-test")) {
+        require(app.arguments().contains("--visual-check"), "service and ping tests require isolated visual-check mode");
+        ConnectionManagementTest::endpointPingLayout();
+        ConnectionManagementTest::serviceManagementFreshCheck();
+        return 0;
+    }
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
         ConnectionManagementTest::connectedProfileSelection();
@@ -858,6 +864,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
+    ConnectionManagementTest::serviceManagementFreshCheck();
     ConnectionManagementTest::serviceDialogPlacement();
     ConnectionManagementTest::geoDataManagerStates();
     ConnectionManagementTest::autoConnectSelector();

@@ -92,8 +92,14 @@ struct ConnectionManagementTest {
         QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{
             {"State", "connected"}, {"Attempt", 1}, {"Session", QJsonObject{
                 {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
+        window.show();
+        QApplication::processEvents();
+        require(window.endpointPingLabel_->isHidden() && window.endpointPingRefresh_->isHidden(),
+                "disconnected profile does not reserve a ping row");
         window.handleReply("hello", hello);
-        window.statusNeeded_ = false;
+        require(window.endpointPingLabel_->isHidden() && window.endpointPingRefresh_->isHidden(),
+                "hello alone does not confirm a connected profile");
+        window.handleReply("status", hello);
         window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
         window.show();
         QApplication::processEvents();
@@ -199,6 +205,10 @@ struct ConnectionManagementTest {
         QApplication::processEvents();
         require(refresh->isEnabled() && label->text() == QStringLiteral("Пинг · 17 мс"),
                 "late stale_binding from the retired connection preserves the new result");
+        hello["status"] = QJsonObject{{"State", "disconnected"}};
+        window.handleReply("status", hello);
+        require(label->isHidden() && refresh->isHidden() && label->text().isEmpty() && window.endpointPingResult_.isEmpty(),
+                "disconnect hides both ping widgets and discards the previous measurement");
         QCoreApplication::removeTranslator(&translator);
     }
 
@@ -4352,6 +4362,55 @@ struct ConnectionManagementTest {
 
     // Acceptance: the service dialog keeps its whole frame, including the
     // title bar, inside the available screen area after it is shown or resized.
+    static void serviceManagementFreshCheck() {
+        QLocalServer server;
+        require(server.listen("bimeron-service-fresh-" + QUuid::createUuid().toString()), "service freshness endpoint");
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        window.startupPreparationPending_ = false;
+        window.probeTestMode_ = "valid";
+        window.repairSnapshotTest_ = [](ConnectionRepair::Snapshot &snapshot) { snapshot.helperAvailable = false; };
+        window.updateCoreAvailability();
+        require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing, "stale diagnosis seeded");
+
+        const auto answer = [&](const QString &command, bool success) {
+            require(waitFor([&] { return server.hasPendingConnections(); }), "fresh service request connects");
+            auto *socket = server.nextPendingConnection();
+            require(waitFor([&] { return socket->canReadLine(); }), "fresh service request arrives");
+            const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+            require(request.value("command") == command, "fresh service request command");
+            QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "fresh-service"},
+                              {"status", QJsonObject{{"State", "disconnected"}}}};
+            if (!success) reply["error"] = "fixture_failure";
+            socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            socket->flush();
+        };
+        const auto checking = [&] {
+            return window.repairDiagnosis_.cause == ConnectionRepair::Cause::Checking
+                && window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled();
+        };
+        window.openCoreManagement();
+        require(checking(), "first frame hides stale repair action");
+        require(waitFor([&] { return !window.serviceStatusProcess_; }) && checking(),
+                "completed SCM probe still waits for fresh Core");
+        answer("hello", true);
+        require(waitFor([&] { return window.helloReady_; }) && checking(),
+                "hello still waits for status");
+        answer("status", true);
+        require(waitFor([&] { return window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready; })
+                && window.settingsRetry_->isHidden(), "fresh status clears the stale failure");
+
+        window.coreManagement_->reject();
+        window.openCoreManagement();
+        require(checking(), "reopening rechecks instead of reusing the previous result");
+        answer("status", false);
+        require(waitFor([&] { return window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing; })
+                && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled(),
+                "a fresh failure still exposes the repair action");
+        window.coreManagement_->reject();
+    }
+
     static void serviceDialogPlacement() {
         using WindowPlacement::fittedFramePosition;
         const QRect desk(0, 0, 1280, 800);

@@ -889,6 +889,8 @@ QWidget *MainWindow::profilesPage() {
     endpointPingRefresh_->setAccessibleName(tr("Refresh VPN endpoint ping"));
     renderEndpointPing(tr("Unavailable"), false, false);
     statusRow->addWidget(endpointPingRefresh_);
+    endpointPingLabel_->hide();
+    endpointPingRefresh_->hide();
     connect(endpointPingRefresh_, &QPushButton::clicked, this, &MainWindow::refreshEndpointPing);
     layout->addLayout(statusRow);
     connect(availabilityDetails_, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
@@ -3997,7 +3999,10 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
         validationProcess_ = nullptr;
     }
     core_.cancel();
-    if (!preserveServiceProbe) ++serviceProbeGeneration_;
+    if (!preserveServiceProbe) {
+        ++serviceProbeGeneration_;
+        availabilityIpcCheckPending_ = false;
+    }
     if (!preserveServiceProbe && serviceStatusProcess_) {
         discardProcess(serviceStatusProcess_, this);
         serviceStatusProcess_ = nullptr;
@@ -4052,6 +4057,7 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
     if (command == "stop") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to stop the VPN"));
     if (command == "start") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to start the VPN"));
     ipcObservedAt_ = QDateTime::currentMSecsSinceEpoch();
+    availabilityIpcCheckPending_ = false;
     availabilityFailure_ = reason;
     startupIpcChecked_ = true;
     invalidateConnection(true);
@@ -4493,10 +4499,11 @@ void MainWindow::renderEndpointPing(const QString &result, bool measuring, bool 
 }
 
 void MainWindow::syncEndpointPing() {
+    const bool connected = helloReady_ && !statusNeeded_ && state_ == "connected" && sessionActive_
+        && sessionMode_ == "vpn" && !nativeSession_ && !nativeOwnerBlocked_
+        && !instance_.isEmpty() && !sessionId_.isEmpty() && !activeProfileId_.isEmpty();
     QJsonObject binding;
-    if (endpointPingSupported_ && helloReady_ && !controlBlocked() && operation_.isEmpty()
-        && state_ == "connected" && sessionActive_ && sessionMode_ == "vpn" && !nativeSession_
-        && !instance_.isEmpty() && !sessionId_.isEmpty()) {
+    if (connected && endpointPingSupported_ && !controlBlocked() && operation_.isEmpty()) {
         binding = {{"instance", instance_}, {"session", sessionId_}, {"attempt", statsAttempt_},
                    {"profile_id", activeProfileId_}};
     }
@@ -4505,9 +4512,11 @@ void MainWindow::syncEndpointPing() {
         endpointPingResult_.clear();
         endpointPingBinding_ = binding;
     }
-    const bool ready = !binding.isEmpty() && !statusNeeded_;
-    const QString result = endpointPingResult_.isEmpty() ? tr("Unavailable") : endpointPingResult_;
-    renderEndpointPing(result, endpointPingClient_.busy(), ready);
+    endpointPingLabel_->setVisible(connected);
+    endpointPingRefresh_->setVisible(connected);
+    const QString result = !connected ? QString{} : endpointPingResult_.isEmpty() ? tr("Unavailable") : endpointPingResult_;
+    renderEndpointPing(result, endpointPingClient_.busy(), !binding.isEmpty());
+    if (!connected) endpointPingLabel_->clear();
 }
 
 void MainWindow::refreshEndpointPing() {
@@ -4804,7 +4813,9 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         return;
     }
     if (!instance_.isEmpty() && newInstance != instance_) {
+        const bool checkingAvailability = availabilityIpcCheckPending_;
         invalidateConnection();
+        availabilityIpcCheckPending_ = checkingAvailability;
         autoConnectAttempted_ = true;
         retryAt_ = 0;
         appendLog(tr("Core was restarted"));
@@ -4821,6 +4832,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     const QString error = response.value("error").toString();
     if (error == "unsupported_protocol") {
         connectionFailure(command, CoreClient::Failure::Incompatible, tr("The GUI and core protocol versions are incompatible"));
+        return;
+    }
+    if (availabilityIpcCheckPending_ && !error.isEmpty() && (command == "hello" || command == "status")) {
+        connectionFailure(command, CoreClient::Failure::InvalidResponse, tr("Incompatible response from core"));
         return;
     }
     const auto status = response.value("status").toObject();
@@ -4913,6 +4928,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         return;
     }
     if (command == "status") {
+        availabilityIpcCheckPending_ = false;
         statusNeeded_ = false;
         nextStatus_ = pollClock_.elapsed() + 2000;
     }
@@ -6700,6 +6716,13 @@ void MainWindow::beginAvailabilityVerification(bool preserveAutoConnect) {
 void MainWindow::retryCoreAvailability() {
     if (development_->busy() || serviceCommandProcess_ || linuxServiceProcess_
         || coreUpdateCommand_ || quitRequested_ || repairCommandPending_) return;
+    availabilityIpcCheckPending_ = !development_->failed() && !development_->interruptedRecovery()
+        && !nativeOwnerBlocked_;
+    if (availabilityIpcCheckPending_) {
+        autoConnectAttempted_ = true;
+        statusNeeded_ = true;
+        retryAt_ = 0;
+    }
     availabilityVerificationFailed_ = false;
     serviceTransitionSince_ = -1;
     if (serviceStartBlock_ != DevelopmentCore::StartBlock::None && !manualStartInspection_ && !development_->local()) {
@@ -6716,12 +6739,8 @@ void MainWindow::retryCoreAvailability() {
         else development_->inspectSystemStart(done);
     }
     refreshServiceStatus();
-    if (!development_->failed() && !development_->interruptedRecovery() && !core_.busy()) {
-        autoConnectAttempted_ = true;
-        retryAt_ = 0;
-        if (!helloReady_) core_.request("hello");
-        else { statusNeeded_ = true; core_.request("status"); }
-    }
+    if (availabilityIpcCheckPending_ && !core_.busy())
+        core_.request(helloReady_ ? "status" : "hello");
     updateCoreAvailability();
 }
 
@@ -6764,7 +6783,8 @@ void MainWindow::updateCoreAvailability() {
         && !development_->failed() && !development_->busy();
     if (ready) { serviceStartBlock_ = DevelopmentCore::StartBlock::None; repairStopFailed_ = false; }
     const bool busy = development_->busy() || serviceCommandProcess_ || linuxServiceProcess_
-        || coreUpdateCommand_ || coreUpdateAwaitingResult_ || quitRequested_ || startupPreparationPending_ || manualStartInspection_ || serviceStatusProcess_ || repairCommandPending_ || repairSession_;
+        || coreUpdateCommand_ || coreUpdateAwaitingResult_ || quitRequested_ || startupPreparationPending_ || manualStartInspection_ || serviceStatusProcess_ || repairCommandPending_ || repairSession_
+        || availabilityIpcCheckPending_;
     if (ready) availabilityVerificationFailed_ = false;
     if (availabilityVerificationDeadline_) {
         if (ready) availabilityVerificationDeadline_ = 0;
@@ -6782,7 +6802,7 @@ void MainWindow::updateCoreAvailability() {
     }
     repairSnapshot_ = {pollClock_.elapsed(), serviceProbeGeneration_, QFileInfo(coreExecutablePath()).isFile(),
         serviceObservation_, availabilityFailure_, serviceStartBlock_, ready,
-        bool(serviceStatusProcess_) || manualStartInspection_ || startupPreparationPending_,
+        bool(serviceStatusProcess_) || manualStartInspection_ || startupPreparationPending_ || availabilityIpcCheckPending_,
         bool(serviceCommandProcess_) || bool(linuxServiceProcess_) || development_->busy() || repairCommandPending_ || repairSession_,
         availabilityVerificationDeadline_ != 0,
         cleanupBlocked_ || (development_->interruptedRecovery() && development_->interruptedCleanupRequired()),
@@ -6919,8 +6939,9 @@ void MainWindow::updateCoreAvailability() {
     }
     if (settingsRetry_) {
         settingsRetry_->setText(action);
-        settingsRetry_->setVisible(!ready);
-        settingsRetry_->setEnabled(!busy);
+        const bool canRestore = repairDiagnosis_.action == ConnectionRepair::Action::Restore;
+        settingsRetry_->setVisible(canRestore);
+        settingsRetry_->setEnabled(canRestore && !busy);
     }
     if (availabilityDetails_) {
         availabilityDetails_->setVisible(!ready && !startupPreparationPending_);
