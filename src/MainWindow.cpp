@@ -439,6 +439,27 @@ protected:
     }
 };
 
+#ifdef Q_OS_WIN
+class WintunResetStatusLabel final : public QLabel {
+public:
+    WintunResetStatusLabel() {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+
+    QSize sizeHint() const override { return {0, fontMetrics().height()}; }
+    QSize minimumSizeHint() const override { return sizeHint(); }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        const QRect area = contentsRect();
+        style()->drawItemText(&painter, area, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+            palette(), isEnabled(), fontMetrics().elidedText(text(), Qt::ElideRight, area.width()), QPalette::WindowText);
+    }
+};
+#endif
+
 class ProfileListOutline final : public QWidget {
 public:
     ProfileListOutline(QWidget *parent, QListWidget *list) : QWidget(parent), list_(list) {
@@ -1403,9 +1424,8 @@ QWidget *MainWindow::settingsPage() {
         poll();
     });
     renderWintunMode();
-    wintunResetStatus_ = new QLabel;
+    wintunResetStatus_ = new WintunResetStatusLabel;
     wintunResetStatus_->setObjectName("sectionHint");
-    wintunResetStatus_->setWordWrap(true);
     wintunResetButton_ = new QPushButton(tr("Reset TUN adapter…"));
     wintunResetButton_->setObjectName("settingsWintunReset");
     auto *resetRow = new QHBoxLayout;
@@ -4073,15 +4093,18 @@ void MainWindow::renderWintunReset() {
     const bool supported = wintunResetSupported();
     wintunResetButton_->setEnabled(supported && !wintunResetPending_ && !wintunResetConfirming_
         && !wintunAdapterToken_.isEmpty());
-    QString status = wintunResetPending_ ? tr("Resetting TUN adapter…")
+    const QString status = wintunResetPending_ ? tr("Resetting TUN adapter…")
+        : !wintunResetFeedback_.isEmpty() ? wintunResetFeedback_
         : !supported ? tr("TUN adapter reset is unavailable.")
         : wintunAdapterState_ == "absent" ? tr("TUN adapter absent")
         : wintunAdapterState_ == "idle" ? tr("TUN adapter idle")
         : wintunAdapterState_ == "active" ? tr("TUN adapter active")
         : wintunAdapterState_ == "busy" ? tr("TUN adapter busy")
+        : wintunAdapterState_ == "refreshing" ? tr("Checking TUN adapter state…")
         : tr("TUN adapter state unavailable");
-    if (!wintunResetFeedback_.isEmpty()) status += '\n' + wintunResetFeedback_;
     wintunResetStatus_->setText(status);
+    wintunResetStatus_->setToolTip(status);
+    wintunResetStatus_->setAccessibleName(status);
 }
 
 void MainWindow::pollWintunReset(qint64 now) {
@@ -4094,25 +4117,25 @@ void MainWindow::requestWintunReset() {
     if (!wintunResetSupported() || !wintunResetButton_->isEnabled()) return;
     const QString token = wintunAdapterToken_;
     const QString instance = instance_;
-    if (wintunAdapterState_ == "active") {
-        wintunResetConfirming_ = true;
+    const bool active = wintunAdapterState_ == "active";
+    wintunResetConfirming_ = true;
+    renderWintunReset();
+    QMessageBox prompt(QMessageBox::Warning,
+        active ? tr("Disconnect VPN and reset the adapter?") : tr("Reset TUN adapter?"),
+        tr("Bimeron will create a new adapter on the next connection."), QMessageBox::Cancel, this);
+    prompt.setObjectName("confirmWintunReset");
+    auto *cancel = prompt.button(QMessageBox::Cancel);
+    auto *reset = prompt.addButton(active ? tr("Disconnect and reset") : tr("Reset"), QMessageBox::DestructiveRole);
+    reset->setAutoDefault(false);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.setEscapeButton(cancel);
+    cancel->setFocus();
+    prompt.exec();
+    wintunResetConfirming_ = false;
+    nextWintunResetRead_ = 0;
+    if (prompt.clickedButton() != reset) {
         renderWintunReset();
-        QMessageBox prompt(QMessageBox::Warning, tr("Disconnect VPN and reset the adapter?"),
-            tr("Bimeron will create a new adapter on the next connection."), QMessageBox::Cancel, this);
-        prompt.setObjectName("confirmWintunReset");
-        auto *cancel = prompt.button(QMessageBox::Cancel);
-        auto *reset = prompt.addButton(tr("Disconnect and reset"), QMessageBox::DestructiveRole);
-        reset->setAutoDefault(false);
-        prompt.setDefaultButton(QMessageBox::Cancel);
-        prompt.setEscapeButton(cancel);
-        cancel->setFocus();
-        prompt.exec();
-        wintunResetConfirming_ = false;
-        nextWintunResetRead_ = 0;
-        if (prompt.clickedButton() != reset) {
-            renderWintunReset();
-            return;
-        }
+        return;
     }
     if (!wintunResetSupported() || instance_ != instance) {
         finishWintunReset("reset_wintun_adapter", {{"error", "wintun_adapter_changed"}});
@@ -4128,17 +4151,20 @@ void MainWindow::requestWintunReset() {
 void MainWindow::finishWintunReset(const QString &command, const QJsonObject &response) {
     const QString error = response.value("error").toString();
     const bool sameService = wintunResetSupported() && response.value("instance") == QJsonValue(instance_);
-    if (command == "reset_wintun_adapter") {
-        wintunResetPending_ = false;
-        wintunResetFeedback_ = error == "wintun_adapter_changed" || (!response.isEmpty() && !sameService)
-            ? tr("The TUN adapter changed. Check its state before trying again.")
-            : sameService && error.isEmpty() ? tr("TUN adapter reset.")
-            : tr("Could not confirm the TUN adapter reset.");
-        nextWintunResetRead_ = 0;
-    }
     wintunAdapterState_.clear();
     wintunAdapterToken_.clear();
-    if (command == "get_wintun_adapter_status" && sameService && error.isEmpty()) {
+    if (command == "reset_wintun_adapter") {
+        wintunResetPending_ = false;
+        if (sameService && error.isEmpty()) {
+            wintunResetFeedback_.clear();
+            wintunAdapterState_ = "refreshing";
+        } else {
+            wintunResetFeedback_ = error == "wintun_adapter_changed" || (!response.isEmpty() && !sameService)
+                ? tr("The TUN adapter changed. Check its state before trying again.")
+                : tr("Could not confirm the TUN adapter reset.");
+        }
+        nextWintunResetRead_ = 0;
+    } else if (command == "get_wintun_adapter_status" && sameService && error.isEmpty()) {
         wintunAdapterState_ = response.value("wintun_adapter_state").toString();
         if (wintunAdapterState_ == "idle" || wintunAdapterState_ == "active")
             wintunAdapterToken_ = response.value("wintun_adapter_token").toString();

@@ -97,7 +97,6 @@ struct ConnectionManagementTest {
         const QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{{"State", "disconnected"}}}};
         window.handleReply("hello", hello);
         require(!button->isEnabled(), "older Core disables reset");
-        window.capabilities_.insert("wintun_adapter_reset", 1);
         window.wintunMode_ = "first_connect";
         const auto snapshot = [&](const QString &state, const QString &token = {}) {
             window.finishWintunReset("get_wintun_adapter_status", {{"instance", window.instance_},
@@ -120,48 +119,70 @@ struct ConnectionManagementTest {
             peer->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
             peer->flush();
         };
+        const auto cancelWithKeyboard = [&](const QString &title) {
+            for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Escape}) {
+                QTimer::singleShot(0, &window, [&] {
+                    auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
+                    require(prompt && prompt->windowTitle() == title
+                        && prompt->defaultButton() == prompt->button(QMessageBox::Cancel)
+                        && prompt->focusWidget() == prompt->defaultButton(), "Cancel is default and focused");
+                    QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+                    QApplication::sendEvent(prompt->focusWidget(), &press);
+                });
+                button->click();
+                require(!window.wintunResetPending_ && !server.hasPendingConnections(), "keyboard cancellation sends no reset");
+            }
+        };
+        const auto clickReset = [&](const QString &title, const QString &label) {
+            auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
+            require(prompt && prompt->windowTitle() == title, "reset has the expected confirmation");
+            for (auto *action : prompt->buttons()) {
+                if (prompt->buttonRole(action) != QMessageBox::DestructiveRole) continue;
+                require(action->text() == label, "confirmation has the expected destructive action");
+                action->click();
+                return;
+            }
+            require(false, "confirmation has a destructive action");
+        };
+
+        const auto [initialPeer, initialId] = receive("status");
+        respond(initialPeer, initialId, {});
+        require(waitFor([&] { return !window.statusNeeded_; }), "initial Core status is synchronized");
+        window.capabilities_.insert("wintun_adapter_reset", 1);
 
         for (const QString &state : {QString("absent"), QString("busy"), QString("idle")}) {
             snapshot(state);
             require(!button->isEnabled(), "reset needs an actionable state with a token");
         }
         snapshot("idle", "idle-token");
-        require(button->isEnabled(), "idle adapter can be reset");
+        require(button->isEnabled() && window.wintunResetStatus_->text() == "TUN adapter idle", "idle adapter can be reset");
+        cancelWithKeyboard("Reset TUN adapter?");
+        QTimer::singleShot(0, &window, [&] { clickReset("Reset TUN adapter?", "Reset"); });
         button->click();
         const auto [idlePeer, idleId] = receive("reset_wintun_adapter", "idle-token");
-        require(!button->isEnabled(), "pending reset prevents a second request");
+        require(!button->isEnabled() && window.wintunResetStatus_->text() == "Resetting TUN adapter…",
+                "pending reset prevents a second request and replaces the idle status");
+        window.statusNeeded_ = true;
         window.poll();
         const auto [statusPeer, statusId] = receive("status");
         respond(statusPeer, statusId, {});
         respond(idlePeer, idleId, {});
         require(waitFor([&] { return !window.wintunResetPending_; }), "idle reset completes");
+        require(!button->isEnabled() && window.wintunResetStatus_->text() == "Checking TUN adapter state…",
+                "successful reset waits for a fresh adapter state");
         window.pollWintunReset(window.pollClock_.elapsed());
         const auto [getPeer, getId] = receive("get_wintun_adapter_status");
-        respond(getPeer, getId, {{"wintun_adapter_state", "active"}, {"wintun_adapter_token", "original"}});
-        require(waitFor([&] { return button->isEnabled(); }), "refresh enables reset for an active adapter");
-
-        for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Escape}) {
-            QTimer::singleShot(0, &window, [&] {
-                auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
-                require(prompt && prompt->defaultButton() == prompt->button(QMessageBox::Cancel)
-                    && prompt->focusWidget() == prompt->defaultButton(), "Cancel is default and focused");
-                QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
-                QApplication::sendEvent(prompt->focusWidget(), &press);
-            });
-            button->click();
-            require(!window.wintunResetPending_ && !server.hasPendingConnections(), "keyboard cancellation sends no reset");
-        }
+        respond(getPeer, getId, {{"wintun_adapter_state", "absent"}});
+        require(waitFor([&] { return window.wintunAdapterState_ == "absent"; })
+            && window.wintunResetStatus_->text() == "TUN adapter absent", "success leaves only the current state");
+        snapshot("active", "original");
+        require(button->isEnabled() && window.wintunResetStatus_->text() == "TUN adapter active",
+                "refresh enables reset for an active adapter");
+        cancelWithKeyboard("Disconnect VPN and reset the adapter?");
 
         QTimer::singleShot(0, &window, [&] {
-            auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
-            require(prompt, "active reset confirmation");
             snapshot("active", "new-session");
-            for (auto *action : prompt->buttons()) {
-                if (prompt->buttonRole(action) != QMessageBox::DestructiveRole) continue;
-                action->click();
-                return;
-            }
-            require(false, "confirmation has a destructive action");
+            clickReset("Disconnect VPN and reset the adapter?", "Disconnect and reset");
         });
         button->click();
         const auto [stalePeer, staleId] = receive("reset_wintun_adapter", "original");
@@ -169,6 +190,54 @@ struct ConnectionManagementTest {
         require(waitFor([&] { return !window.wintunResetPending_; }) && !button->isEnabled()
             && window.wintunResetFeedback_.contains("adapter changed") && window.wintunMode_ == "first_connect",
             "stale reset reports the change and preserves the selected mode");
+        snapshot("busy");
+        require(window.wintunResetStatus_->text() == "The TUN adapter changed. Check its state before trying again.",
+                "the reset error replaces the state and stays visible after a refresh");
+
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json") && QApplication::installTranslator(&translator),
+                "load Russian reset dialog labels");
+        const QString narrowError = QStringLiteral("Тестовая ошибка: проверьте состояние TUN-адаптера перед повторной попыткой.");
+        window.wintunResetFeedback_ = narrowError;
+        window.renderWintunReset();
+        auto *line = window.wintunResetStatus_;
+        line->resize(80, line->sizeHint().height());
+        require(!line->wordWrap() && line->minimumSizeHint().width() == 0
+            && line->sizeHint().height() == line->fontMetrics().height()
+            && line->fontMetrics().horizontalAdvance(line->text()) > line->width()
+            && line->toolTip() == narrowError && line->accessibleName() == narrowError,
+            "narrow Russian status stays one line with full tooltip and accessible text");
+        const auto checkRussianLayout = [&](const QString &title, const QString &actionText) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
+                require(prompt && prompt->isVisible() && prompt->windowTitle() == title, "Russian reset title is visible");
+                const auto metrics = prompt->fontMetrics();
+                require(metrics.horizontalAdvance(title) + 4 * metrics.height() <= prompt->frameGeometry().width(),
+                        "Russian reset title leaves room for the window controls");
+                const QString body = QStringLiteral("При следующем подключении Bimeron создаст новый адаптер.");
+                auto *label = prompt->findChild<QLabel *>("qt_msgbox_label");
+                require(label && label->isVisible() && label->text() == body
+                    && label->height() >= (label->wordWrap() ? label->heightForWidth(label->width()) : label->sizeHint().height())
+                    && (label->wordWrap() || label->width() >= label->sizeHint().width()), "Russian confirmation body fits");
+                auto *cancel = prompt->button(QMessageBox::Cancel);
+                require(cancel->text() == QStringLiteral("Отмена") && prompt->defaultButton() == cancel
+                    && prompt->focusWidget() == cancel, "Russian Cancel is default and focused");
+                bool actionFound = false;
+                for (auto *action : prompt->buttons()) {
+                    require(action->isVisible() && action->width() >= action->sizeHint().width()
+                        && action->height() >= action->sizeHint().height(), "Russian confirmation buttons fit");
+                    actionFound |= prompt->buttonRole(action) == QMessageBox::DestructiveRole && action->text() == actionText;
+                }
+                require(prompt->buttons().size() == 2 && actionFound, "both Russian confirmation actions are visible");
+                cancel->click();
+            });
+            button->click();
+        };
+        snapshot("idle", "idle-token");
+        checkRussianLayout(QStringLiteral("Сбросить TUN-адаптер?"), QStringLiteral("Сбросить"));
+        snapshot("active", "new-session");
+        checkRussianLayout(QStringLiteral("Отключить VPN и сбросить адаптер?"), QStringLiteral("Отключить и сбросить"));
+        QApplication::removeTranslator(&translator);
         window.invalidateConnection();
         window.handleReply("hello", hello);
         require(!button->isEnabled(), "reconnect to an older Core clears the reset token");
