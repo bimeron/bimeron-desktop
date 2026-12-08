@@ -2123,10 +2123,11 @@ struct ConnectionManagementTest {
             return nullptr;
         };
         auto *again = button(MainWindow::tr("Check", "emergency-action"));
+        auto *start = button(MainWindow::tr("Start service"));
         auto *retry = button(MainWindow::tr("Retry connection"));
         auto *close = button(MainWindow::tr("Close"));
         auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
-        require(title && details && again && technical && retry && close && routes6, "emergency dialog controls");
+        require(title && details && again && start && technical && retry && close && routes6, "emergency dialog controls");
         auto *scroll = dialog->findChild<QScrollArea *>();
         require(technical->icon().isNull() && scroll && !scroll->widget()->autoFillBackground()
                 && !scroll->viewport()->autoFillBackground(), "emergency uses plain disclosure and transparent scrolling");
@@ -2206,6 +2207,19 @@ struct ConnectionManagementTest {
             require(routes6->text() == MainWindow::tr(fixture.route6), "emergency route details");
             require(dialog->size() == narrowExpanded && !details->isHidden(), "emergency refresh preserves size and details");
         }
+        stale = false;
+        window.setProperty("emergencyFixtureStopped", true);
+        again->click();
+        require(start->isHidden(), "service start is hidden during a check");
+        require(waitFor([&] { return start->isVisible(); }), "fresh stopped SCM exposes service start");
+        require(title->text() == MainWindow::tr("Bimeron Core is stopped") && dialog->size() == narrowExpanded,
+                "stopped service preserves emergency geometry");
+        start->click();
+        require(title->text() == MainWindow::tr("Service start canceled"), "canceled service start is explicit");
+        window.setProperty("emergencyFixtureStopped", false);
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && start->isHidden(),
+                "running SCM hides service start");
         again->click();
         QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QCoreApplication::sendEvent(dialog, &escape);

@@ -283,6 +283,7 @@ private:
     void recoverNetwork();
 #ifdef Q_OS_WIN
     QPointer<QDialog> emergencyRecovery_;
+    bool emergencyStartPending_ = false;
 #endif
     void applyStartupSetting(bool enabled);
     void editProfile(int row);

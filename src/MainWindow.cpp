@@ -61,6 +61,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QScreen>
+#include <vector>
 #include <QInputDialog>
 #include <QIcon>
 #include <QImage>
@@ -3879,6 +3880,9 @@ void MainWindow::showNativeSnapshot(const NativeIKEv2Session::Snapshot &snapshot
 }
 
 bool MainWindow::controlBlocked() const {
+#ifdef Q_OS_WIN
+    if (emergencyStartPending_) return true;
+#endif
     return nativeOwnerBlocked_ || startupPreparationPending_ || manualStartInspection_ || development_->busy() || development_->failed() || coreUpdateCommand_
         || coreUpdateAwaitingResult_ || serviceCommandProcess_ || linuxServiceProcess_ || repairSession_ || quitRequested_;
 }
@@ -7156,12 +7160,17 @@ void MainWindow::recoverNetwork() {
 
     auto *footer = new QBoxLayout(QBoxLayout::LeftToRight);
     auto *again = new QPushButton(tr("Check", "emergency-action"));
+    auto *startService = new QPushButton(tr("Start service"));
+    startService->setObjectName("connectButton");
+    startService->setProperty("mode", "connect");
+    startService->hide();
     auto *retry = new QPushButton(tr("Retry connection"));
     retry->setObjectName("connectButton");
     retry->setProperty("mode", "connect");
     auto *close = new QPushButton(tr("Close"));
     auto *left = new QHBoxLayout;
     left->addWidget(again);
+    left->addWidget(startService);
     left->addWidget(retry);
     left->addStretch();
     footer->addLayout(left);
@@ -7198,13 +7207,25 @@ void MainWindow::recoverNetwork() {
     const auto active = tr("VPN protection is active");
     const auto detected = tr("Bimeron filters detected");
     const auto noFilters = tr("No Bimeron filters detected");
+    const auto startTitle = tr("Starting Bimeron Core");
+    const auto startedTitle = tr("Bimeron Core is ready");
+    const auto startCanceled = tr("Service start canceled");
+    const auto startFailed = tr("Could not start Bimeron Core");
+    const auto startTimedOut = tr("Bimeron Core did not respond after starting");
+    const auto stoppedTitle = tr("Bimeron Core is stopped");
+    const auto stoppedText = tr("Start the installed service to check the network.");
+    const auto startTroubleshooting = tr("Check the Windows service status and event log.");
+    const auto startInProgress = tr("Windows has not finished starting the service.");
+    auto startResult = std::make_shared<QString>();
+    auto startDetail = std::make_shared<QString>();
+    auto verifyStartUntil = std::make_shared<qint64>(0);
     const QList<QPair<QLabel *, QStringList>> samples{
-        {title, {checkingTitle, retryingTitle, timeoutTitle, tr("Network state is incomplete"),
+        {title, {checkingTitle, retryingTitle, timeoutTitle, startTitle, startedTitle, startCanceled, startFailed, startTimedOut, stoppedTitle, tr("Network state is incomplete"),
                  tr("VPN lost its connection"), tr("Protection after an update is active"),
                  tr("A tunnel DNS rule was detected"), tr("Possible leftover VPN routes detected"), detected,
                  tr("No leftover Bimeron settings detected"), tr("Could not determine network state"),
                  tr("Bimeron Core service is not responding"), tr("VPN reconnected"), tr("VPN reconnection failed")}},
-        {summary, {waitingText, timeoutText, retryFailedText, incompleteText, retryText, updateText}},
+        {summary, {startInProgress, startTroubleshooting, stoppedText, waitingText, timeoutText, retryFailedText, incompleteText, retryText, updateText}},
         {vpn, QStringList{unknown, pending} + states.values()},
         {dns, QStringList{unknown, pending} + dnsStates.values()},
         {protection, {unknown, pending, holding, active, detected, noFilters}},
@@ -7241,7 +7262,7 @@ void MainWindow::recoverNetwork() {
             }
             field->setFixedHeight(height);
         }
-        const int actionWidth = retry->sizeHint().width();
+        const int actionWidth = qMax(startService->sizeHint().width(), retry->sizeHint().width());
         const bool wrap = width < again->sizeHint().width() + actionWidth + close->sizeHint().width()
             + left->spacing() + 2 * footer->spacing();
         footer->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
@@ -7297,6 +7318,43 @@ void MainWindow::recoverNetwork() {
             && session.value("active") == QJsonValue(true) && snapshot->instance == instance_
             && view.retryNow;
     };
+    const auto installedStoppedService = [this] {
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+        if (!qEnvironmentVariableIsEmpty("BIMERON_TEST_EMERGENCY_ENDPOINT"))
+            return property("emergencyFixtureStopped").toBool();
+#endif
+        auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!manager) return false;
+        auto service = OpenServiceW(manager, L"BimeronCore", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+        CloseServiceHandle(manager);
+        if (!service) return false;
+        SERVICE_STATUS_PROCESS status{};
+        DWORD bytes = 0;
+        const bool stopped = QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<BYTE *>(&status), sizeof(status), &bytes) && status.dwCurrentState == SERVICE_STOPPED;
+        if (stopped) QueryServiceConfigW(service, nullptr, 0, &bytes);
+        std::vector<BYTE> buffer(stopped ? bytes : 0);
+        auto *config = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buffer.data());
+        const bool eligible = !buffer.empty() && QueryServiceConfigW(service, config, bytes, &bytes)
+            && config->dwServiceType == SERVICE_WIN32_OWN_PROCESS && config->dwStartType != SERVICE_DISABLED
+            && QString::fromWCharArray(config->lpServiceStartName).compare("LocalSystem", Qt::CaseInsensitive) == 0;
+        CloseServiceHandle(service);
+        if (!eligible) return false;
+        int argc = 0;
+        auto argv = CommandLineToArgvW(config->lpBinaryPathName, &argc);
+        const QString image = argc == 4 ? QString::fromWCharArray(argv[0]) : QString{};
+        const bool expected = argc == 4 && QFileInfo(image).fileName().compare("bimeron.exe", Qt::CaseInsensitive) == 0
+            && QString::fromWCharArray(argv[1]) == "service" && QString::fromWCharArray(argv[2]) == "run"
+            && QString::fromWCharArray(argv[3]).startsWith("S-1-");
+        if (argv) LocalFree(argv);
+        return expected && TrustedCore::protectedExecutable(image);
+    };
+    const auto startAllowed = [this, snapshot, reader, installedStoppedService] {
+        return snapshot->serviceState == SERVICE_STOPPED && !reader->busy() && !controlBlocked()
+            && !development_->local() && !development_->interruptedRecovery() && !cleanupBlocked_
+            && !coreUpdatePrompting_ && !repairCommandPending_ && operation_.isEmpty()
+            && !sessionActive_ && !nativeSession_ && startReadyPath_.isEmpty() && !stopRequested_ && installedStoppedService();
+    };
     const auto render = [=, this](const QString &failure, bool checking) {
         const auto undetermined = checking ? pending : unknown;
         const auto state = snapshot->status.value("State").toString();
@@ -7345,9 +7403,21 @@ void MainWindow::recoverNetwork() {
         else if (localDns == "present") heading = tr("A tunnel DNS rule was detected");
         else if (effectiveDns == "other" && localDns == "absent" && routes4 == 0 && routes6 == 0
                  && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
+        const bool startAvailable = !checking && startAllowed();
+        if (emergencyStartPending_) {
+            heading = startTitle;
+            effect = waitingText;
+        } else if (!checking && !startResult->isEmpty()) {
+            heading = *startResult;
+            if (heading == startFailed || heading == startTimedOut) effect = startTroubleshooting;
+        } else if (startAvailable) {
+            heading = stoppedTitle;
+            effect = stoppedText;
+        }
+        startService->setVisible(startAvailable);
         title->setText(heading);
         summary->setText(effect);
-        summary->setToolTip({});
+        summary->setToolTip(*startDetail);
         vpn->setText(checking ? pending : states.value(state, unknown));
         dns->setText(checking ? pending : dnsStates.value(effectiveDns, unknown));
         protection->setText(checking ? pending : protectionStatus);
@@ -7358,7 +7428,7 @@ void MainWindow::recoverNetwork() {
         routes4Value->setText(routeText(routes4));
         routes6Value->setText(routeText(routes6));
         filtersValue->setText(checking ? pending : presence(filters));
-        again->setEnabled(!checking);
+        again->setEnabled(!checking && !emergencyStartPending_);
         retry->setVisible(retryAvailable);
     };
     const auto invalid = tr("Could not determine network state");
@@ -7370,11 +7440,27 @@ void MainWindow::recoverNetwork() {
         ControlServerIdentity::PipeObservation service;
         ControlServerIdentity::queryService(&service);
         snapshot->serviceState = service.serviceState;
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+        if (!qEnvironmentVariableIsEmpty("BIMERON_TEST_EMERGENCY_ENDPOINT"))
+            snapshot->serviceState = property("emergencyFixtureStopped").toBool() ? SERVICE_STOPPED : SERVICE_RUNNING;
+#endif
         snapshot->connectionGeneration = connectionGeneration_;
         render({}, true);
         reader->request("hello");
     };
-    connect(reader, &CoreClient::failed, dialog, [=](const QString &command, CoreClient::Failure reason, const QString &) {
+    const auto finishStart = [=, this](const QString &result) {
+        *verifyStartUntil = 0;
+        emergencyStartPending_ = false;
+        *startResult = result;
+    };
+    connect(reader, &CoreClient::failed, dialog, [=, this](const QString &command, CoreClient::Failure reason, const QString &) {
+        if (*verifyStartUntil) {
+            if (pollClock_.elapsed() < *verifyStartUntil && !development_->local()) {
+                QTimer::singleShot(350, dialog, read);
+                return;
+            }
+            finishStart(startTimedOut);
+        }
         const bool noResponse = reason == CoreClient::Failure::Transport || reason == CoreClient::Failure::Timeout
             || reason == CoreClient::Failure::ServiceNotRunning;
         render(reason == CoreClient::Failure::Timeout ? timeoutTitle : command == "observe_windows_network" ? QString{}
@@ -7382,11 +7468,12 @@ void MainWindow::recoverNetwork() {
     });
     connect(reader, &CoreClient::replied, dialog, [=, this](const QString &command, const QJsonObject &reply) {
         const auto instance = reply.value("instance").toString();
-        if (snapshot->connectionGeneration != connectionGeneration_ || development_->local()
+        if ((!*verifyStartUntil && snapshot->connectionGeneration != connectionGeneration_) || development_->local()
             || instance.isEmpty() || (command != "hello" && instance != snapshot->instance)) {
             snapshot->instance.clear();
             snapshot->status = {};
             snapshot->observation = {};
+            if (*verifyStartUntil) finishStart(startFailed);
             render(invalid, false);
             return;
         }
@@ -7401,10 +7488,12 @@ void MainWindow::recoverNetwork() {
             if (!reply.value("error").toString().isEmpty() ||
                 !QStringList{"disconnected", "connecting", "connected", "reconnecting", "stopping", "failed"}
                      .contains(status.value("State").toString())) {
+                if (*verifyStartUntil) finishStart(startFailed);
                 render(invalid, false);
                 return;
             }
             snapshot->status = status;
+            if (*verifyStartUntil) finishStart(startedTitle);
             if (snapshot->capabilities.value("windows_network_observation_contract") == QJsonValue(1)) {
                 reader->request("observe_windows_network", {{"instance", instance}});
                 return;
@@ -7420,7 +7509,7 @@ void MainWindow::recoverNetwork() {
         render({}, false);
     });
     connect(&core_, &CoreClient::replied, dialog, [=, this](const QString &command, const QJsonObject &reply) {
-        if (snapshot->instance.isEmpty()) return;
+        if (*verifyStartUntil || snapshot->instance.isEmpty()) return;
         const auto session = reply.value("status").toObject().value("Session").toObject();
         const auto latest = reply.value("status").toObject();
         if (latest.isEmpty() && reply.value("instance") == QJsonValue(snapshot->instance)) return;
@@ -7454,7 +7543,7 @@ void MainWindow::recoverNetwork() {
         }
     });
     connect(&core_, &CoreClient::failed, dialog, [=](const QString &, CoreClient::Failure, const QString &) {
-        if (snapshot->instance.isEmpty()) return;
+        if (*verifyStartUntil || snapshot->instance.isEmpty()) return;
         reader->cancel();
         snapshot->instance.clear();
         snapshot->status = {};
@@ -7462,8 +7551,84 @@ void MainWindow::recoverNetwork() {
         snapshot->retrying = false;
         render(invalid, false);
     });
+    connect(dialog, &QDialog::finished, this, [=, this] {
+        if (*verifyStartUntil) finishStart({});
+    });
+    connect(startService, &QPushButton::clicked, dialog, [=, this] {
+        if (!startAllowed()) { read(); return; }
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+        if (!qEnvironmentVariableIsEmpty("BIMERON_TEST_EMERGENCY_ENDPOINT")) {
+            finishStart(startCanceled);
+            render({}, false);
+            return;
+        }
+#endif
+        wchar_t systemDirectory[MAX_PATH];
+        const UINT length = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+        if (!length || length >= MAX_PATH) {
+            finishStart(startFailed);
+            render({}, false);
+            return;
+        }
+        const std::wstring directory(systemDirectory, length);
+        const std::wstring executable = directory + L"\\sc.exe";
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        launch.hwnd = reinterpret_cast<HWND>(dialog->winId());
+        launch.lpVerb = L"runas";
+        launch.lpFile = executable.c_str();
+        launch.lpParameters = L"start BimeronCore";
+        launch.lpDirectory = directory.c_str();
+        launch.nShow = SW_HIDE;
+        startDetail->clear();
+        emergencyStartPending_ = true;
+        autoConnectAttempted_ = true;
+        render({}, true);
+        if (!ShellExecuteExW(&launch) || !launch.hProcess) {
+            const auto error = GetLastError();
+            finishStart(error == ERROR_CANCELLED ? startCanceled : startFailed);
+            if (error != ERROR_CANCELLED) *startDetail = tr("Windows error %1").arg(error);
+            read();
+            return;
+        }
+        const QPointer<QDialog> visibleDialog(dialog);
+        auto process = std::shared_ptr<void>(launch.hProcess, [](void *handle) { CloseHandle(handle); });
+        auto *timer = new QTimer(this);
+        const auto deadline = pollClock_.elapsed() + 30000;
+        connect(timer, &QTimer::timeout, this, [=, this] {
+            const auto state = WaitForSingleObject(process.get(), 0);
+            if (state == WAIT_TIMEOUT) {
+                if (visibleDialog && visibleDialog->isVisible() && pollClock_.elapsed() >= deadline) {
+                    title->setText(startTimedOut);
+                    summary->setText(startInProgress);
+                }
+                return;
+            }
+            timer->stop();
+            timer->deleteLater();
+            if (!visibleDialog || !visibleDialog->isVisible()) {
+                emergencyStartPending_ = false;
+                return;
+            }
+            DWORD code = 0;
+            if (state != WAIT_OBJECT_0 || !GetExitCodeProcess(process.get(), &code) || code != 0) {
+                finishStart(startFailed);
+                *startDetail = tr("Windows service command exit code %1").arg(code);
+                read();
+                return;
+            }
+            *verifyStartUntil = pollClock_.elapsed() + 12000;
+            read();
+        });
+        timer->start(150);
+    });
     connect(dialog, &QDialog::finished, reader, [reader] { reader->cancel(); });
-    connect(again, &QPushButton::clicked, dialog, read);
+    connect(again, &QPushButton::clicked, dialog, [=] {
+        startResult->clear();
+        startDetail->clear();
+        read();
+    });
     connect(retryDeadline, &QTimer::timeout, dialog, [=] {
         if (snapshot->retrying) read();
     });
@@ -7483,7 +7648,8 @@ void MainWindow::recoverNetwork() {
     read();
     dialog->open();
     QWidget::setTabOrder(detailsToggle, again);
-    QWidget::setTabOrder(again, retry);
+    QWidget::setTabOrder(again, startService);
+    QWidget::setTabOrder(startService, retry);
     QWidget::setTabOrder(retry, close);
 #else
     if (QMessageBox::warning(this, tr("Emergency recovery"),
