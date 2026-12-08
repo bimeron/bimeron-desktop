@@ -1360,7 +1360,7 @@ QWidget *MainWindow::settingsPage() {
     wintunModeSelector_->setObjectName("settingsWintunMode");
     wintunModeSelector_->setAccessibleName(tr("VPN adapter"));
     wintunModeSelector_->setPlaceholderText(tr("Unavailable"));
-    wintunModeSelector_->addItem(tr("Pre-create"), "precreate");
+    wintunModeSelector_->addItem(tr("At service startup"), "precreate");
     wintunModeSelector_->addItem(tr("On first connection"), "first_connect");
     wintunModeSelector_->addItem(tr("On every connection"), "per_connect");
     wintunLabel->setBuddy(wintunModeSelector_);

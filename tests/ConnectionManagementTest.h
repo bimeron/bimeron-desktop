@@ -131,8 +131,12 @@ struct ConnectionManagementTest {
         window.statusNeeded_ = false;
         window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
         respond(getPeer, getId, {{"wintun_adapter_mode", "precreate"}});
-        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "precreate",
-                "compatible Core supplies the default mode");
+        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "precreate"
+            && selector->currentText() == "At service startup", "compatible Core supplies the default mode and label");
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json")
+            && translator.translate("MainWindow", "At service startup", nullptr, -1) == QStringLiteral("При запуске службы"),
+            "default Wintun mode has its Russian label");
 
         const auto [setPeer, setId] = select("first_connect");
         respond(setPeer, setId, {{"wintun_adapter_mode", "first_connect"}});

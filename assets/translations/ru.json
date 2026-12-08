@@ -1352,7 +1352,7 @@
   "Hide": "Скрыть",
   "Bimeron service": "Служба Bimeron",
   "VPN adapter": "Адаптер VPN",
-  "Pre-create": "Заранее",
+  "At service startup": "При запуске службы",
   "On first connection": "При первом подключении",
   "On every connection": "При каждом подключении",
   "Applies to Wintun profiles on the next connection.": "Применяется к профилям Wintun при следующем подключении.",

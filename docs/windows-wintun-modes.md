@@ -4,12 +4,12 @@ The **VPN adapter** setting applies to profiles that use Wintun on Windows.
 
 | Mode | When Core creates the adapter | What happens on disconnect |
 | --- | --- | --- |
-| Pre-create | When the service starts | Core keeps it until the service stops |
+| At service startup | When the service starts | Core keeps it until the service stops |
 | On first connection | When a connection first needs it | Core keeps it until the service stops |
 | On every connection | When each tunnel starts | Core releases it |
 
-An updated Core with no saved choice uses **Pre-create**, including after an
-upgrade. Core saves the choice, so it survives a service restart. A change
+An updated Core with no saved choice uses **At service startup**, including
+after an upgrade. Core saves the choice, so it survives a service restart. A change
 during an active tunnel applies to the next connection. An older Core shows
 its effective mode, **On every connection**, as read-only.
 
@@ -44,7 +44,7 @@ the final reviewed release pins.
 ## Windows acceptance checks
 
 1. Upgrade from a build without the setting. Check that a compatible Core
-   displays **Pre-create** and that an older Core shows its read-only mode.
+   displays **At service startup** and that an older Core shows its read-only mode.
    Stop the service and check that the selector indicates unavailability.
 2. Select each mode in turn. Restart Desktop and then Core to verify that the
    selected mode persists. Repeat with both English and Russian UI text and
