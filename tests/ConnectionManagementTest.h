@@ -191,7 +191,7 @@ struct ConnectionManagementTest {
         refresh->click();
         require(timer->remainingTime() >= 29750 && refresh->text() == QStringLiteral("42 мс"),
                 "manual refresh restarts the interval and retains the last result while pending");
-        checkResult("measured", 0, QStringLiteral("<0,01 мс"));
+        checkResult("measured", 0, QStringLiteral("0,01 мс"));
         if (!pingPreview.isEmpty()) {
             require(refresh->grab().save(pingPreview + ".png"), "capture the sub-millisecond ping button");
             refresh->setEnabled(false);
@@ -199,7 +199,7 @@ struct ConnectionManagementTest {
             refresh->setEnabled(true);
         }
         const std::pair<int, QString> roundingCases[] = {
-            {4, QStringLiteral("<0,01 мс")},
+            {4, QStringLiteral("0,01 мс")},
             {5, QStringLiteral("0,01 мс")},
             {502, QStringLiteral("0,5 мс")},
             {503, QStringLiteral("0,5 мс")},

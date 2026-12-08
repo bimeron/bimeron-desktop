@@ -47,7 +47,7 @@ separate verified control connection with a five-second IPC deadline. The
 or `unavailable` as its `outcome`. Only `measured` carries the nonnegative
 integer `elapsed_us`. Below 1000 microseconds, Desktop rounds to the nearest
 hundredth of a millisecond, uses the interface language's decimal separator,
-and omits trailing zeros. Values from 0 to 4 microseconds display as `<0.01 ms`,
+and omits trailing zeros. Values from 0 to 4 microseconds display as `0.01 ms`,
 and values from 995 to 999 microseconds display as `1 ms`. Starting at 1000
 microseconds, Desktop rounds to the nearest whole millisecond. Both rounding
 steps round halfway values up. Desktop drops results for retired connections.
