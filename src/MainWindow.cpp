@@ -108,6 +108,9 @@
 #include <QUuid>
 #include <QVBoxLayout>
 #ifdef Q_OS_WIN
+#include <QButtonGroup>
+#include <QGroupBox>
+#include <QRadioButton>
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <sddl.h>
@@ -1352,31 +1355,43 @@ QWidget *MainWindow::settingsPage() {
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
 #ifdef Q_OS_WIN
-    auto *wintunLabel = new QLabel(tr("VPN adapter"));
+    auto *wintunGroup = new QGroupBox(tr("VPN adapter creation"));
+    wintunGroup->setObjectName("settingsWintunMode");
+    auto *wintunLayout = new QVBoxLayout(wintunGroup);
+    wintunModeButtons_ = new QButtonGroup(wintunGroup);
+    const auto addMode = [&](const QString &mode, const QString &title, const QString &description) {
+        auto *button = new QRadioButton(title, wintunGroup);
+        button->setObjectName(mode);
+        button->setAccessibleDescription(description);
+        wintunModeButtons_->addButton(button);
+        wintunLayout->addWidget(button);
+
+        auto *hint = new QLabel(description, wintunGroup);
+        hint->setObjectName("sectionHint");
+        hint->setWordWrap(true);
+        hint->setIndent(button->style()->pixelMetric(QStyle::PM_ExclusiveIndicatorWidth, nullptr, button)
+            + button->style()->pixelMetric(QStyle::PM_RadioButtonLabelSpacing, nullptr, button));
+        wintunLayout->addWidget(hint);
+    };
+    addMode("precreate", tr("At service startup"),
+        tr("Creates the adapter when the service starts and reuses it when switching profiles."));
+    addMode("first_connect", tr("On first connection"),
+        tr("Creates the adapter on the first connection and reuses it when switching profiles."));
+    addMode("per_connect", tr("On every connection"),
+        tr("Creates the adapter for each connection and removes it on disconnect."));
     wintunModeHint_ = new QLabel;
     wintunModeHint_->setObjectName("sectionHint");
     wintunModeHint_->setWordWrap(true);
-    wintunModeSelector_ = new HiDpiComboBox;
-    wintunModeSelector_->setObjectName("settingsWintunMode");
-    wintunModeSelector_->setAccessibleName(tr("VPN adapter"));
-    wintunModeSelector_->setPlaceholderText(tr("Unavailable"));
-    wintunModeSelector_->addItem(tr("At service startup"), "precreate");
-    wintunModeSelector_->addItem(tr("On first connection"), "first_connect");
-    wintunModeSelector_->addItem(tr("On every connection"), "per_connect");
-    wintunLabel->setBuddy(wintunModeSelector_);
-    auto *wintunText = new QVBoxLayout;
-    wintunText->setSpacing(1);
-    wintunText->addWidget(wintunLabel);
-    wintunText->addWidget(wintunModeHint_);
-    auto *wintunRow = new QHBoxLayout;
-    wintunRow->setSpacing(16);
-    wintunRow->addLayout(wintunText, 1);
-    wintunRow->addWidget(wintunModeSelector_, 0, Qt::AlignVCenter);
-    service->addLayout(wintunRow);
-    connect(wintunModeSelector_, &QComboBox::activated, this, [this](int index) {
-        if (!wintunModeSelector_->isEnabled()) return;
-        const QString mode = wintunModeSelector_->itemData(index).toString();
-        if (mode.isEmpty() || mode == wintunMode_) return;
+    wintunLayout->addWidget(wintunModeHint_);
+    service->addWidget(wintunGroup);
+    connect(wintunModeButtons_, &QButtonGroup::buttonClicked, this, [this](QAbstractButton *button) {
+        // Keep keyboard focus in the group while Core acknowledges the first choice.
+        if (!pendingWintunMode_.isEmpty()) {
+            renderWintunMode();
+            return;
+        }
+        const QString mode = button->objectName();
+        if (mode == wintunMode_) return;
         pendingWintunMode_ = mode;
         wintunModeSaveFailed_ = false;
         renderWintunMode();
@@ -4015,11 +4030,21 @@ void MainWindow::renderWintunMode() {
     const bool supported = serviceReady && capabilities_.value("wintun_adapter_modes") == QJsonValue(1);
     const QString mode = legacy ? QStringLiteral("per_connect")
         : !supported ? QString() : saving ? pendingWintunMode_ : wintunMode_;
-    wintunModeSelector_->setCurrentIndex(wintunModeSelector_->findData(mode));
-    wintunModeSelector_->setEnabled(supported && !saving && !wintunMode_.isEmpty());
+    if (mode.isEmpty() && wintunModeButtons_->checkedButton()) {
+        wintunModeButtons_->setExclusive(false);
+        wintunModeButtons_->checkedButton()->setChecked(false);
+        wintunModeButtons_->setExclusive(true);
+    }
+    for (auto *button : wintunModeButtons_->buttons()) {
+        const bool selected = button->objectName() == mode;
+        if (selected) button->setChecked(true);
+        button->setFocusPolicy(selected ? Qt::StrongFocus : Qt::ClickFocus);
+        button->setEnabled(supported && !wintunMode_.isEmpty());
+    }
     wintunModeHint_->setText(wintunModeSaveFailed_ ? tr("Could not confirm that the VPN adapter mode was saved.")
         : saving ? tr("Saving…")
         : legacy ? tr("This version of Core uses this mode for all Wintun connections.")
+        : mode.isEmpty() ? tr("VPN adapter modes are unavailable.")
         : tr("Applies to Wintun profiles on the next connection."));
 }
 #endif
@@ -4943,7 +4968,9 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     if (command == "get_wintun_adapter_mode" || command == "set_wintun_adapter_mode") {
         const bool saving = command == "set_wintun_adapter_mode";
         const QString mode = response.value("wintun_adapter_mode").toString();
-        const bool valid = error.isEmpty() && wintunModeSelector_->findData(mode) >= 0
+        const auto buttons = wintunModeButtons_->buttons();
+        const bool valid = error.isEmpty() && std::any_of(buttons.cbegin(), buttons.cend(),
+            [&](const QAbstractButton *button) { return button->objectName() == mode; })
             && (!saving || mode == pendingWintunMode_);
         wintunMode_ = valid ? mode : QString();
         if (saving) {

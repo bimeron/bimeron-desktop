@@ -5,7 +5,10 @@
 
 #include <QListWidget>
 #include <QCheckBox>
+#include <QButtonGroup>
 #include <QComboBox>
+#include <QGroupBox>
+#include <QRadioButton>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QScrollArea>
@@ -88,15 +91,23 @@ struct ConnectionManagementTest {
         for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
         window.core_.setEndpoint(server.serverName());
         window.autoConnectAttempted_ = true;
-        auto *selector = window.findChild<QComboBox *>("settingsWintunMode");
-        require(selector && selector->count() == 3 && !selector->isEnabled() && selector->currentIndex() == -1,
+        auto *group = window.findChild<QGroupBox *>("settingsWintunMode");
+        require(group && group->title() == "VPN adapter creation", "Wintun modes have a named group");
+        auto *buttons = window.wintunModeButtons_;
+        auto *startup = group->findChild<QRadioButton *>("precreate");
+        auto *first = group->findChild<QRadioButton *>("first_connect");
+        auto *every = group->findChild<QRadioButton *>("per_connect");
+        require(buttons->exclusive() && buttons->buttons().size() == 3 && startup && first && every,
+                "Wintun radio modes are mutually exclusive");
+        const auto disabled = [&] { return !startup->isEnabled() && !first->isEnabled() && !every->isEnabled(); };
+        require(disabled() && !buttons->checkedButton(),
                 "unavailable Core leaves modes disabled and unselected");
 
         QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{
             {"State", "connected"}, {"Session", QJsonObject{
                 {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
         window.handleReply("hello", hello);
-        require(!selector->isEnabled() && selector->currentData() == "per_connect",
+        require(disabled() && every->isChecked(),
                 "legacy Core displays its effective lifetime");
 
         const auto receive = [&](const QString &command, const QString &mode = {}) {
@@ -116,43 +127,62 @@ struct ConnectionManagementTest {
             peer->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
             peer->flush();
         };
-        const auto select = [&](const QString &mode) {
-            const int index = selector->findData(mode);
-            selector->setCurrentIndex(index);
-            emit selector->activated(index);
-            require(!selector->isEnabled(), "pending Wintun save prevents a second edit");
-            return receive("set_wintun_adapter_mode", mode);
+        const auto key = [](QWidget *widget, Qt::Key code, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+            QKeyEvent press(QEvent::KeyPress, code, modifiers);
+            QKeyEvent release(QEvent::KeyRelease, code, modifiers);
+            QApplication::sendEvent(widget, &press);
+            QApplication::sendEvent(widget, &release);
         };
         hello.insert("capabilities", QJsonObject{{"wintun_adapter_modes", 1}});
         window.handleReply("hello", hello);
-        require(!selector->isEnabled() && selector->currentIndex() == -1, "compatible Core must supply its saved mode");
+        require(disabled() && !buttons->checkedButton(), "compatible Core must supply its saved mode");
         window.poll();
         const auto [getPeer, getId] = receive("get_wintun_adapter_mode");
         window.statusNeeded_ = false;
         window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
         respond(getPeer, getId, {{"wintun_adapter_mode", "precreate"}});
-        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "precreate"
-            && selector->currentText() == "At service startup", "compatible Core supplies the default mode and label");
+        require(waitFor([&] { return startup->isEnabled(); }) && startup->isChecked()
+            && startup->text() == "At service startup", "compatible Core supplies the default mode and label");
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json")
-            && translator.translate("MainWindow", "At service startup", nullptr, -1) == QStringLiteral("При запуске службы"),
-            "default Wintun mode has its Russian label");
+            && translator.translate("MainWindow", "At service startup", nullptr, -1) == QStringLiteral("При запуске службы")
+            && translator.translate("MainWindow", "VPN adapter creation", nullptr, -1) == QStringLiteral("Создание VPN-адаптера")
+            && !translator.translate("MainWindow", first->accessibleDescription().toUtf8().constData(), nullptr, -1).isEmpty(),
+            "Wintun group, mode and hints have Russian labels");
 
-        const auto [setPeer, setId] = select("first_connect");
+        window.pages_->setCurrentIndex(1);
+        window.show();
+        QApplication::setActiveWindow(&window);
+        startup->setFocus(Qt::TabFocusReason);
+        require(startup->hasFocus(), "selected Wintun radio can take focus");
+        key(startup, Qt::Key_Tab);
+        auto *next = window.focusWidget();
+        require(next && !group->isAncestorOf(next), "Tab leaves the Wintun radio group");
+        key(next, Qt::Key_Backtab, Qt::ShiftModifier);
+        require(window.focusWidget() == startup, "Shift+Tab returns to the selected Wintun radio");
+        key(startup, Qt::Key_Down);
+        require(window.focusWidget() == first && first->isChecked(), "arrow key focuses and selects the next mode");
+        const auto [setPeer, setId] = receive("set_wintun_adapter_mode", "first_connect");
+        every->click();
+        require(first->isChecked(), "pending save keeps the first choice");
         respond(setPeer, setId, {{"wintun_adapter_mode", "first_connect"}});
-        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "first_connect"
+        require(waitFor([&] { return window.pendingWintunMode_.isEmpty(); }) && first->isChecked()
             && window.state_ == "connected" && window.sessionId_ == "session", "save preserves active session");
 
-        const auto [rejectPeer, rejectId] = select("per_connect");
+        every->setFocus();
+        key(every, Qt::Key_Space);
+        require(every->isChecked(), "Space selects the focused mode");
+        const auto [rejectPeer, rejectId] = receive("set_wintun_adapter_mode", "per_connect");
         respond(rejectPeer, rejectId, {{"error", "owner_denied"}});
         const auto [refreshPeer, refreshId] = receive("get_wintun_adapter_mode");
         respond(refreshPeer, refreshId, {{"wintun_adapter_mode", "first_connect"}});
-        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "first_connect"
+        require(waitFor([&] { return first->isEnabled(); }) && first->isChecked()
             && window.wintunModeSaveFailed_, "rejected save reports failure and restores the confirmed mode");
 
-        const auto [lostPeer, lostId] = select("per_connect");
+        every->click();
+        const auto [lostPeer, lostId] = receive("set_wintun_adapter_mode", "per_connect");
         lostPeer->abort();
-        require(waitFor([&] { return !window.helloReady_; }, 6500) && selector->currentIndex() == -1
+        require(waitFor([&] { return !window.helloReady_; }, 6500) && disabled() && !buttons->checkedButton()
             && window.wintunModeSaveFailed_, "lost reply makes save and current mode unconfirmed");
         window.retryAt_ = 0;
         window.poll();
@@ -162,7 +192,7 @@ struct ConnectionManagementTest {
         window.poll();
         const auto [resolvePeer, resolveId] = receive("get_wintun_adapter_mode");
         respond(resolvePeer, resolveId, {{"wintun_adapter_mode", "per_connect"}});
-        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "per_connect",
+        require(waitFor([&] { return every->isEnabled(); }) && every->isChecked(),
                 "fresh read finds the mode saved before a lost reply");
     }
 #endif

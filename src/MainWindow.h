@@ -27,6 +27,7 @@ class QProgressBar;
 class QTabWidget;
 class QLabel;
 class QAction;
+class QButtonGroup;
 class QCheckBox;
 class QIcon;
 class QMenu;
@@ -336,7 +337,7 @@ private:
     QLabel *coreVersionLabel_ = nullptr;
     QLabel *serviceStatusLabel_ = nullptr;
 #ifdef Q_OS_WIN
-    QComboBox *wintunModeSelector_ = nullptr;
+    QButtonGroup *wintunModeButtons_ = nullptr;
     QLabel *wintunModeHint_ = nullptr;
     QString wintunMode_;
     QString pendingWintunMode_;

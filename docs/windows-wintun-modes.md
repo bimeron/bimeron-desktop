@@ -1,6 +1,6 @@
 # Windows VPN adapter modes
 
-The **VPN adapter** setting applies to profiles that use Wintun on Windows.
+The **VPN adapter creation** setting applies to profiles that use Wintun on Windows.
 
 | Mode | When Core creates the adapter | What happens on disconnect |
 | --- | --- | --- |
@@ -13,7 +13,9 @@ after an upgrade. Core saves the choice, so it survives a service restart. A cha
 during an active tunnel applies to the next connection. An older Core shows
 its effective mode, **On every connection**, as read-only.
 
-The selector lives in the **Bimeron service** card in Settings. Desktop reads
+The radio buttons live in the **Bimeron service** card in Settings. The first
+two modes reuse the adapter when switching Wintun profiles. The last mode
+removes it on disconnect. Desktop reads
 the saved mode with `get_wintun_adapter_mode` after `hello` advertises
 `capabilities.wintun_adapter_modes: 1`. It sends `set_wintun_adapter_mode`
 only on explicit selection. Both commands use the standard response envelope
@@ -45,10 +47,11 @@ the final reviewed release pins.
 
 1. Upgrade from a build without the setting. Check that a compatible Core
    displays **At service startup** and that an older Core shows its read-only mode.
-   Stop the service and check that the selector indicates unavailability.
+   Stop the service and check that all three options are disabled and unselected.
 2. Select each mode in turn. Restart Desktop and then Core to verify that the
    selected mode persists. Repeat with both English and Russian UI text and
-   verify keyboard access at the minimum supported window size.
+   verify at the minimum supported window size that Tab enters and exits the
+   group, the arrow keys move between modes, and Space selects the focused mode.
 3. Start a Wintun tunnel and select a different mode. Check that the active
    tunnel remains connected and that the next connection uses the new mode.
 4. Reject a save or interrupt its reply using a test Core. Check that Desktop
