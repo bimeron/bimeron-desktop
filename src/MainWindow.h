@@ -67,6 +67,11 @@ private:
     QWidget *settingsPage();
 #ifdef Q_OS_WIN
     void renderWintunMode();
+    bool wintunResetSupported() const;
+    void renderWintunReset();
+    void pollWintunReset(qint64 now);
+    void requestWintunReset();
+    void finishWintunReset(const QString &command, const QJsonObject &response);
 #endif
     QWidget *logPage();
     QWidget *aboutPage();
@@ -343,6 +348,15 @@ private:
     QString pendingWintunMode_;
     qint64 nextWintunModeRead_ = -1;
     bool wintunModeSaveFailed_ = false;
+    CoreClient wintunResetClient_;
+    QLabel *wintunResetStatus_ = nullptr;
+    QPushButton *wintunResetButton_ = nullptr;
+    QString wintunAdapterState_;
+    QString wintunAdapterToken_;
+    QString wintunResetFeedback_;
+    qint64 nextWintunResetRead_ = 0;
+    bool wintunResetPending_ = false;
+    bool wintunResetConfirming_ = false;
 #endif
     QLabel *coreUpdateLabel_ = nullptr;
     QPushButton *serviceInstallButton_ = nullptr;

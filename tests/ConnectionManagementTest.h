@@ -22,6 +22,7 @@
 #include <QSystemTrayIcon>
 #include <QTranslator>
 #include <QMenu>
+#include <QMessageBox>
 #include <QRegularExpression>
 #include <QTimeZone>
 #include "NativeIKEv2SessionTest.h"
@@ -84,6 +85,95 @@ struct ConnectionManagementTest {
     }
 
 #ifdef Q_OS_WIN
+    static void wintunReset() {
+        QLocalServer server;
+        require(server.listen("bimeron-wintun-reset-" + QUuid::createUuid().toString()), "Wintun reset fixture endpoint");
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        window.wintunResetClient_.setEndpoint(server.serverName());
+        auto *button = window.findChild<QPushButton *>("settingsWintunReset");
+        require(button && !button->isEnabled(), "unavailable Core disables reset");
+        const QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{{"State", "disconnected"}}}};
+        window.handleReply("hello", hello);
+        require(!button->isEnabled(), "older Core disables reset");
+        window.capabilities_.insert("wintun_adapter_reset", 1);
+        window.wintunMode_ = "first_connect";
+        const auto snapshot = [&](const QString &state, const QString &token = {}) {
+            window.finishWintunReset("get_wintun_adapter_status", {{"instance", window.instance_},
+                {"wintun_adapter_state", state}, {"wintun_adapter_token", token}});
+        };
+        const auto receive = [&](const QString &command, const QString &token = {}) {
+            require(waitFor([&] { return server.hasPendingConnections(); }), "adapter request opens the control pipe");
+            auto *peer = server.nextPendingConnection();
+            require(waitFor([&] { return peer->canReadLine(); }), "adapter request reaches Core");
+            const auto request = QJsonDocument::fromJson(peer->readLine()).object();
+            require(request.value("command") == command && request.value("wintun_adapter_token").toString() == token,
+                    "expected adapter command and captured token");
+            return std::make_pair(peer, request.value("id"));
+        };
+        const auto respond = [&](QLocalSocket *peer, const QJsonValue &id, QJsonObject response) {
+            response.insert("version", 1);
+            response.insert("id", id);
+            response.insert("instance", window.instance_);
+            response.insert("status", hello.value("status"));
+            peer->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+            peer->flush();
+        };
+
+        for (const QString &state : {QString("absent"), QString("busy"), QString("idle")}) {
+            snapshot(state);
+            require(!button->isEnabled(), "reset needs an actionable state with a token");
+        }
+        snapshot("idle", "idle-token");
+        require(button->isEnabled(), "idle adapter can be reset");
+        button->click();
+        const auto [idlePeer, idleId] = receive("reset_wintun_adapter", "idle-token");
+        require(!button->isEnabled(), "pending reset prevents a second request");
+        window.poll();
+        const auto [statusPeer, statusId] = receive("status");
+        respond(statusPeer, statusId, {});
+        respond(idlePeer, idleId, {});
+        require(waitFor([&] { return !window.wintunResetPending_; }), "idle reset completes");
+        window.pollWintunReset(window.pollClock_.elapsed());
+        const auto [getPeer, getId] = receive("get_wintun_adapter_status");
+        respond(getPeer, getId, {{"wintun_adapter_state", "active"}, {"wintun_adapter_token", "original"}});
+        require(waitFor([&] { return button->isEnabled(); }), "refresh enables reset for an active adapter");
+
+        for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Escape}) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
+                require(prompt && prompt->defaultButton() == prompt->button(QMessageBox::Cancel)
+                    && prompt->focusWidget() == prompt->defaultButton(), "Cancel is default and focused");
+                QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+                QApplication::sendEvent(prompt->focusWidget(), &press);
+            });
+            button->click();
+            require(!window.wintunResetPending_ && !server.hasPendingConnections(), "keyboard cancellation sends no reset");
+        }
+
+        QTimer::singleShot(0, &window, [&] {
+            auto *prompt = window.findChild<QMessageBox *>("confirmWintunReset");
+            require(prompt, "active reset confirmation");
+            snapshot("active", "new-session");
+            for (auto *action : prompt->buttons()) {
+                if (prompt->buttonRole(action) != QMessageBox::DestructiveRole) continue;
+                action->click();
+                return;
+            }
+            require(false, "confirmation has a destructive action");
+        });
+        button->click();
+        const auto [stalePeer, staleId] = receive("reset_wintun_adapter", "original");
+        respond(stalePeer, staleId, {{"error", "wintun_adapter_changed"}});
+        require(waitFor([&] { return !window.wintunResetPending_; }) && !button->isEnabled()
+            && window.wintunResetFeedback_.contains("adapter changed") && window.wintunMode_ == "first_connect",
+            "stale reset reports the change and preserves the selected mode");
+        window.invalidateConnection();
+        window.handleReply("hello", hello);
+        require(!button->isEnabled(), "reconnect to an older Core clears the reset token");
+    }
+
     static void wintunModeSelector() {
         QLocalServer server;
         require(server.listen("bimeron-wintun-" + QUuid::createUuid().toString()), "Wintun fixture endpoint");

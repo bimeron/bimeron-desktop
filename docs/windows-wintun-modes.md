@@ -23,6 +23,21 @@ and return `wintun_adapter_mode` on success. A rejected or ambiguous save is
 reported and followed by a fresh read. Desktop keeps no local copy of the
 preference across restarts.
 
+## Resetting the adapter
+
+The service card shows whether the TUN adapter is absent, idle, active, or
+busy. **Reset TUN adapter…** is available when Core reports an idle or active
+adapter. An idle adapter can be reset immediately. Resetting an active adapter
+requires confirmation and disconnects the VPN. Cancel is the default and
+Escape closes the confirmation without sending a reset. Core creates a new
+adapter at the next connection and preserves the selected creation mode.
+
+Desktop reads adapter state through `get_wintun_adapter_status` after Core
+advertises `capabilities.wintun_adapter_reset: 1`. It sends the token observed
+before confirmation in `reset_wintun_adapter`. If the adapter or session has
+changed, Core rejects the token. Desktop reports the outcome and rereads the
+adapter state. Regular VPN status continues on its own control connection.
+
 ## Build and package
 
 Run the Windows x64 development build and tests from PowerShell.

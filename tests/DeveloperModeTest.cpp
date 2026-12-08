@@ -849,6 +849,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::endpointPingLayout();
 #ifdef Q_OS_WIN
     ConnectionManagementTest::wintunModeSelector();
+    ConnectionManagementTest::wintunReset();
 #endif
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
