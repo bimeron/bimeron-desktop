@@ -2154,6 +2154,8 @@ struct ConnectionManagementTest {
         window.validationExecutable_ = "missing-core";
         QStringList commands;
         QJsonObject observation;
+        QJsonObject status{{"State", "disconnected"}};
+        bool routeDetailsSupported = false;
         bool supported = false;
         bool stale = false;
         bool withholdHello = false;
@@ -2169,9 +2171,10 @@ struct ConnectionManagementTest {
                         "emergency view sends only passive requests");
                 if (withholdHello && command == "hello") return;
                 QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "emergency"},
-                                  {"status", QJsonObject{{"State", "disconnected"}}}};
+                                  {"status", status}};
                 if (command == "hello" && supported)
-                    reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1}};
+                    reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1},
+                        {"windows_network_route_details_contract", routeDetailsSupported ? 1 : 0}};
                 if (command == "observe_windows_network") {
                     require(request.value("instance") == "emergency", "observation is instance-bound");
                     reply["windows_network_observation"] = observation;
@@ -2189,6 +2192,8 @@ struct ConnectionManagementTest {
         auto *dialog = window.emergencyRecovery_.data();
         require(dialog, "emergency dialog opened");
         auto *title = dialog->findChild<QLabel *>("emergencyRecoveryTitle");
+        auto *summary = dialog->findChild<QLabel *>("emergencyRecoverySummary");
+        auto *routeDetails = dialog->findChild<QPlainTextEdit *>("emergencyRouteDetails");
         auto *details = dialog->findChild<QWidget *>("emergencyRecoveryDetails");
         auto *technical = dialog->findChild<QToolButton *>("emergencyDetailsToggle");
         const auto button = [dialog](const QString &text) -> QPushButton * {
@@ -2202,7 +2207,7 @@ struct ConnectionManagementTest {
         auto *retry = button(MainWindow::tr("Retry connection"));
         auto *close = button(MainWindow::tr("Close"));
         auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
-        require(title && details && again && serviceDiagnostics && start && technical && retry && close && routes6,
+        require(title && summary && routeDetails && details && again && serviceDiagnostics && start && technical && retry && close && routes6,
                 "emergency dialog controls");
         auto *scroll = dialog->findChild<QScrollArea *>();
         require(technical->icon().isNull() && scroll && !scroll->widget()->autoFillBackground()
@@ -2305,6 +2310,33 @@ struct ConnectionManagementTest {
             require(dialog->size() == narrowExpanded && !details->isHidden(), "emergency refresh preserves size and details");
         }
         stale = false;
+        routeDetailsSupported = true;
+        observation = QJsonObject{{"routes4", 1}, {"routes6", 0}, {"route_matches4", QJsonObject{
+            {"entries", QJsonArray{QJsonObject{{"prefix", "128.0.0.0/1"}, {"interface_index", 17}, {"next_hop", "0.0.0.0"}}}},
+            {"complete", true}}}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }), "route details refresh completes");
+        require(summary->text().contains("could not confirm") && routeDetails->toPlainText().contains("128.0.0.0/1")
+            && routeDetails->toPlainText().contains("Interface 17") && routeDetails->toPlainText().contains("Next hop 0.0.0.0")
+            && routeDetails->toPlainText().contains("Unknown") && dialog->size() == narrowExpanded, "route details remain diagnostic");
+        observation["route_matches4"] = QJsonObject{{"entries", QJsonArray{}}, {"complete", false}};
+        observation["route_matches6"] = QJsonObject{{"entries", QJsonArray{}}, {"complete", true}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); })
+            && routeDetails->toPlainText().contains("Some matching routes are unavailable")
+            && routeDetails->toPlainText().contains("No matching routes")
+            && routes6->text() == "0", "partial and empty route lists keep their independent counts");
+        observation = QJsonObject{{"protection_filters", "present"}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && summary->text().contains("whether they block traffic")
+            && retry->isHidden(), "observed filters do not imply a session hold or retry");
+        status = QJsonObject{{"State", "failed"}, {"KillSwitch", "holding"},
+            {"Session", QJsonObject{{"id", "held-session"}, {"active", true}}}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); })
+            && title->text() == MainWindow::tr("Protection is held by the current VPN session")
+            && retry->isHidden(), "confirmed session hold remains subject to the retry gate");
+        status = QJsonObject{{"State", "disconnected"}};
         window.sessionActive_ = true; // The last IPC status may predate the SCM stop.
         window.setProperty("emergencyFixtureStopped", true);
         again->click();

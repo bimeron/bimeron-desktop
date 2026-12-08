@@ -48,6 +48,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QHostAddress>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QHelpEvent>
@@ -7389,6 +7390,7 @@ void MainWindow::recoverNetwork() {
     title->setObjectName("emergencyRecoveryTitle");
     title->setStyleSheet("font-size: 17px; font-weight: 700");
     auto *summary = label();
+    summary->setObjectName("emergencyRecoverySummary");
     hero->addWidget(title);
     hero->addWidget(summary);
     bodyLayout->addLayout(hero);
@@ -7437,6 +7439,14 @@ void MainWindow::recoverNetwork() {
     auto *routes6Value = fact(technical, 3, tr("Possible IPv6 route matches"), "emergencyRoutes6");
     auto *filtersValue = fact(technical, 4, tr("Bimeron filters"), "emergencyFilters");
     detailsSection->addWidget(details);
+    auto *routeDetails = new QPlainTextEdit;
+    routeDetails->setObjectName("emergencyRouteDetails");
+    routeDetails->setAccessibleName(tr("Matching route entries"));
+    routeDetails->setReadOnly(true);
+    routeDetails->setFixedHeight(routeDetails->fontMetrics().lineSpacing() * 4 + 12);
+    routeDetails->setTabChangesFocus(true);
+    detailsSection->addWidget(routeDetails);
+    routeDetails->hide();
     details->hide();
     bodyLayout->addLayout(detailsSection);
     bodyLayout->addStretch();
@@ -7490,7 +7500,10 @@ void MainWindow::recoverNetwork() {
     const auto incompleteText = tr("The available checks do not establish whether internet access works.");
     const auto retryText = tr("You can retry the current VPN session.");
     const auto updateText = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
-    const auto holding = tr("VPN protection is holding traffic");
+    const auto holding = tr("Protection is held by the current VPN session");
+    const auto holdingText = tr("Check the current VPN session for available actions.");
+    const auto filtersText = tr("Bimeron filters were found. This check cannot determine whether they block traffic.");
+    const auto routesText = tr("A route matches the VPN layout. Bimeron could not confirm that it created the route.");
     const auto active = tr("VPN protection is active");
     const auto detected = tr("Bimeron filters detected");
     const auto noFilters = tr("No Bimeron filters detected");
@@ -7509,11 +7522,12 @@ void MainWindow::recoverNetwork() {
     const QList<QPair<QLabel *, QStringList>> samples{
         {title, {checkingTitle, retryingTitle, timeoutTitle, startedTitle, startCanceled, startFailed, startTimedOut, runningWaiting, runningNoReply, stoppedTitle, tr("Network state is incomplete"),
                  tr("VPN lost its connection"), tr("Protection after an update is active"),
-                 tr("A tunnel DNS rule was detected"), tr("Possible leftover VPN routes detected"), detected,
+                 tr("A tunnel DNS rule was detected"), tr("Possible leftover VPN routes detected"), detected, holding,
                  tr("No leftover Bimeron settings detected"), tr("Could not determine network state"),
                  tr("Bimeron Core service is not responding"), tr("VPN reconnected"), tr("VPN reconnection failed")}},
         {summary, {tr("Starting the service requires a protected installation of Bimeron."),
-                   tr("Safe startup could not be verified."), startTroubleshooting, stoppedText, waitingText, timeoutText, runningTimeoutText, retryFailedText, incompleteText, retryText, updateText}},
+                   tr("Safe startup could not be verified."), startTroubleshooting, stoppedText, waitingText, timeoutText,
+                   runningTimeoutText, retryFailedText, incompleteText, retryText, updateText, holdingText, filtersText, routesText}},
         {vpn, QStringList{unknown, pending} + states.values()},
         {dns, QStringList{unknown, pending} + dnsStates.values()},
         {protection, {unknown, pending, holding, active, detected, noFilters}},
@@ -7565,6 +7579,7 @@ void MainWindow::recoverNetwork() {
         const int height = dialog->height();
         const int collapsedHeight = expanded ? preferredHeight() : 0;
         details->setVisible(expanded);
+        routeDetails->setVisible(expanded);
         if (expanded) {
             dialog->resize(dialog->width(), height + preferredHeight() - collapsedHeight);
             addedHeight = dialog->height() - height;
@@ -7632,8 +7647,11 @@ void MainWindow::recoverNetwork() {
             if (value == "absent") return tr("Absent");
             return undetermined;
         };
+        const auto session = snapshot->status.value("Session").toObject();
+        const bool sessionHolding = killSwitch == "holding" && session.value("active") == QJsonValue(true)
+            && !session.value("id").toString().isEmpty();
         auto protectionStatus = undetermined;
-        if (killSwitch == "holding") protectionStatus = holding;
+        if (sessionHolding) protectionStatus = holding;
         else if (killSwitch == "active") protectionStatus = active;
         else if (filters == "present" || killSwitch == "residual") protectionStatus = detected;
         else if (filters == "absent") protectionStatus = noFilters;
@@ -7655,10 +7673,17 @@ void MainWindow::recoverNetwork() {
         } else if (updateHeld) {
             heading = tr("Protection after an update is active");
             effect = updateText;
+        } else if (sessionHolding) {
+            heading = holding;
+            effect = holdingText;
         } else if (effectiveDns == "tunnel") heading = tr("A tunnel DNS rule was detected");
-        else if (routes4 > 0 || routes6 > 0) heading = tr("Possible leftover VPN routes detected");
-        else if (killSwitch == "residual" || filters == "present") heading = tr("Bimeron filters detected");
-        else if (localDns == "present") heading = tr("A tunnel DNS rule was detected");
+        else if (routes4 > 0 || routes6 > 0) {
+            heading = tr("Possible leftover VPN routes detected");
+            effect = routesText;
+        } else if (killSwitch == "residual" || filters == "present") {
+            heading = detected;
+            effect = filtersText;
+        } else if (localDns == "present") heading = tr("A tunnel DNS rule was detected");
         else if (effectiveDns == "other" && localDns == "absent" && routes4 == 0 && routes6 == 0
                  && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
         const bool startAvailable = !checking && startAllowed();
@@ -7690,6 +7715,39 @@ void MainWindow::recoverNetwork() {
         routes4Value->setText(routeText(routes4));
         routes6Value->setText(routeText(routes6));
         filtersValue->setText(checking ? pending : presence(filters));
+        if (checking) {
+            routeDetails->setPlainText(pending);
+        } else {
+            QStringList lines;
+            const bool supported = snapshot->capabilities.value("windows_network_route_details_contract").toInt() == 1;
+            for (const bool ipv6 : {false, true}) {
+                lines << (ipv6 ? tr("IPv6 route entries") : tr("IPv4 route entries"));
+                const auto matches = supported ? observation.value(ipv6 ? "route_matches6" : "route_matches4").toObject()
+                                               : QJsonObject{};
+                if (!matches.value("entries").isArray() || !matches.value("complete").isBool()) {
+                    lines << unknown;
+                    continue;
+                }
+                const auto entries = matches.value("entries").toArray();
+                bool complete = matches.value("complete").toBool() && entries.size() <= 32;
+                const auto family = ipv6 ? QAbstractSocket::IPv6Protocol : QAbstractSocket::IPv4Protocol;
+                for (qsizetype i = 0; i < qMin<qsizetype>(32, entries.size()); ++i) {
+                    const auto entry = entries.at(i).toObject();
+                    const auto prefix = QHostAddress::parseSubnet(entry.value("prefix").toString());
+                    const QHostAddress nextHop(entry.value("next_hop").toString());
+                    const auto index = entry.value("interface_index").toInteger();
+                    if (prefix.first.protocol() != family || nextHop.protocol() != family || index <= 0 || index > UINT32_MAX) {
+                        complete = false;
+                        continue;
+                    }
+                    lines << tr("%1/%2 · Interface %3 · Next hop %4")
+                        .arg(prefix.first.toString()).arg(prefix.second).arg(index).arg(nextHop.toString());
+                }
+                if (!complete) lines << tr("Some matching routes are unavailable.");
+                else if (entries.isEmpty()) lines << tr("No matching routes");
+            }
+            routeDetails->setPlainText(lines.join(u'\n'));
+        }
         again->setEnabled(!checking);
         retry->setVisible(retryAvailable);
     };
