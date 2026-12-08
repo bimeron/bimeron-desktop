@@ -94,28 +94,21 @@ struct ConnectionManagementTest {
                 {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
         window.show();
         QApplication::processEvents();
-        require(window.endpointPingLabel_->isHidden() && window.endpointPingRefresh_->isHidden(),
+        require(window.endpointPingRefresh_->isHidden() && !window.endpointPingTimer_->isActive(),
                 "disconnected profile does not reserve a ping row");
         window.handleReply("hello", hello);
-        require(window.endpointPingLabel_->isHidden() && window.endpointPingRefresh_->isHidden(),
+        require(window.endpointPingRefresh_->isHidden() && !window.endpointPingTimer_->isActive(),
                 "hello alone does not confirm a connected profile");
         window.handleReply("status", hello);
         window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
         window.show();
         QApplication::processEvents();
-        const auto *label = window.endpointPingLabel_;
         auto *refresh = window.endpointPingRefresh_;
-        require(label->isVisible() && refresh->isVisible(), "ping appears in the connection status row");
-        require(label->textFormat() == Qt::PlainText && !label->font().bold(), "ping uses regular plain text");
-        require(label->text() == QStringLiteral("Пинг · Недоступно") && !refresh->isEnabled(),
-                "older Core leaves endpoint ping unavailable");
-        require(refresh->text() == QStringLiteral("Обновить") && refresh->icon().isNull(), "refresh is a text button");
-        require(label->geometry().right() < refresh->geometry().left(), "ping text sits left of refresh");
-        const int refreshWidth = refresh->width();
+        auto *timer = window.endpointPingTimer_;
+        require(refresh->isHidden() && !timer->isActive(),
+                "older Core does not offer endpoint ping");
 #ifdef Q_OS_WIN
         auto *diagnostics = window.findChild<QPushButton *>("openDiagnostics");
-        require(diagnostics && diagnostics->geometry().right() == refresh->geometry().right(),
-                "refresh and diagnostics align at the right edge");
         hello.insert("diagnostics", QJsonObject{{"version", 1}, {"actions", QJsonArray{"ping"}}});
         window.handleReply("hello", hello);
         window.statusNeeded_ = false;
@@ -140,11 +133,21 @@ struct ConnectionManagementTest {
         hello.insert("endpoint_ping_version", 1);
         window.handleReply("hello", hello);
         window.handleReply("status", hello);
-        const auto startPing = [&](const QString &session, int attempt) {
-            require(refresh->isEnabled(), "supported active VPN can refresh ping");
-            refresh->click();
-            require(label->text() == QStringLiteral("Пинг · —") && refresh->text() == QStringLiteral("Измеряем…")
-                && !refresh->isEnabled() && refresh->width() == refreshWidth, "pending ping keeps its button width");
+        QApplication::processEvents();
+        const int refreshWidth = refresh->width();
+        const auto *connectionControl = window.connectButton_->parentWidget();
+        require(refresh->isVisible() && refresh->parentWidget() == connectionControl->parentWidget()
+                && refresh->geometry().right() < connectionControl->geometry().left()
+                && refresh->parentWidget()->layout()->indexOf(refresh) + 1
+                    == refresh->parentWidget()->layout()->indexOf(connectionControl),
+                "ping is immediately before the connection control in the Profiles footer");
+        require(!refresh->icon().isNull() && refresh->toolTip() == QStringLiteral("Измерить пинг")
+                && refresh->accessibleName() == refresh->toolTip(), "ping has an icon and accessible action label");
+        require(refresh->text() == QStringLiteral("Пинг —") && timer->interval() == 30000 && timer->isActive(),
+                "connected VPN immediately starts ping and the 30-second timer");
+        const auto takePing = [&](const QString &session, int attempt) {
+            require(!refresh->isEnabled() && refresh->width() == refreshWidth,
+                    "pending ping disables refresh and keeps its width");
             require(waitFor([&] { return pingServer.hasPendingConnections(); }), "endpoint ping connects to Core");
             auto *peer = pingServer.nextPendingConnection();
             require(waitFor([&] { return peer->canReadLine(); }), "endpoint ping sends a request");
@@ -163,28 +166,43 @@ struct ConnectionManagementTest {
         };
         QJsonObject result{{"instance", "fixture"}, {"session", "session"}, {"attempt", 1}};
         const auto checkResult = [&](const QString &outcome, QJsonValue elapsed, const QString &expected) {
-            const auto [peer, id] = startPing("session", 1);
+            const auto [peer, id] = takePing("session", 1);
+            window.syncEndpointPing();
+            refresh->click();
+            QMetaObject::invokeMethod(timer, "timeout");
+            require(!pingServer.hasPendingConnections(), "pending ping suppresses duplicate probes");
             result.insert("outcome", outcome);
             if (elapsed.isNull()) result.remove("elapsed_us");
             else result.insert("elapsed_us", elapsed);
             replyPing(peer, id, result);
             require(waitFor([&] { return refresh->isEnabled(); }), "endpoint ping completes and restores refresh");
-            require(label->text() == expected && refresh->text() == QStringLiteral("Обновить")
-                && refresh->width() == refreshWidth, "endpoint ping renders the localized result");
+            require(refresh->text() == expected && refresh->width() == refreshWidth,
+                    "endpoint ping renders the localized result at a stable width");
         };
-        checkResult("measured", 68400, QStringLiteral("Пинг · 68 мс"));
-        checkResult("measured", 0, QStringLiteral("Пинг · <1 мс"));
-        checkResult("timeout", QJsonValue(), QStringLiteral("Пинг · Нет ответа"));
-        checkResult("unavailable", QJsonValue(), QStringLiteral("Пинг · Недоступно"));
-        checkResult("measured", 0.5, QStringLiteral("Пинг · Недоступно"));
+        checkResult("measured", 42400, QStringLiteral("42 мс"));
+
+        require(waitFor([&] { return timer->remainingTime() < 29500; }), "manual refresh starts after the timer has counted down");
+        refresh->click();
+        require(timer->remainingTime() >= 29750 && refresh->text() == QStringLiteral("42 мс"),
+                "manual refresh restarts the interval and retains the last result while pending");
+        checkResult("measured", 0, QStringLiteral("<1 мс"));
+        QMetaObject::invokeMethod(timer, "timeout");
+        checkResult("timeout", QJsonValue(), QStringLiteral("Пинг —"));
+        QMetaObject::invokeMethod(timer, "timeout");
+        checkResult("unavailable", QJsonValue(), QStringLiteral("Пинг —"));
+        refresh->click();
+        checkResult("measured", 0.5, QStringLiteral("Пинг —"));
         result.insert("attempt", 0);
-        checkResult("measured", 12000, QStringLiteral("Пинг · Недоступно"));
-        const auto [peer, id] = startPing("session", 1);
+        refresh->click();
+        checkResult("measured", 12000, QStringLiteral("Пинг —"));
+        refresh->click();
+        const auto [peer, id] = takePing("session", 1);
         replyPing(peer, id, {}, true);
-        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · Недоступно"),
+        require(waitFor([&] { return refresh->isEnabled(); }) && refresh->text() == QStringLiteral("Пинг —"),
                 "stale_binding completes the probe without displaying a measurement");
 
-        const auto [retiredPeer, retiredId] = startPing("session", 1);
+        refresh->click();
+        const auto [retiredPeer, retiredId] = takePing("session", 1);
         auto status = hello.value("status").toObject();
         auto session = status.value("Session").toObject();
         session.insert("id", "next-session");
@@ -193,22 +211,32 @@ struct ConnectionManagementTest {
         status.insert("Attempt", 2);
         hello.insert("status", status);
         window.handleReply("status", hello);
-        require(!window.endpointPingClient_.busy() && refresh->isEnabled() && label->text() == QStringLiteral("Пинг · Недоступно"),
-                "switching profiles cancels a pending ping and clears the row");
-        const auto [newPeer, newId] = startPing("next-session", 2);
+        require(refresh->text() == QStringLiteral("Пинг —"),
+                "switching sessions clears the old result and starts a new probe");
+        const auto [newPeer, newId] = takePing("next-session", 2);
         result = {{"instance", "fixture"}, {"session", "next-session"}, {"attempt", 2},
                   {"outcome", "measured"}, {"elapsed_us", 17000}};
         replyPing(newPeer, newId, result);
-        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · 17 мс"),
+        require(waitFor([&] { return refresh->isEnabled(); }) && refresh->text() == QStringLiteral("17 мс"),
                 "the new generation accepts its own result");
         replyPing(retiredPeer, retiredId, {}, true);
         QApplication::processEvents();
-        require(refresh->isEnabled() && label->text() == QStringLiteral("Пинг · 17 мс"),
+        require(refresh->isEnabled() && refresh->text() == QStringLiteral("17 мс"),
                 "late stale_binding from the retired connection preserves the new result");
+        session.insert("mode", "proxy");
+        status.insert("Session", session);
+        hello.insert("status", status);
+        window.handleReply("status", hello);
+        require(refresh->isHidden() && !timer->isActive(), "proxy sessions do not probe the VPN endpoint");
+        session.insert("mode", "vpn");
+        status.insert("Session", session);
+        hello.insert("status", status);
+        window.handleReply("status", hello);
+        takePing("next-session", 2);
         hello["status"] = QJsonObject{{"State", "disconnected"}};
         window.handleReply("status", hello);
-        require(label->isHidden() && refresh->isHidden() && label->text().isEmpty() && window.endpointPingResult_.isEmpty(),
-                "disconnect hides both ping widgets and discards the previous measurement");
+        require(refresh->isHidden() && !timer->isActive() && !window.endpointPingClient_.busy()
+                && window.endpointPingResult_.isEmpty(), "disconnect hides ping and cancels pending and scheduled probes");
         QCoreApplication::removeTranslator(&translator);
     }
 

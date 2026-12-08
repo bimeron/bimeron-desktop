@@ -171,9 +171,8 @@ private:
     void queueDiagnostic(const QString &command, const QString &kind = {});
     bool pollDiagnostics(qint64 now);
     void diagnosticReply(const QString &command, const QJsonObject &response);
-    void renderEndpointPing(const QString &result, bool measuring, bool canRefresh);
-    void syncEndpointPing();
-    void refreshEndpointPing();
+    void renderEndpointPing();
+    void syncEndpointPing(bool refresh = false);
     void finishEndpointPing(const QJsonObject &response);
     void handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response);
     void connectionFailure(const QString &command, CoreClient::Failure reason, const QString &message);
@@ -324,7 +323,7 @@ private:
     QStackedWidget *profileLists_ = nullptr;
     QStackedWidget *profileActions_ = nullptr;
     QLabel *connectionLabel_ = nullptr;
-    QLabel *endpointPingLabel_ = nullptr;
+    QTimer *endpointPingTimer_ = nullptr;
     QPushButton *endpointPingRefresh_ = nullptr;
     bool endpointPingSupported_ = false;
     QJsonObject endpointPingBinding_;

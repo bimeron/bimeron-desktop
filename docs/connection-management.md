@@ -25,12 +25,17 @@ session. Update protection follows the existing update resume flow.
 
 ## VPN endpoint ping
 
-On Windows and Linux, Refresh in the Profiles connection status row requests an
-ICMP round-trip measurement from Core for the active VPN endpoint. The button is
-disabled until the request finishes. Replies below one millisecond show as
-`<1 ms`. A probe that receives no reply shows **No reply**. When the connection
-or Core cannot provide a measurement, the row shows **Unavailable**. A connection
-change clears the previous result.
+On Windows and Linux, the Profiles footer shows a fixed-width ping button
+immediately before the connection button for an active VPN session on Core
+with endpoint ping v1. It displays the measured round-trip time or **Ping —**
+while waiting for the first result or after a failed measurement. The button's
+tooltip and accessible name are **Measure ping**.
+
+Desktop probes on connection and every 30 seconds. Clicking the button starts
+a probe immediately and restarts the interval. The button is disabled during
+a probe. An unsuccessful probe keeps the retry schedule active. Disconnecting
+hides the button, stops the timer, and clears the result. Changing the active
+session cancels the old probe and starts a new one when eligible.
 
 On Windows, the TCP connect-time check remains available in the Diagnostics
 dialog's Check tab when supported by Core.
