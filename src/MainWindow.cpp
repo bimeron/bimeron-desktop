@@ -42,6 +42,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QIconEngine>
+#include <QStylePainter>
 #include <QTabWidget>
 #include <QDir>
 #include <QEvent>
@@ -317,6 +318,43 @@ public:
         painter->drawRoundedRect(QRectF(5, 5, 7.5, 7.5), 0.7, 0.7);
         painter->restore();
     }
+};
+
+class EndpointPingButton final : public QPushButton {
+public:
+    using QPushButton::QPushButton;
+
+    QSize sizeHint() const override {
+        return QPushButton::sizeHint() + QSize(iconExtent + iconSpacing, 0);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text.clear();
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+
+        const int textWidth = fontMetrics().horizontalAdvance(text());
+        const int left = (width() - textWidth - iconSpacing - iconExtent) / 2;
+        painter.drawItemText(QRect(left, 0, textWidth, height()), Qt::AlignCenter,
+                             option.palette, isEnabled(), text(), QPalette::ButtonText);
+
+        painter.translate(left + textWidth + iconSpacing, (height() - iconExtent) / 2.0);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QColor color = isEnabled()
+            ? (appDarkMode() ? QColor("#78b4ff") : option.palette.color(QPalette::Highlight))
+            : option.palette.color(QPalette::Disabled, QPalette::PlaceholderText);
+        painter.setPen(QPen(color, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawArc(QRectF(2, 2, 10, 10), 18 * 16, 295 * 16);
+        const QPointF head[] = {{11.75, 2.25}, {11.75, 5.45}, {8.55, 5.45}};
+        painter.drawPolyline(head, 3);
+    }
+
+private:
+    static constexpr int iconExtent = 14;
+    static constexpr int iconSpacing = 7;
 };
 
 class ConnectionButtonContainer final : public QWidget {
@@ -873,20 +911,6 @@ QWidget *MainWindow::profilesPage() {
     diagnosticFix_->hide();
     statusRow->addWidget(diagnosticFix_);
 #endif
-    endpointPingLabel_ = new QLabel(page);
-    endpointPingLabel_->setObjectName("endpointPingLabel");
-    endpointPingLabel_->setTextFormat(Qt::PlainText);
-    statusRow->addWidget(endpointPingLabel_);
-    endpointPingRefresh_ = new QPushButton(tr("Measuring…", "endpoint ping"), page);
-    endpointPingRefresh_->setObjectName("endpointPingRefresh");
-    endpointPingRefresh_->ensurePolished();
-    const int measuringWidth = endpointPingRefresh_->sizeHint().width();
-    endpointPingRefresh_->setText(tr("Refresh"));
-    endpointPingRefresh_->setFixedWidth(qMax(measuringWidth, endpointPingRefresh_->sizeHint().width()));
-    endpointPingRefresh_->setAccessibleName(tr("Refresh VPN endpoint ping"));
-    renderEndpointPing(tr("Unavailable"), false, false);
-    statusRow->addWidget(endpointPingRefresh_);
-    connect(endpointPingRefresh_, &QPushButton::clicked, this, &MainWindow::refreshEndpointPing);
     layout->addLayout(statusRow);
     connect(availabilityDetails_, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
     reconnectDetailLabel_ = new QLabel;
@@ -1080,6 +1104,23 @@ QWidget *MainWindow::profilesPage() {
     connect(openListButton_, &QPushButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
     buttons->addWidget(openListButton_);
     buttons->addStretch();
+    endpointPingRefresh_ = new EndpointPingButton(tr("Ping —"), normalActions);
+    endpointPingRefresh_->setObjectName("endpointPingRefresh");
+    endpointPingRefresh_->setLayoutDirection(Qt::RightToLeft);
+    endpointPingRefresh_->setToolTip(tr("Measure ping"));
+    endpointPingRefresh_->setAccessibleName(endpointPingRefresh_->toolTip());
+    const int placeholderWidth = endpointPingRefresh_->sizeHint().width();
+    endpointPingRefresh_->setText(tr("%1 ms").arg(99999));
+    endpointPingRefresh_->setFixedWidth(qMax(placeholderWidth, endpointPingRefresh_->sizeHint().width()));
+    endpointPingRefresh_->setText(tr("Ping —"));
+    endpointPingRefresh_->hide();
+    buttons->addWidget(endpointPingRefresh_, 0, Qt::AlignVCenter);
+    endpointPingTimer_ = new QTimer(this);
+    endpointPingTimer_->setTimerType(Qt::PreciseTimer);
+    endpointPingTimer_->setInterval(30000);
+    const auto refreshPing = [this] { syncEndpointPing(true); };
+    connect(endpointPingTimer_, &QTimer::timeout, this, refreshPing);
+    connect(endpointPingRefresh_, &QPushButton::clicked, this, refreshPing);
     buttons->addWidget(new ConnectionButtonContainer(connectButton_), 0, Qt::AlignVCenter);
     auto *nestedActions = new QWidget;
     auto *nestedButtons = new QHBoxLayout(nestedActions);
@@ -4480,13 +4521,15 @@ void MainWindow::poll() {
     }
 }
 
-void MainWindow::renderEndpointPing(const QString &result, bool measuring, bool canRefresh) {
-    endpointPingLabel_->setText(tr("Ping · %1").arg(measuring ? QStringLiteral("—") : result));
-    endpointPingRefresh_->setText(measuring ? tr("Measuring…", "endpoint ping") : tr("Refresh"));
-    endpointPingRefresh_->setEnabled(canRefresh && !measuring);
+void MainWindow::renderEndpointPing() {
+    endpointPingRefresh_->setText(endpointPingResult_.isEmpty() ? tr("Ping —") : endpointPingResult_);
+    endpointPingRefresh_->setEnabled(!endpointPingBinding_.isEmpty() && !endpointPingClient_.busy());
 }
 
-void MainWindow::syncEndpointPing() {
+void MainWindow::syncEndpointPing(bool refresh) {
+    const bool connected = helloReady_ && !statusNeeded_ && state_ == "connected" && sessionActive_
+        && sessionMode_ == "vpn" && !nativeSession_ && !nativeOwnerBlocked_
+        && !instance_.isEmpty() && !sessionId_.isEmpty() && !activeProfileId_.isEmpty();
     QJsonObject binding;
     if (endpointPingSupported_ && helloReady_ && !controlBlocked() && operation_.isEmpty()
         && state_ == "connected" && sessionActive_ && sessionMode_ == "vpn" && !nativeSession_
@@ -4494,24 +4537,21 @@ void MainWindow::syncEndpointPing() {
         binding = {{"instance", instance_}, {"session", sessionId_}, {"attempt", statsAttempt_},
                    {"profile_id", activeProfileId_}};
     }
-    if (binding != endpointPingBinding_) {
+    const bool bindingChanged = binding != endpointPingBinding_;
+    if (bindingChanged) {
+        endpointPingTimer_->stop();
         endpointPingClient_.cancel();
         endpointPingResult_.clear();
         endpointPingBinding_ = binding;
     }
-    const bool ready = !binding.isEmpty() && !statusNeeded_;
-    const QString result = endpointPingResult_.isEmpty() ? tr("Unavailable") : endpointPingResult_;
-    renderEndpointPing(result, endpointPingClient_.busy(), ready);
-}
-
-void MainWindow::refreshEndpointPing() {
-    syncEndpointPing();
-    if (!endpointPingRefresh_->isEnabled()) return;
-    auto arguments = endpointPingBinding_;
-    arguments.remove("profile_id");
-    endpointPingResult_.clear();
-    endpointPingClient_.request("endpoint_ping", arguments);
-    syncEndpointPing();
+    if ((refresh || bindingChanged) && !binding.isEmpty() && !endpointPingClient_.busy()) {
+        endpointPingTimer_->start();
+        auto arguments = binding;
+        arguments.remove("profile_id");
+        endpointPingClient_.request("endpoint_ping", arguments);
+    }
+    endpointPingRefresh_->setVisible(!binding.isEmpty());
+    renderEndpointPing();
 }
 
 void MainWindow::finishEndpointPing(const QJsonObject &response) {
@@ -4530,14 +4570,21 @@ void MainWindow::finishEndpointPing(const QJsonObject &response) {
         && session.value("mode") == "vpn" && session.value("profile_id") == binding.value("profile_id")
         && session.value("id") == binding.value("session") && status.value("Attempt") == binding.value("attempt")) {
         const auto outcome = result.value("outcome").toString();
-        if (outcome == "timeout" && !result.contains("elapsed_us")) endpointPingResult_ = tr("No reply");
         if (outcome == "measured") {
             const auto elapsed = result.value("elapsed_us").toInteger(-1);
-            if (elapsed >= 0) endpointPingResult_ = elapsed < 1000
-                ? tr("<1 ms") : tr("%1 ms").arg(elapsed / 1000);
+            if (elapsed >= 1000) {
+                endpointPingResult_ = tr("%1 ms").arg(elapsed / 1000 + (elapsed % 1000 >= 500));
+            } else if (elapsed >= 995) {
+                endpointPingResult_ = tr("%1 ms").arg(1);
+            } else if (elapsed >= 0) {
+                const auto hundredths = qMax<qint64>(1, (elapsed + 5) / 10);
+                QString fraction = QStringLiteral("%1").arg(hundredths, 2, 10, QLatin1Char('0'));
+                if (fraction.endsWith(QLatin1Char('0'))) fraction.chop(1);
+                endpointPingResult_ = tr("0.%1 ms").arg(fraction);
+            }
         }
     }
-    syncEndpointPing();
+    renderEndpointPing();
 }
 
 void MainWindow::handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response) {
