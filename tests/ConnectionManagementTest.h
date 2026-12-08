@@ -4370,6 +4370,10 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         window.startupPreparationPending_ = false;
         window.probeTestMode_ = "valid";
+        window.pages_->setCurrentIndex(1);
+        window.show();
+        auto *open = window.findChild<QPushButton *>("openCoreManagement");
+        require(open && open->isVisible(), "service window opener is visible");
         window.repairSnapshotTest_ = [](ConnectionRepair::Snapshot &snapshot) { snapshot.helperAvailable = false; };
         window.updateCoreAvailability();
         require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing, "stale diagnosis seeded");
@@ -4390,24 +4394,55 @@ struct ConnectionManagementTest {
             return window.repairDiagnosis_.cause == ConnectionRepair::Cause::Checking
                 && window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled();
         };
-        window.openCoreManagement();
-        require(checking(), "first frame hides stale repair action");
+        open->click();
+        require(checking() && !open->isEnabled() && !window.coreManagement_->isVisible(),
+                "first click disables the opener and holds the dialog");
+        open->click();
         require(waitFor([&] { return !window.serviceStatusProcess_; }) && checking(),
                 "completed SCM probe still waits for fresh Core");
         answer("hello", true);
         require(waitFor([&] { return window.helloReady_; }) && checking(),
                 "hello still waits for status");
         answer("status", true);
-        require(waitFor([&] { return window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready; })
-                && window.settingsRetry_->isHidden(), "fresh status clears the stale failure");
+        require(waitFor([&] { return window.coreManagement_->isVisible(); })
+                && window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready
+                && window.settingsRetry_->isHidden() && open->isEnabled() && !server.hasPendingConnections(),
+                "fresh status opens the ready window once without another request");
 
         window.coreManagement_->reject();
-        window.openCoreManagement();
-        require(checking(), "reopening rechecks instead of reusing the previous result");
+        open->click();
+        require(checking() && !window.coreManagement_->isVisible(), "reopening waits for a fresh result");
         answer("status", false);
-        require(waitFor([&] { return window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing; })
-                && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled(),
-                "a fresh failure still exposes the repair action");
+        require(waitFor([&] { return window.coreManagement_->isVisible(); })
+                && window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing
+                && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled() && open->isEnabled(),
+                "a fresh failure opens the window with the repair action");
+        window.coreManagement_->reject();
+
+        open->click();
+        window.pages_->setCurrentIndex(0);
+        require(open->isEnabled() && !window.coreManagementOpenTimer_->isActive(), "leaving settings releases the opener");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_ && !window.serviceStatusProcess_; })
+                && !window.coreManagement_->isVisible(), "the retired check does not open the dialog");
+
+        window.pages_->setCurrentIndex(1);
+        open->click();
+        window.hide();
+        require(open->isEnabled() && !window.coreManagementOpenTimer_->isActive(), "hiding the window releases the opener");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_ && !window.serviceStatusProcess_; })
+                && !window.coreManagement_->isVisible(), "hidden window does not receive a delayed dialog");
+
+        window.show();
+        open->click();
+        require(QMetaObject::invokeMethod(window.coreManagementOpenTimer_, "timeout"), "trigger service check deadline");
+        require(window.coreManagement_->isVisible() && open->isEnabled() && window.settingsRetry_->isHidden()
+                && window.coreManagementTitle_->text() == MainWindow::tr("Service check timed out"),
+                "the bounded timeout opens once with a concrete outcome");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_; }) && window.settingsRetry_->isHidden(),
+                "late failure does not replace the timeout outcome");
         window.coreManagement_->reject();
     }
 

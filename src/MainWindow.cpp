@@ -650,6 +650,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     pages_->setObjectName("mainPages");
     pages_->addWidget(profilesPage());
     pages_->addWidget(settingsPage());
+    coreManagementOpenTimer_ = new QTimer(this);
+    connect(coreManagementOpenTimer_, &QTimer::timeout, this, [this] {
+        finishCoreManagementOpen(ServiceWindowResult::Timeout);
+    });
+    connect(pages_, &QStackedWidget::currentChanged, this, &MainWindow::cancelCoreManagementOpen);
     pages_->addWidget(logPage());
     pages_->addWidget(aboutPage());
     if (developerMode_) {
@@ -1354,6 +1359,7 @@ QWidget *MainWindow::settingsPage() {
     serviceHeader->addWidget(serviceStatusLabel_);
     service->addLayout(serviceHeader);
     auto *manage = new QPushButton(tr("Open"));
+    manage->setObjectName("openCoreManagement");
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
     layout->addWidget(serviceCard);
@@ -4002,6 +4008,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     if (!preserveServiceProbe) {
         ++serviceProbeGeneration_;
         availabilityIpcCheckPending_ = false;
+        availabilityIpcCheckQueued_ = false;
     }
     if (!preserveServiceProbe && serviceStatusProcess_) {
         discardProcess(serviceStatusProcess_, this);
@@ -4057,7 +4064,7 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
     if (command == "stop") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to stop the VPN"));
     if (command == "start") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to start the VPN"));
     ipcObservedAt_ = QDateTime::currentMSecsSinceEpoch();
-    availabilityIpcCheckPending_ = false;
+    availabilityIpcCheckPending_ = availabilityIpcCheckQueued_;
     availabilityFailure_ = reason;
     startupIpcChecked_ = true;
     invalidateConnection(true);
@@ -4373,6 +4380,12 @@ void MainWindow::poll() {
     if (development_->busy() || development_->failed() || coreUpdateCommand_
         || serviceCommandProcess_ || linuxServiceProcess_ || quitRequested_ || core_.busy()) return;
     if (nativeOwnerBlocked_) return;
+    if (availabilityIpcCheckQueued_) {
+        availabilityIpcCheckQueued_ = false;
+        statusNeeded_ = true;
+        core_.request(helloReady_ ? "status" : "hello");
+        return;
+    }
     const qint64 now = pollClock_.elapsed();
     if (!helloReady_) {
         if (now >= retryAt_) core_.request("hello");
@@ -4814,8 +4827,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     }
     if (!instance_.isEmpty() && newInstance != instance_) {
         const bool checkingAvailability = availabilityIpcCheckPending_;
+        const bool queuedAvailability = availabilityIpcCheckQueued_;
         invalidateConnection();
         availabilityIpcCheckPending_ = checkingAvailability;
+        availabilityIpcCheckQueued_ = queuedAvailability;
         autoConnectAttempted_ = true;
         retryAt_ = 0;
         appendLog(tr("Core was restarted"));
@@ -4928,7 +4943,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         return;
     }
     if (command == "status") {
-        availabilityIpcCheckPending_ = false;
+        availabilityIpcCheckPending_ = availabilityIpcCheckQueued_;
         statusNeeded_ = false;
         nextStatus_ = pollClock_.elapsed() + 2000;
     }
@@ -5085,7 +5100,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     if (command == "status" && error.isEmpty()) completeSynchronization();
     updateConnectionButton();
     if (trayMenu_ && wasReady != (helloReady_ && !statusNeeded_ && operation_.isEmpty())) rebuildTrayMenu();
-    if (statusNeeded_ || stopRequested_ || !startReadyPath_.isEmpty())
+    if (statusNeeded_ || availabilityIpcCheckQueued_ || stopRequested_ || !startReadyPath_.isEmpty())
         QTimer::singleShot(0, this, &MainWindow::poll);
 }
 
@@ -6713,11 +6728,13 @@ void MainWindow::beginAvailabilityVerification(bool preserveAutoConnect) {
     updateCoreAvailability();
 }
 
-void MainWindow::retryCoreAvailability() {
+bool MainWindow::retryCoreAvailability() {
     if (development_->busy() || serviceCommandProcess_ || linuxServiceProcess_
-        || coreUpdateCommand_ || quitRequested_ || repairCommandPending_) return;
+        || coreUpdateCommand_ || quitRequested_ || repairCommandPending_) return false;
+    coreManagementResult_ = ServiceWindowResult::Current;
     availabilityIpcCheckPending_ = !development_->failed() && !development_->interruptedRecovery()
         && !nativeOwnerBlocked_;
+    availabilityIpcCheckQueued_ = availabilityIpcCheckPending_ && core_.busy();
     if (availabilityIpcCheckPending_) {
         autoConnectAttempted_ = true;
         statusNeeded_ = true;
@@ -6738,20 +6755,49 @@ void MainWindow::retryCoreAvailability() {
         if (repairInspectionTest_) repairInspectionTest_(done);
         else development_->inspectSystemStart(done);
     }
+    if (serviceStatusProcess_) {
+        discardProcess(serviceStatusProcess_, this);
+        serviceStatusProcess_ = nullptr;
+    }
     refreshServiceStatus();
-    if (availabilityIpcCheckPending_ && !core_.busy())
+    if (availabilityIpcCheckPending_ && !availabilityIpcCheckQueued_)
         core_.request(helloReady_ ? "status" : "hello");
     updateCoreAvailability();
+    return true;
 }
 
 void MainWindow::openCoreManagement() {
-    retryCoreAvailability();
-    updateCoreAvailability();
-    if (coreManagement_ && !coreManagement_->isVisible()) {
-        coreManagement_->show();
+    if (!coreManagement_ || !isVisible() || coreManagementOpenTimer_->isActive()) return;
+    if (coreManagement_->isVisible()) {
         coreManagement_->raise();
         coreManagement_->activateWindow();
+        return;
     }
+    coreManagementInitiator_ = qobject_cast<QPushButton *>(sender());
+    if (coreManagementInitiator_) coreManagementInitiator_->setEnabled(false);
+    if (!retryCoreAvailability()) {
+        finishCoreManagementOpen(ServiceWindowResult::Busy);
+        return;
+    }
+    coreManagementOpenTimer_->start(12000);
+    updateCoreAvailability();
+}
+
+void MainWindow::cancelCoreManagementOpen() {
+    if (!coreManagementOpenTimer_) return;
+    coreManagementOpenTimer_->stop();
+    if (coreManagementInitiator_) coreManagementInitiator_->setEnabled(true);
+    coreManagementInitiator_.clear();
+}
+
+void MainWindow::finishCoreManagementOpen(ServiceWindowResult result) {
+    cancelCoreManagementOpen();
+    if (!isVisible() || quitRequested_ || !coreManagement_) return;
+    coreManagementResult_ = result;
+    if (result != ServiceWindowResult::Current) updateCoreAvailability();
+    coreManagement_->show();
+    coreManagement_->raise();
+    coreManagement_->activateWindow();
 }
 
 void MainWindow::updateCoreAvailability() {
@@ -6779,7 +6825,7 @@ void MainWindow::updateCoreAvailability() {
         repairHistory_.append(repairFailure_);
     }
     if (!connectionLabel_) return;
-    const bool ready = !repairSession_ && helloReady_ && !statusNeeded_ && !cleanupBlocked_
+    const bool ready = !repairSession_ && helloReady_ && !statusNeeded_ && !cleanupBlocked_ && !availabilityIpcCheckPending_
         && !development_->failed() && !development_->busy();
     if (ready) { serviceStartBlock_ = DevelopmentCore::StartBlock::None; repairStopFailed_ = false; }
     const bool busy = development_->busy() || serviceCommandProcess_ || linuxServiceProcess_
@@ -6912,6 +6958,13 @@ void MainWindow::updateCoreAvailability() {
         title = tr("Service repair failed");
         message = repairFailure_;
     }
+    if (coreManagementResult_ == ServiceWindowResult::Timeout) {
+        title = tr("Service check timed out");
+        message = tr("Close this window and open it again to check the current status.");
+    } else if (coreManagementResult_ == ServiceWindowResult::Busy) {
+        title = tr("Service operation is still running");
+        message = tr("Open this window again after the operation finishes.");
+    }
     if (coreManagementTitle_) coreManagementTitle_->setText(title);
     if (coreManagement_) coreManagement_->setWindowTitle(tr("Bimeron service"));
     if (settingsAvailability_) settingsAvailability_->setText(message);
@@ -6939,13 +6992,14 @@ void MainWindow::updateCoreAvailability() {
     }
     if (settingsRetry_) {
         settingsRetry_->setText(action);
-        const bool canRestore = repairDiagnosis_.action == ConnectionRepair::Action::Restore;
+        const bool canRestore = coreManagementResult_ == ServiceWindowResult::Current
+            && repairDiagnosis_.action == ConnectionRepair::Action::Restore;
         settingsRetry_->setVisible(canRestore);
         settingsRetry_->setEnabled(canRestore && !busy);
     }
     if (availabilityDetails_) {
         availabilityDetails_->setVisible(!ready && !startupPreparationPending_);
-        availabilityDetails_->setEnabled(!busy);
+        availabilityDetails_->setEnabled(!busy && coreManagementInitiator_ != availabilityDetails_);
     }
     if (interruptedRecoveryButton_) interruptedRecoveryButton_->hide();
     const bool systemControls = !busy && !development_->local() && !development_->failed();
@@ -6961,6 +7015,8 @@ void MainWindow::updateCoreAvailability() {
         serviceRecoveryButton_->setEnabled(!busy);
 #endif
     }
+    if (coreManagementOpenTimer_ && coreManagementOpenTimer_->isActive() && !busy && repairDiagnosis_.cause != Cause::Checking)
+        finishCoreManagementOpen(ServiceWindowResult::Current);
 }
 
 void MainWindow::refreshServiceStatus() {
@@ -7720,7 +7776,13 @@ void MainWindow::applyStartupSetting(bool enabled) {
 #endif
 }
 
+void MainWindow::hideEvent(QHideEvent *event) {
+    cancelCoreManagementOpen();
+    QMainWindow::hideEvent(event);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event) {
+    cancelCoreManagementOpen();
     if (tray_ && tray_->isVisible() && !quitRequested_) {
         hide();
         event->ignore();

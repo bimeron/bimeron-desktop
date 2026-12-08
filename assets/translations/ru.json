@@ -1,4 +1,6 @@
 {
+  "Close this window and open it again to check the current status.": "Закройте окно и откройте его снова, чтобы проверить текущее состояние.",
+  "Open this window again after the operation finishes.": "Откройте окно снова после завершения операции.",
   "Check the Windows service status and event log.": "Проверьте состояние службы и журнал событий Windows.",
   "Starting Bimeron Core": "Запускаем Bimeron Core",
   "Bimeron Core is ready": "Служба Bimeron Core готова",

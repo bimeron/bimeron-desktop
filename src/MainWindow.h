@@ -54,6 +54,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 Q_SIGNALS:
@@ -199,6 +200,12 @@ private:
     DevelopmentCore::StartBlock serviceStartBlock_ = DevelopmentCore::StartBlock::None;
     void updateCoreAvailability();
     void openCoreManagement();
+    void cancelCoreManagementOpen();
+    enum class ServiceWindowResult { Current, Busy, Timeout };
+    void finishCoreManagementOpen(ServiceWindowResult result);
+    QTimer *coreManagementOpenTimer_ = nullptr;
+    QPointer<QPushButton> coreManagementInitiator_;
+    ServiceWindowResult coreManagementResult_ = ServiceWindowResult::Current;
     void startRepairSession();
     void connectRepairSession();
     void readRepairSession();
@@ -216,6 +223,7 @@ private:
     int repairEventCount_ = 0;
     using RecoveryAction = ConnectionRepair::Action;
     bool availabilityIpcCheckPending_ = false;
+    bool availabilityIpcCheckQueued_ = false;
     ConnectionRepair::Snapshot repairSnapshot_;
     std::function<void(ConnectionRepair::Snapshot &)> repairSnapshotTest_;
     ConnectionRepair::Diagnosis repairDiagnosis_{ConnectionRepair::Cause::Checking, RecoveryAction::None, ConnectionRepair::Phase::Diagnosing};
@@ -251,7 +259,7 @@ private:
     RecoveryAction recoveryAction_ = RecoveryAction::None;
     QDialog *coreManagement_ = nullptr;
     QPushButton *coreManagementClose_ = nullptr;
-    void retryCoreAvailability();
+    bool retryCoreAvailability();
     void beginAvailabilityVerification(bool preserveAutoConnect = false);
     void advanceStartupPreparation(std::function<void()> start = {});
     void finishStartupPreparation(bool success, const QString &diagnostic = {});
