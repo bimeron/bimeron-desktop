@@ -2258,14 +2258,25 @@ struct ConnectionManagementTest {
             require(dialog->size() == narrowExpanded && !details->isHidden(), "emergency refresh preserves size and details");
         }
         stale = false;
+        window.sessionActive_ = true; // The last IPC status may predate the SCM stop.
         window.setProperty("emergencyFixtureStopped", true);
         again->click();
         require(start->isHidden(), "service start is hidden during a check");
         require(waitFor([&] { return start->isVisible(); }), "fresh stopped SCM exposes service start");
         require(title->text() == MainWindow::tr("Bimeron Core is stopped") && dialog->size() == narrowExpanded,
                 "stopped service preserves emergency geometry");
+        window.manualServiceStartPending_ = true;
+        again->click();
+        require(start->isVisible() && !start->isEnabled(),
+                "a pending guarded start keeps the emergency action visible and disabled");
+        require(waitFor([&] { return again->isEnabled(); }), "service check completes during guarded start");
+        window.manualServiceStartPending_ = false;
+        again->click();
+        require(waitFor([&] { return start->isEnabled() && start->isVisible(); }),
+                "retry becomes available after a fresh stopped observation");
         start->click();
         require(title->text() == MainWindow::tr("Service start canceled"), "canceled service start is explicit");
+        window.sessionActive_ = false;
         window.setProperty("emergencyFixtureStopped", false);
         again->click();
         require(waitFor([&] { return again->isEnabled(); }) && start->isHidden(),
@@ -4410,6 +4421,7 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         window.startupPreparationPending_ = false;
         window.probeTestMode_ = "valid";
+        window.repairCommandTest_ = [](const QStringList &) {};
         window.pages_->setCurrentIndex(1);
         window.show();
         auto *open = window.findChild<QPushButton *>("openCoreManagement");
@@ -4468,12 +4480,12 @@ struct ConnectionManagementTest {
                 && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled() && open->isEnabled(),
                 "a fresh failure opens the window with the repair action");
 #ifdef Q_OS_WIN
-        footer->setFixedWidth(qMax(recovery->sizeHint().width() + details->sizeHint().width(),
-                                   close->sizeHint().width() + window.settingsRetry_->sizeHint().width()) + 8);
-        require(waitFor([&] { return close->y() > recovery->y(); })
-                && recovery->y() == details->y() && close->y() == window.settingsRetry_->y()
+        footer->setFixedWidth(340);
+        require(waitFor([&] { return recovery->parentWidget() != footer && close->y() == details->y(); })
+                && recovery->mapTo(window.coreManagement_, QPoint()).y() < details->mapTo(window.coreManagement_, QPoint()).y()
+                && close->y() == window.settingsRetry_->y()
                 && footer->rect().contains(window.settingsRetry_->geometry()),
-                "narrow service footer wraps the right group together without clipping");
+                "primary service action moves recovery above the single-row footer");
         footer->setMinimumWidth(0);
         footer->setMaximumWidth(QWIDGETSIZE_MAX);
 #endif
@@ -4504,6 +4516,35 @@ struct ConnectionManagementTest {
         require(waitFor([&] { return !window.availabilityIpcCheckPending_; }) && window.settingsRetry_->isHidden(),
                 "late failure does not replace the timeout outcome");
         window.coreManagement_->reject();
+#ifdef Q_OS_WIN
+        window.core_.cancel();
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        window.helloReady_ = false;
+        window.statusNeeded_ = true;
+        QStringList starts;
+        window.repairInspectionTest_ = [](auto done) { done({DevelopmentCore::StartBlock::None, {}}); };
+        window.repairCommandTest_ = [&](const QStringList &command) { starts.append(command.join(' ')); };
+        window.requestServiceStart();
+        require(starts == QStringList{"service start"} && window.manualServiceStartPending_
+                && !window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled(),
+                "guarded start dispatches once and immediately disables the visible action");
+        window.serviceObservation_ = MainWindow::ServiceObservation::Transitional;
+        window.updateCoreAvailability();
+        window.requestServiceStart();
+        require(starts.size() == 1 && window.manualServiceStartPending_, "SCM transition cannot trigger a second start");
+        window.finishServiceCommand(0);
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.updateCoreAvailability();
+        require(window.manualServiceStartPending_ && !window.settingsRetry_->isEnabled(),
+                "running SCM and helper success still wait for fresh IPC");
+        answer("hello", true);
+        require(waitFor([&] { return window.helloReady_; }) && window.manualServiceStartPending_,
+                "fresh hello alone cannot complete a start");
+        window.handleReply("status", QJsonObject{{"instance", "fresh-service"},
+            {"status", QJsonObject{{"State", "disconnected"}}}});
+        require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
+                "fresh status completes start and hides the action");
+#endif
     }
 
     static void serviceDialogPlacement() {

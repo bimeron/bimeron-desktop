@@ -194,8 +194,13 @@ private:
     void pollServiceCommand();
     void finishServiceCommand(int exitCode, const QString &details = {});
     void refreshServiceStatus();
+#ifdef Q_OS_WIN
+    bool installedStoppedService() const;
+    bool serviceStartLocationTrusted() const;
+#endif
     void requestServiceStart();
     bool manualStartInspection_ = false;
+    bool manualServiceStartPending_ = false;
     DevelopmentCore::StartBlock serviceStartBlock_ = DevelopmentCore::StartBlock::None;
     void updateCoreAvailability();
     void openCoreManagement();
@@ -291,7 +296,6 @@ private:
     void recoverNetwork();
 #ifdef Q_OS_WIN
     QPointer<QDialog> emergencyRecovery_;
-    bool emergencyStartPending_ = false;
 #endif
     void applyStartupSetting(bool enabled);
     void editProfile(int row);
