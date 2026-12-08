@@ -7021,6 +7021,9 @@ void MainWindow::updateCoreAvailability() {
     QString action;
     recoveryAction_ = repairDiagnosis_.action;
     using Cause = ConnectionRepair::Cause;
+#ifdef Q_OS_WIN
+    const bool repairBrokerAvailable = repairCommandTest_ || !TrustedCore::repairExecutable().isEmpty();
+#endif
     switch (repairDiagnosis_.cause) {
     case Cause::Checking:
         title = repairDiagnosis_.phase == ConnectionRepair::Phase::Executing
@@ -7068,7 +7071,14 @@ void MainWindow::updateCoreAvailability() {
         message = tr("Start the service and allow the operating system permission prompt. Readiness will be verified without connecting a profile."); break;
     case Cause::Unresponsive:
         title = tr("Service is running but not responding");
-        message = tr("Restore verifies ownership, stops the service safely and checks cleanup before restarting."); break;
+#ifdef Q_OS_WIN
+        message = repairBrokerAvailable
+            ? tr("Service repair checks ownership and asks for consent before stopping or changing the service.")
+            : tr("The trusted repair component is unavailable. Ask an administrator to install the official Bimeron package with the repair component.");
+#else
+        message = tr("Restore verifies ownership, stops the service safely and checks cleanup before restarting.");
+#endif
+        break;
     case Cause::Transition:
         title = tr("Service is changing state");
         message = tr("Restore checks the pending operation within a bounded repair session."); break;
@@ -7164,7 +7174,7 @@ void MainWindow::updateCoreAvailability() {
             && repairDiagnosis_.action == ConnectionRepair::Action::Restore;
         #ifdef Q_OS_WIN
         const bool available = stoppedService ? canStartService && coreManagementResult_ == ServiceWindowResult::Current
-            : canRestore && (!TrustedCore::repairExecutable().isEmpty() || repairCommandTest_);
+            : canRestore && repairBrokerAvailable;
         settingsRetry_->setProperty("plainServiceStart", stoppedService || manualServiceStartPending_);
         if (!stoppedService && available && !repairCommandTest_)
             settingsRetry_->setText(tr("Restore service"));
@@ -7202,8 +7212,10 @@ void MainWindow::updateCoreAvailability() {
                     : serviceRecoveryButton_);
             }
         }
-        serviceRecoveryButton_->setVisible(!development_->local());
-        serviceRecoveryButton_->setEnabled(!development_->local());
+        const bool showNetworkRecovery = !development_->local()
+            && repairDiagnosis_.cause != Cause::Unresponsive;
+        serviceRecoveryButton_->setVisible(showNetworkRecovery);
+        serviceRecoveryButton_->setEnabled(showNetworkRecovery);
 #else
         serviceRecoveryButton_->setVisible(repairDiagnosis_.cause == ConnectionRepair::Cause::Cleanup);
         serviceRecoveryButton_->setEnabled(!busy);

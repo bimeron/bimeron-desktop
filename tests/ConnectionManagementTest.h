@@ -1,5 +1,6 @@
 #pragma once
 #include "GeoSitePicker.h"
+#include "TrustedCore.h"
 #include "ProfileFlag.h"
 #include "XraySubscription.h"
 
@@ -2346,6 +2347,27 @@ struct ConnectionManagementTest {
         require(!diagnosticWindow->isVisible() && window.coreManagement_ == existingServiceWindow
                 && existingServiceWindow->isVisible() && !window.repairSession_,
                 "diagnostics returns to the existing service window without starting repair");
+        window.invalidateConnection();
+        window.availabilityIpcCheckPending_ = false;
+        window.availabilityIpcCheckQueued_ = false;
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.availabilityFailure_ = CoreClient::Failure::Timeout;
+        window.repairSnapshotTest_ = [](auto &snapshot) {
+            snapshot.helperAvailable = true;
+            snapshot.helperTrusted = true;
+        };
+        window.updateCoreAvailability();
+        require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::Unresponsive
+                && window.serviceRecoveryButton_->isHidden(), "unresponsive service never links back to network recovery");
+        if (TrustedCore::repairExecutable().isEmpty()) {
+            require(window.settingsRetry_->isHidden() && window.settingsAvailability_->text().contains("trusted repair component"),
+                    "missing broker explains why repair is unavailable");
+        }
+        window.repairCommandTest_ = [](const QStringList &) {};
+        window.updateCoreAvailability();
+        require(window.settingsRetry_->isVisible() && window.settingsRetry_->isEnabled()
+                && !window.settingsAvailability_->text().contains("unavailable"),
+                "a trusted repair path exposes the existing consent action");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
     }

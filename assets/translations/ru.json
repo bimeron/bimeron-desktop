@@ -3024,6 +3024,8 @@
   "The Core control server could not be verified; nothing was sent (control_server_untrusted): %1": "Не удалось проверить сервер управления Core, запрос не отправлен (control_server_untrusted): %1",
   "Service is changing state": "Служба меняет состояние",
   "Service is running but not responding": "Служба работает, но не отвечает",
+  "Service repair checks ownership and asks for consent before stopping or changing the service.": "Восстановление проверит принадлежность службы и запросит согласие перед её остановкой или изменением.",
+  "The trusted repair component is unavailable. Ask an administrator to install the official Bimeron package with the repair component.": "Доверенный компонент восстановления недоступен. Попросите администратора установить официальный пакет Bimeron с этим компонентом.",
   "Service state could not be determined": "Не удалось определить состояние службы",
   "Start the service and allow the operating system permission prompt. Readiness will be verified without connecting a profile.": "Запустите службу и подтвердите запрос разрешения операционной системы. Готовность будет проверена без подключения профиля.",
   "Starting another service is blocked. Inspect the failed stop in the operating system service manager; do not force termination.": "Запуск другой службы заблокирован. Проверьте ошибку остановки в диспетчере служб операционной системы; не завершайте процесс принудительно.",
