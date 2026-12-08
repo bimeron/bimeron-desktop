@@ -20,6 +20,8 @@
 #include <QSet>
 #include <QJsonArray>
 #include <QDialog>
+#include <functional>
+#include <optional>
 
 class QProgressBar;
 class QTabWidget;
@@ -32,6 +34,7 @@ class QProcess;
 class QSystemTrayIcon;
 class QTimer;
 class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QStackedWidget;
 class QTextEdit;
@@ -53,6 +56,9 @@ protected:
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
+Q_SIGNALS:
+    void subscriptionUpdateAvailable();
+
 private:
     friend struct ConnectionManagementTest;
     friend struct StartupPreparationTest;
@@ -68,7 +74,18 @@ private:
                             QString *feedback = nullptr, const Subscription *snapshot = nullptr);
     bool createXrayProfile(QWidget *parent, const Subscription *saved = nullptr, int editIndex = -1);
     void editSubscription(int index);
-    void refreshSubscription(int index);
+    void refreshSubscription(int index, QWidget *parent = nullptr);
+    enum class SubscriptionUpdateStart { Started, Joined, Deferred, Rejected };
+    using SubscriptionUpdateDone = std::function<void(const QString &error, bool changed, bool selectionLost,
+                                                     bool cancelled)>;
+    SubscriptionUpdateStart startSubscriptionUpdate(int index, const QString &location, QWidget *parent,
+        SubscriptionUpdateDone done, std::optional<int> intervalHours = std::nullopt);
+    void renderSubscriptionRow(QListWidgetItem *item, const Subscription &source);
+    void renderOpenSubscription();
+    void finishSubscriptionUpdate(const QString &error = {}, bool changed = false, bool selectionLost = false,
+                                  bool cancelled = true);
+    void scheduleSubscriptionRefresh();
+    void runScheduledSubscriptionRefresh();
     bool saveSubscriptions(QList<Subscription> sources, QString *feedback = nullptr);
     void openSubscription(int index);
     void closeSubscription();
@@ -80,6 +97,7 @@ private:
     bool xraySourceSyntaxSupported() const;
     QJsonArray coreSubscriptionEntries(const QByteArray &payload, int entries) const;
     bool validateSubscription(Subscription &source, QString &error) const;
+    bool finishSubscriptionValidation(Subscription &source, const QJsonArray &results, bool coreSupported, QString &error) const;
     QByteArray coreSubscriptionCommand(const QString &command, const QByteArray &input, qsizetype maxOutput) const;
     void startSubscription(int index);
     void populateAutoConnectSelector();
@@ -281,9 +299,12 @@ private:
     CoreClient endpointPingClient_;
     CoreUpdater updater_{this};
     QList<Subscription> subscriptions_;
+    QTimer *subscriptionRefreshTimer_ = nullptr;
     int openSubscription_ = -1;
     int subscriptionReturnScroll_ = 0;
     bool subscriptionBusy_ = false;
+    bool subscriptionEditorOpen_ = false;
+    QObject *subscriptionUpdate_ = nullptr;
     QListWidget *profileList_ = nullptr;
     QListWidget *subscriptionList_ = nullptr;
     QLabel *subscriptionHeader_ = nullptr;

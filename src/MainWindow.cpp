@@ -53,6 +53,7 @@
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -556,14 +557,32 @@ void discardProcess(QProcess *process, QObject *owner) {
     process->kill();
 }
 
+struct SubscriptionUpdateJob : QObject {
+    using QObject::QObject;
+    using Done = std::function<void(const QString &, bool, bool, bool)>;
+    QList<Done> observers;
+    QUuid sourceId;
+    QString location;
+    SubscriptionRefresh refresh;
+    std::optional<int> intervalHours;
+    Subscription candidate;
+    QNetworkReply *reply = nullptr;
+    QProcess *process = nullptr;
+    QPointer<QDialog> progress;
+};
+
 }
 
 MainWindow::~MainWindow() {
+    subscriptionRefreshTimer_->stop();
     // QWidget can emit a focus change after MainWindow's profile data is destroyed.
     disconnect(qApp, &QApplication::focusChanged, profileList_, nullptr);
+    quitRequested_ = true;
+    finishSubscriptionUpdate();
     // Children are destroyed after this body; stop callbacks and reap running
     // helpers here so their destructors never see a live process.
-    for (auto *process : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
+    for (auto *process : findChildren<QProcess *>()) {
+        if (process->parent() != this && !dynamic_cast<SubscriptionUpdateJob *>(process->parent())) continue;
         if (process->state() == QProcess::NotRunning) continue;
         process->disconnect();
         process->kill();
@@ -795,6 +814,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     });
     QString subscriptionError;
     subscriptions_ = store_.loadSubscriptions(&subscriptionError);
+    subscriptionRefreshTimer_ = new QTimer(this);
+    subscriptionRefreshTimer_->setSingleShot(true);
+    subscriptionRefreshTimer_->setTimerType(Qt::PreciseTimer);
+    connect(subscriptionRefreshTimer_, &QTimer::timeout, this, &MainWindow::runScheduledSubscriptionRefresh);
+    connect(this, &MainWindow::subscriptionUpdateAvailable, this, [this] {
+        if (!subscriptionRefreshTimer_->isActive()) scheduleSubscriptionRefresh();
+    });
+    scheduleSubscriptionRefresh();
     if (!subscriptionError.isEmpty()) appendLog(subscriptionError);
     refreshProfiles();
     geoDataUpdater_ = new GeoDataUpdater([this] { return validationExecutable_; }, [this] { return profiles_; }, this);
@@ -2038,6 +2065,23 @@ void MainWindow::editProfile(int row) {
 }
 
 namespace {
+QNetworkRequest subscriptionRequest(const QUrl &url) {
+    QNetworkRequest request(url);
+    if (url.host() == "localhost" && QCoreApplication::arguments().contains("--visual-check")) {
+        const QString fixtureCa = qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA");
+        if (!fixtureCa.isEmpty()) {
+            auto tls = request.sslConfiguration();
+            tls.addCaCertificates(QSslCertificate::fromPath(fixtureCa));
+            request.setSslConfiguration(tls);
+        }
+    }
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setRawHeader("Accept", "application/json");
+    return request;
+}
+
 QByteArray readSubscription(QWidget *parent, const QString &location, bool remote, QString *error) {
     if (!remote) {
         const auto bytes = XraySubscription::readSourceFile(location);
@@ -2052,19 +2096,7 @@ QByteArray readSubscription(QWidget *parent, const QString &location, bool remot
         return {};
     }
     QNetworkAccessManager network;
-    QNetworkRequest request(url);
-    if (url.host() == "localhost" && QCoreApplication::arguments().contains("--visual-check")) {
-        const QString fixtureCa = qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA");
-        if (!fixtureCa.isEmpty()) {
-            auto tls = request.sslConfiguration();
-            tls.addCaCertificates(QSslCertificate::fromPath(fixtureCa));
-            request.setSslConfiguration(tls);
-        }
-    }
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
-    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
-    request.setRawHeader("Accept", "application/json");
+    const auto request = subscriptionRequest(url);
     auto *reply = network.get(request);
     reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
     QDialog progress(parent);
@@ -2156,27 +2188,42 @@ QJsonArray MainWindow::coreSubscriptionEntries(const QByteArray &payload, int en
         coreSubscriptionCommand("import", input, 2 * XraySubscription::MaxBytes), entries);
 }
 
+namespace {
+void applySubscriptionPreview(Subscription &source, const QByteArray &output, QJsonArray &results) {
+    const auto preview = XraySubscription::sourcePreview(output);
+    if (XraySubscription::parse(source.payload, true).isEmpty()) source.normalized = preview.normalized;
+    source.entries = preview.entries;
+    source.single = preview.single;
+    results = preview.results;
+}
+
+void projectSubscription(Subscription &source) {
+    source.entries = XraySubscription::parse(source.payload, true);
+    source.single = XraySubscription::sourceStart(source.payload) == '{';
+}
+}
+
 bool MainWindow::validateSubscription(Subscription &source, QString &error) const {
     QJsonArray results;
-    if (xraySourceSyntaxSupported() && !source.payload.isEmpty() && source.payload.size() <= XraySubscription::MaxBytes) {
-        const auto output = coreSubscriptionCommand("preview", source.payload, XraySubscription::MaxPreviewBytes);
-        const auto preview = XraySubscription::sourcePreview(output);
-        if (XraySubscription::parse(source.payload, true).isEmpty())
-            source.normalized = preview.normalized;
-        source.entries = preview.entries;
-        source.single = preview.single;
-        results = preview.results;
+    const bool preview = xraySourceSyntaxSupported() && !source.payload.isEmpty()
+        && source.payload.size() <= XraySubscription::MaxBytes;
+    if (preview) {
+        applySubscriptionPreview(source, coreSubscriptionCommand("preview", source.payload, XraySubscription::MaxPreviewBytes), results);
     } else {
-        source.entries = XraySubscription::parse(source.payload, true);
-        source.single = XraySubscription::sourceStart(source.payload) == '{';
+        projectSubscription(source);
         if (xrayValidationSupported() && !source.entries.isEmpty())
             results = coreSubscriptionEntries(source.payload, source.entries.size());
     }
+    return finishSubscriptionValidation(source, results, xrayValidationSupported(), error);
+}
+
+bool MainWindow::finishSubscriptionValidation(Subscription &source, const QJsonArray &results,
+                                                bool coreSupported, QString &error) const {
     if (source.entries.isEmpty()) {
         error = tr("Enter a valid Xray JSON object or nonempty array (limit: 4 MiB).");
         return false;
     }
-    if (xrayValidationSupported() && results.isEmpty()) {
+    if (coreSupported && results.isEmpty()) {
         error = tr("Core could not validate this Xray JSON source.");
         return false;
     }
@@ -2198,7 +2245,8 @@ bool MainWindow::validateSubscription(Subscription &source, QString &error) cons
 
 bool MainWindow::importSubscription(const QString &location, bool remote, QString name, QByteArray text,
                                     QString *feedback, const Subscription *snapshot) {
-    if (subscriptionBusy_ || openSubscription_ >= 0) return false;
+    if (subscriptionBusy_ || subscriptionUpdate_ || openSubscription_ >= 0) return false;
+    const auto available = qScopeGuard([this] { if (!quitRequested_) emit subscriptionUpdateAvailable(); });
     const QScopedValueRollback busy(subscriptionBusy_, true);
     const QString title = remote ? tr("Import subscription") : tr("Import Xray JSON");
     const auto showError = [&](const QString &message) {
@@ -2208,6 +2256,7 @@ bool MainWindow::importSubscription(const QString &location, bool remote, QStrin
     QString error;
     Subscription source = snapshot ? *snapshot : Subscription{};
     if (snapshot) {
+        source.refresh = {};
         source.diagnostics.resize(source.entries.size());
         source.runtimeId = QUuid::createUuid();
     } else {
@@ -2262,7 +2311,8 @@ void MainWindow::updateProfileActions() {
     const int index = selectedSubscription();
     const bool source = index >= 0;
     const bool group = source && !subscriptions_[index].single;
-    const bool refreshable = group && !subscriptions_[index].location.isEmpty();
+    const bool refreshable = source && (group || subscriptions_[index].remote)
+        && !subscriptions_[index].location.isEmpty();
     if (openListButton_) openListButton_->setVisible(group);
     if (removeProfileButton_) removeProfileButton_->setEnabled(item && item->isSelected());
     const QWidget *focus = QApplication::focusWidget();
@@ -2292,20 +2342,26 @@ void MainWindow::rebuildSubscriptionRows() {
         auto *item = new QListWidgetItem(statusDot(QColor("#94a3b8")), {}, profileList_);
         item->setData(SubscriptionRole, index);
         item->setSizeHint(QSize(0, 50));
-        if (source.single) {
-            const auto entry = source.entries.first();
-            setProfileRowText(item, source.name,
-                tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
-        } else {
-            const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
-                : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
-            const auto group = ProfileFlag::fromName(source.name, false);
-            item->setText(group.name + '\n' + selection.name);
-            if (!group.icon.isNull()) item->setData(ProfileFlagRole, group.icon);
-            if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
-            item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
-                : tr("Press Right to open the list or F5 to refresh."));
-        }
+        renderSubscriptionRow(item, source);
+    }
+}
+
+void MainWindow::renderSubscriptionRow(QListWidgetItem *item, const Subscription &source) {
+    item->setData(ProfileFlagRole, QVariant{});
+    item->setData(SelectedProfileFlagRole, QVariant{});
+    if (source.single) {
+        const auto entry = source.entries.first();
+        setProfileRowText(item, source.name,
+            tr("%1 → %2").arg(XraySubscription::protocolLabel(entry), tr("System VPN")));
+    } else {
+        const ProfileFlag selection = source.selected < 0 ? ProfileFlag{tr("Choose a profile"), {}}
+            : ProfileFlag::fromName(XraySubscription::entryName(source.entries[source.selected], source.selected));
+        const auto group = ProfileFlag::fromName(source.name, false);
+        item->setText(group.name + '\n' + selection.name);
+        if (!group.icon.isNull()) item->setData(ProfileFlagRole, group.icon);
+        if (!selection.icon.isNull()) item->setData(SelectedProfileFlagRole, selection.icon);
+        item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
+            : tr("Press Right to open the list or F5 to refresh."));
     }
 }
 
@@ -2314,6 +2370,16 @@ void MainWindow::openSubscription(int index) {
     subscriptionReturnScroll_ = profileList_->verticalScrollBar()->value();
     profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
     openSubscription_ = index;
+    renderOpenSubscription();
+    profileLists_->setCurrentIndex(1);
+    profileActions_->setCurrentIndex(1);
+    subscriptionList_->setFocus();
+    updateConnectionButton();
+}
+
+void MainWindow::renderOpenSubscription() {
+    const int index = openSubscription_;
+    const int scroll = subscriptionList_->verticalScrollBar()->value();
     const auto &source = subscriptions_[index];
     const QSignalBlocker restoring(subscriptionList_);
     subscriptionList_->clear();
@@ -2332,11 +2398,8 @@ void MainWindow::openSubscription(int index) {
     }
     subscriptionHeader_->setText(source.name.simplified());
     subscriptionHeader_->setToolTip(subscriptionHeader_->text());
-    profileLists_->setCurrentIndex(1);
-    profileActions_->setCurrentIndex(1);
-    subscriptionList_->setFocus();
     subscriptionList_->setCurrentRow(source.selected, QItemSelectionModel::ClearAndSelect);
-    updateConnectionButton();
+    subscriptionList_->verticalScrollBar()->setValue(scroll);
 }
 
 void MainWindow::closeSubscription() {
@@ -2359,7 +2422,71 @@ bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedbac
         return false;
     }
     subscriptions_ = std::move(sources);
+    scheduleSubscriptionRefresh();
     return true;
+}
+
+void MainWindow::scheduleSubscriptionRefresh() {
+    if (!quitRequested_) subscriptionRefreshTimer_->start(0);
+}
+
+void MainWindow::runScheduledSubscriptionRefresh() {
+    if (quitRequested_) return;
+    const auto now = QDateTime::currentDateTimeUtc();
+    qsizetype next = -1;
+    QDateTime deadline;
+    for (qsizetype i = 0; i < subscriptions_.size(); ++i) {
+        const auto &source = subscriptions_.at(i);
+        const auto &refresh = source.refresh;
+        if (!source.remote || !SubscriptionRefresh::validInterval(refresh.intervalHours)
+            || refresh.intervalHours == 0 || !XraySubscription::validUrl(QUrl(source.location, QUrl::StrictMode)))
+            continue;
+        const auto due = refresh.nextDue.isValid() ? refresh.nextDue : now;
+        if (next < 0 || due < deadline) {
+            next = i;
+            deadline = due;
+        }
+    }
+    if (next < 0) return;
+    if (deadline > now) {
+        // Recheck wall time after sleep even on platforms whose Qt timer pauses in suspend.
+        subscriptionRefreshTimer_->start(int(qMin<qint64>(now.msecsTo(deadline), 60000)));
+        return;
+    }
+    const auto &source = subscriptions_.at(next);
+    const auto location = source.location;
+    // A deferred start resumes when the job or editor signals availability.
+    startSubscriptionUpdate(int(next), location, nullptr,
+        [this, id = source.runtimeId, location, refresh = source.refresh](
+            const QString &error, bool, bool, bool cancelled) {
+            if (cancelled) {
+                subscriptionRefreshTimer_->start(1000);
+                return;
+            }
+            if (!error.isEmpty()) {
+                const auto current = std::find_if(subscriptions_.cbegin(), subscriptions_.cend(),
+                    [&](const Subscription &saved) {
+                        return saved.runtimeId == id && saved.remote && saved.location == location
+                            && saved.refresh == refresh;
+                    });
+                if (current != subscriptions_.cend()) {
+                    const auto row = current - subscriptions_.cbegin();
+                    auto retry = refresh;
+                    constexpr int delays[] = {300, 900, 1800, 3600};
+                    retry.retryDelaySeconds = *std::upper_bound(
+                        std::begin(delays), std::prev(std::end(delays)), refresh.retryDelaySeconds);
+                    retry.nextDue = QDateTime::currentDateTimeUtc().addSecs(retry.retryDelaySeconds);
+                    auto sources = subscriptions_;
+                    sources[row].refresh = retry;
+                    QString writeError;
+                    if (!saveSubscriptions(std::move(sources), &writeError)) {
+                        subscriptions_[row].refresh = retry;
+                        appendLog(tr("Could not save the automatic subscription retry deadline."));
+                    }
+                }
+            }
+            scheduleSubscriptionRefresh();
+        });
 }
 
 namespace {
@@ -2372,12 +2499,18 @@ int restoredSubscriptionSelection(const Subscription &source, const Subscription
 }
 
 void MainWindow::editSubscription(int index) {
-    if (subscriptionBusy_ || openSubscription_ >= 0 || index < 0 || index >= subscriptions_.size()) return;
-    const Subscription saved = subscriptions_.at(index);
+    if (subscriptionBusy_ || subscriptionEditorOpen_ || openSubscription_ >= 0
+        || index < 0 || index >= subscriptions_.size()) return;
+    Subscription saved = subscriptions_.at(index);
+    auto *job = static_cast<SubscriptionUpdateJob *>(subscriptionUpdate_);
+    if (job && (job->progress || job->sourceId != saved.runtimeId)) return;
     if (!saved.remote) {
-        if (saved.location.isEmpty()) createXrayProfile(this, &saved, index);
+        if (!job && saved.location.isEmpty()) createXrayProfile(this, &saved, index);
         return;
     }
+    const auto available = qScopeGuard([this] { if (!quitRequested_) emit subscriptionUpdateAvailable(); });
+    const QScopedValueRollback editing(subscriptionEditorOpen_, true);
+    if (job) finishSubscriptionUpdate();
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Edit subscription"));
     dialog.setMinimumWidth(440);
@@ -2390,6 +2523,21 @@ void MainWindow::editSubscription(int index) {
     label->setBuddy(url);
     layout->addWidget(label);
     layout->addWidget(url);
+    auto *intervalLabel = new QLabel(tr("Refresh interval"));
+    auto *interval = new QComboBox;
+    interval->setObjectName("subscriptionRefreshInterval");
+    interval->addItem(tr("Manual"), 0);
+    interval->addItem(tr("Every hour"), 1);
+    interval->addItem(tr("Every 6 hours"), 6);
+    interval->addItem(tr("Every day"), 24);
+    interval->setCurrentIndex(interval->findData(saved.refresh.intervalHours));
+    intervalLabel->setBuddy(interval);
+    auto *intervalHint = new QLabel(tr("Automatic refresh runs in the background while Desktop is open."));
+    intervalHint->setWordWrap(true);
+    interval->setAccessibleDescription(intervalHint->text());
+    layout->addWidget(intervalLabel);
+    layout->addWidget(interval);
+    layout->addWidget(intervalHint);
     auto *feedback = new QLabel;
     feedback->setObjectName("subscriptionEditError");
     feedback->setWordWrap(true);
@@ -2403,6 +2551,8 @@ void MainWindow::editSubscription(int index) {
     clone->setObjectName("cloneSubscription");
     clone->setFocusPolicy(Qt::StrongFocus);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    auto *refresh = buttons->addButton(tr("Update now"), QDialogButtonBox::ActionRole);
+    refresh->setObjectName("refreshSubscriptionNow");
     auto *actions = new QHBoxLayout;
     actions->addWidget(clone);
     actions->addStretch();
@@ -2410,92 +2560,309 @@ void MainWindow::editSubscription(int index) {
     layout->addLayout(actions);
 
     connect(url, &QLineEdit::textChanged, feedback, &QWidget::hide);
+    connect(interval, &QComboBox::currentIndexChanged, feedback, &QWidget::hide);
+    connect(url, &QLineEdit::textChanged, refresh, [&, refresh](const QString &text) {
+        refresh->setEnabled(text.trimmed() == saved.location);
+    });
+    connect(refresh, &QPushButton::clicked, &dialog, [&, this] {
+        refreshSubscription(index, &dialog);
+    });
     connect(clone, &QToolButton::clicked, &dialog, [&] {
-        if (createXrayProfile(&dialog, &saved)) dialog.accept();
+        const auto snapshot = subscriptions_.at(index);
+        if (createXrayProfile(&dialog, &snapshot)) dialog.accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         const QString location = url->text().trimmed();
+        const int hours = interval->currentData().toInt();
+        feedback->hide();
         if (location == saved.location) {
-            dialog.accept();
+            if (hours == subscriptions_.at(index).refresh.intervalHours) {
+                dialog.accept();
+                return;
+            }
+            auto sources = subscriptions_;
+            sources[index].refresh.setInterval(hours, QDateTime::currentDateTimeUtc());
+            QString error;
+            if (saveSubscriptions(std::move(sources), &error)) dialog.accept();
+            else {
+                feedback->setText(error);
+                feedback->show();
+            }
             return;
         }
-        const QScopedValueRollback busy(subscriptionBusy_, true);
-        feedback->hide();
-        QString error;
-        Subscription replacement;
-        replacement.payload = readSubscription(&dialog, location, true, &error);
-        if (!replacement.payload.isEmpty() && validateSubscription(replacement, error)) {
-            if (replacement.single != saved.single) {
-                error = saved.single ? tr("Expected an Xray JSON object. The previous profile was retained.")
-                                     : tr("Expected an Xray JSON array. The previous list was retained.");
-            } else {
-                replacement.name = saved.name;
-                replacement.runtimeId = saved.runtimeId;
-                replacement.location = location;
-                replacement.remote = true;
-                replacement.selected = restoredSubscriptionSelection(saved, replacement);
-                auto sources = subscriptions_;
-                sources[index] = replacement;
-                if (saveSubscriptions(std::move(sources), &error)) {
-                    const int scroll = profileList_->verticalScrollBar()->value();
-                    rebuildSubscriptionRows();
-                    profileList_->setCurrentRow(profiles_.size() + index, QItemSelectionModel::ClearAndSelect);
-                    profileList_->verticalScrollBar()->setValue(scroll);
-                    if (saved.selected >= 0 && replacement.selected < 0)
-                        QMessageBox::information(&dialog, tr("Edit subscription"), tr("Choose a profile before connecting again."));
-                    dialog.accept();
+        if (!XraySubscription::validUrl(QUrl(location, QUrl::StrictMode))) {
+            feedback->setText(tr("Enter an HTTPS URL without embedded credentials or a fragment."));
+            feedback->show();
+            return;
+        }
+        startSubscriptionUpdate(index, location, &dialog,
+            [this, &dialog, feedback](const QString &error, bool, bool selectionLost, bool cancelled) {
+                if (cancelled) return;
+                if (!error.isEmpty()) {
+                    feedback->setText(error);
+                    feedback->show();
                     return;
                 }
-            }
-        }
-        if (!error.isEmpty()) {
-            feedback->setText(error);
-            feedback->show();
-        }
+                if (selectionLost)
+                    QMessageBox::information(&dialog, tr("Edit subscription"), tr("Choose a profile before connecting again."));
+                dialog.accept();
+            }, hours);
     });
     url->setFocus();
     dialog.exec();
 }
 
-void MainWindow::refreshSubscription(int index) {
-    if (subscriptionBusy_ || index < 0 || index >= subscriptions_.size()) return;
-    const QScopedValueRollback busy(subscriptionBusy_, true);
-    const auto &source = subscriptions_[index];
-    if (source.location.isEmpty() || source.single) return;
-    QString error;
-    Subscription refreshed;
-    refreshed.payload = readSubscription(this, source.location, source.remote, &error);
-    if (refreshed.payload.isEmpty() || !validateSubscription(refreshed, error)) {
-        if (!error.isEmpty()) QMessageBox::warning(this, tr("Refresh subscription"), error);
+void MainWindow::refreshSubscription(int index, QWidget *parent) {
+    if (quitRequested_ || index < 0 || index >= subscriptions_.size()) return;
+    if (!parent) parent = this;
+    const auto &source = subscriptions_.at(index);
+    if (source.remote && !XraySubscription::validUrl(QUrl(source.location, QUrl::StrictMode))) {
+        QMessageBox::warning(parent, tr("Refresh subscription"),
+            tr("Enter an HTTPS URL without embedded credentials or a fragment."));
         return;
     }
-    if (refreshed.single) {
-        QMessageBox::warning(this, tr("Refresh subscription"), tr("Expected an Xray JSON array. The previous list was retained."));
-        return;
-    }
-    const auto &entries = refreshed.entries;
-    const auto &diagnostics = refreshed.diagnostics;
-    const int selected = restoredSubscriptionSelection(source, refreshed);
-    if (refreshed.payload == source.payload && selected == source.selected && diagnostics == source.diagnostics) {
-        QMessageBox::information(this, tr("Refresh subscription"), tr("The subscription is up to date."));
-        return;
-    }
-    const bool selectionLost = source.selected >= 0 && selected < 0;
-    auto sources = subscriptions_;
-    sources[index].entries = entries;
-    sources[index].payload = refreshed.payload;
-    sources[index].normalized = refreshed.normalized;
-    sources[index].selected = selected;
-    sources[index].diagnostics = diagnostics;
-    if (!saveSubscriptions(std::move(sources))) return;
-    const int scroll = profileList_->verticalScrollBar()->value();
-    rebuildSubscriptionRows();
-    profileList_->setCurrentRow(profiles_.size() + index);
-    profileList_->verticalScrollBar()->setValue(scroll);
-    if (selectionLost)
-        QMessageBox::information(this, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
+    startSubscriptionUpdate(index, source.location, parent,
+        [this, parent](const QString &error, bool changed, bool selectionLost, bool cancelled) {
+            if (cancelled) return;
+            if (!error.isEmpty()) QMessageBox::warning(parent, tr("Refresh subscription"), error);
+            else if (!changed) QMessageBox::information(parent, tr("Refresh subscription"), tr("The subscription is up to date."));
+            else if (selectionLost)
+                QMessageBox::information(parent, tr("Refresh subscription"), tr("Choose a profile before connecting again."));
+        });
 }
+
+void MainWindow::finishSubscriptionUpdate(const QString &error, bool changed, bool selectionLost, bool cancelled) {
+    auto *job = static_cast<SubscriptionUpdateJob *>(subscriptionUpdate_);
+    if (!job) return;
+    subscriptionUpdate_ = nullptr;
+    const auto observers = std::move(job->observers);
+    if (job->reply) {
+        job->reply->disconnect(job);
+        if (!job->reply->isFinished()) job->reply->abort();
+    }
+    if (job->progress) {
+        job->progress->hide();
+        job->progress->deleteLater();
+    }
+    auto *process = job->process;
+    if (!process || process->state() == QProcess::NotRunning) {
+        job->deleteLater();
+    } else {
+        process->disconnect(job);
+        QObject::disconnect(process, &QProcess::started, process, nullptr);
+        connect(process, &QProcess::started, process, &QProcess::kill);
+        connect(process, &QProcess::finished, job, &QObject::deleteLater);
+        connect(process, &QProcess::errorOccurred, job, [job](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) job->deleteLater();
+        });
+        process->kill();
+    }
+    const QPointer<MainWindow> window(this);
+    for (const auto &done : observers) {
+        if (!window || quitRequested_) return;
+        done(error, changed, selectionLost, cancelled);
+    }
+    if (window && !quitRequested_) emit subscriptionUpdateAvailable();
+}
+
+MainWindow::SubscriptionUpdateStart MainWindow::startSubscriptionUpdate(int index, const QString &location,
+    QWidget *parent, SubscriptionUpdateDone done, std::optional<int> intervalHours) {
+    using Start = SubscriptionUpdateStart;
+    if (quitRequested_ || index < 0 || index >= subscriptions_.size()) return Start::Rejected;
+    if (subscriptionBusy_ || (!parent && subscriptionEditorOpen_)) return Start::Deferred;
+    const auto &source = subscriptions_.at(index);
+    if (source.location.isEmpty() || (source.single && !source.remote)) return Start::Rejected;
+    auto *job = static_cast<SubscriptionUpdateJob *>(subscriptionUpdate_);
+    const bool joining = job != nullptr;
+    if (joining && (!parent || job->sourceId != source.runtimeId || job->location != location
+                    || job->intervalHours != intervalHours || job->refresh != source.refresh)) return Start::Deferred;
+    if (joining && job->progress) return Start::Deferred;
+
+    const bool remote = source.remote;
+    const QString oldLocation = source.location;
+    const QUrl url(location, QUrl::StrictMode);
+    if (remote && !XraySubscription::validUrl(url)) return Start::Rejected;
+    if (!joining) {
+        job = new SubscriptionUpdateJob(this);
+        job->sourceId = source.runtimeId;
+        job->location = location;
+        job->refresh = source.refresh;
+        job->intervalHours = intervalHours;
+        subscriptionUpdate_ = job;
+    }
+    if (done) {
+        job->observers.append([done = std::move(done), owner = QPointer<QWidget>(parent),
+                                  interactive = parent != nullptr](const QString &error, bool changed,
+                                                                  bool selectionLost, bool cancelled) {
+            if (!interactive || owner) done(error, changed, selectionLost, cancelled);
+        });
+    }
+    if (parent) {
+        auto *progress = new QDialog(parent);
+        job->progress = progress;
+        progress->setWindowTitle(remote && !job->process ? tr("Downloading subscription…") : tr("Validating subscription…"));
+        progress->setMinimumWidth(400);
+        auto *layout = new QVBoxLayout(progress);
+        auto *bar = managedProgressBar();
+        bar->setObjectName("subscriptionDownloadProgress");
+        bar->setAccessibleName(progress->windowTitle());
+        layout->addWidget(bar);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, progress, &QDialog::reject);
+        connect(progress, &QDialog::rejected, job, [this, job] {
+            if (subscriptionUpdate_ == job) finishSubscriptionUpdate();
+        });
+        connect(progress, &QObject::destroyed, job, [this, job] {
+            if (subscriptionUpdate_ == job) finishSubscriptionUpdate();
+        });
+        progress->open();
+    }
+    if (joining) return Start::Joined;
+
+    const auto complete = [this, job, remote, oldLocation, location = job->location, intervalHours](QString error) {
+        if (subscriptionUpdate_ != job) return;
+        const auto found = std::find_if(subscriptions_.cbegin(), subscriptions_.cend(), [&](const Subscription &saved) {
+            return saved.runtimeId == job->sourceId && saved.location == oldLocation
+                && saved.remote == remote && saved.refresh == job->refresh;
+        });
+        if (found == subscriptions_.cend()) {
+            finishSubscriptionUpdate();
+            return;
+        }
+        bool changed = false;
+        bool selectionLost = false;
+        if (error.isEmpty()) {
+            const auto &saved = *found;
+            auto &candidate = job->candidate;
+            if (candidate.single != saved.single) {
+                error = saved.single ? tr("Expected an Xray JSON object. The previous profile was retained.")
+                                     : tr("Expected an Xray JSON array. The previous list was retained.");
+            } else {
+                candidate.selected = restoredSubscriptionSelection(saved, candidate);
+                selectionLost = saved.selected >= 0 && candidate.selected < 0;
+                changed = location != oldLocation || candidate.payload != saved.payload
+                    || candidate.selected != saved.selected || candidate.diagnostics != saved.diagnostics
+                    || candidate.normalized != saved.normalized;
+                if (changed || saved.remote) {
+                    const int row = int(found - subscriptions_.cbegin());
+                    auto sources = subscriptions_;
+                    auto &updated = sources[row];
+                    updated.location = location;
+                    updated.payload = std::move(candidate.payload);
+                    updated.normalized = std::move(candidate.normalized);
+                    updated.entries = std::move(candidate.entries);
+                    updated.diagnostics = std::move(candidate.diagnostics);
+                    updated.selected = candidate.selected;
+                    if (updated.remote) {
+                        if (intervalHours) updated.refresh.intervalHours = *intervalHours;
+                        updated.refresh.recordSuccess(QDateTime::currentDateTimeUtc());
+                    }
+                    if (saveSubscriptions(std::move(sources), &error) && changed) {
+                        renderSubscriptionRow(profileList_->item(profiles_.size() + row), subscriptions_.at(row));
+                        if (openSubscription_ == row) renderOpenSubscription();
+                        updateConnectionButton();
+                    }
+                }
+            }
+        }
+        finishSubscriptionUpdate(error, changed, selectionLost, false);
+    };
+
+    const auto validate = [this, job, complete] {
+        if (subscriptionUpdate_ != job) return;
+        auto &candidate = job->candidate;
+        const bool coreSupported = xrayValidationSupported();
+        const bool preview = xraySourceSyntaxSupported();
+        if (!preview) projectSubscription(candidate);
+        const auto finish = [this, job, complete, coreSupported](const QJsonArray &results) {
+            QString error;
+            finishSubscriptionValidation(job->candidate, results, coreSupported, error);
+            complete(error);
+        };
+        if (!coreSupported || (!preview && candidate.entries.isEmpty())) {
+            finish({});
+            return;
+        }
+        if (job->progress) {
+            job->progress->setWindowTitle(tr("Validating subscription…"));
+            auto *bar = job->progress->findChild<QProgressBar *>();
+            bar->setAccessibleName(job->progress->windowTitle());
+            bar->setRange(0, 0);
+        }
+        auto *process = new QProcess(job);
+        job->process = process;
+        const qsizetype limit = preview ? XraySubscription::MaxPreviewBytes : 2 * XraySubscription::MaxBytes;
+        configureXrayCommand(process, preview ? candidate.payload : XraySubscription::coreSource(candidate.payload), limit);
+        connect(process, &QProcess::finished, job, [job, process, preview, limit, finish](int code, QProcess::ExitStatus status) {
+            QByteArray output;
+            if (status == QProcess::NormalExit && code == 0 && process->bytesAvailable() <= limit)
+                output = process->readAllStandardOutput();
+            QJsonArray results;
+            if (preview) applySubscriptionPreview(job->candidate, output, results);
+            else results = XraySubscription::importedEntries(output, job->candidate.entries.size());
+            finish(results);
+        });
+        connect(process, &QProcess::errorOccurred, job, [finish](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) finish({});
+        });
+        QTimer::singleShot(5000, Qt::PreciseTimer, process, [this, job, process, complete] {
+            if (subscriptionUpdate_ == job && process->state() != QProcess::NotRunning)
+                complete(tr("Core could not validate this Xray JSON source."));
+        });
+        process->start(validationExecutable_, {"subscription", preview ? "preview" : "import"});
+    };
+
+    if (!remote) {
+        QTimer::singleShot(0, job, [this, job, location = job->location, validate, complete] {
+            if (subscriptionUpdate_ != job) return;
+            job->candidate.payload = XraySubscription::readSourceFile(location);
+            if (job->candidate.payload.isEmpty())
+                complete(tr("Could not read an Xray JSON object or nonempty array from the file (limit: 4 MiB)."));
+            else validate();
+        });
+        return Start::Started;
+    }
+
+    auto *network = new QNetworkAccessManager(job);
+    auto *reply = network->get(subscriptionRequest(url));
+    job->reply = reply;
+    reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
+    connect(reply, &QNetworkReply::downloadProgress, job, [job](qint64 received, qint64 total) {
+        if (total <= 0 || !job->progress) return;
+        auto *bar = job->progress->findChild<QProgressBar *>();
+        bar->setRange(0, 1000);
+        bar->setValue(qRound(1000.0 * received / total));
+    });
+    const auto read = [job, reply] {
+        auto &data = job->candidate.payload;
+        data += reply->read(XraySubscription::MaxBytes + 1 - data.size());
+    };
+    connect(reply, &QNetworkReply::readyRead, job, [this, job, read, complete] {
+        read();
+        if (job->candidate.payload.size() > XraySubscription::MaxBytes)
+            complete(tr("Subscription exceeds 4 MiB."));
+    });
+    connect(reply, &QNetworkReply::finished, job, [this, job, reply, read, validate, complete] {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
+            complete(tr("Could not download the subscription over HTTPS."));
+            return;
+        }
+        read();
+        if (job->candidate.payload.size() > XraySubscription::MaxBytes)
+            complete(tr("Subscription exceeds 4 MiB."));
+        else if (job->candidate.payload.isEmpty())
+            complete(tr("The response must contain an Xray JSON object or nonempty array."));
+        else validate();
+    });
+    QTimer::singleShot(20000, Qt::PreciseTimer, reply, [this, job, reply, complete] {
+        if (subscriptionUpdate_ == job && !reply->isFinished()) complete(tr("Subscription download timed out."));
+    });
+    return Start::Started;
+}
+
 
 void MainWindow::addProfile() {
     QDialog dialog(this);
@@ -3044,6 +3411,7 @@ bool MainWindow::createXrayProfile(QWidget *parent, const Subscription *saved, i
         const auto persist = [&] {
             if (editIndex < 0)
                 return importSubscription({}, false, name->text(), snapshot ? QByteArray{} : draft.toUtf8(), &feedback, snapshot);
+            const auto available = qScopeGuard([this] { if (!quitRequested_) emit subscriptionUpdateAvailable(); });
             const QScopedValueRollback busy(subscriptionBusy_, true);
             Subscription replacement = snapshot ? *snapshot : Subscription{};
             if (!snapshot) {
@@ -3241,11 +3609,14 @@ void MainWindow::removeProfile() {
     const int row = profileList_->currentRow();
     if (row < 0 || !profileList_->currentItem()->isSelected()) return;
     const int source = selectedSubscription();
-    if (source >= 0 && (subscriptionBusy_ || openSubscription_ >= 0)) return;
+    const auto *job = static_cast<SubscriptionUpdateJob *>(subscriptionUpdate_);
+    if (source >= 0 && (subscriptionBusy_ || subscriptionEditorOpen_ || (job && job->progress)
+                        || openSubscription_ >= 0)) return;
     if (source < 0 && profileHeldBySession(profiles_[row].id)) {
         QMessageBox::information(this, tr("Profile in use"), tr("Disconnect the active session first."));
         return;
     }
+    const auto sourceId = source >= 0 ? subscriptions_[source].runtimeId : QUuid{};
     const bool group = source >= 0 && !subscriptions_[source].single;
     QString question = group
         ? tr("Remove source “%1” from Desktop?").arg(subscriptions_[source].name)
@@ -3261,9 +3632,13 @@ void MainWindow::removeProfile() {
     confirmation.exec();
     if (confirmation.clickedButton() != confirm) return;
     if (source >= 0) {
-        const int scroll = profileList_->verticalScrollBar()->value();
         auto sources = subscriptions_;
-        sources.removeAt(source);
+        const auto saved = std::find_if(sources.cbegin(), sources.cend(), [&sourceId](const Subscription &entry) {
+            return entry.runtimeId == sourceId;
+        });
+        if (saved == sources.cend()) return;
+        sources.removeAt(saved - sources.cbegin());
+        const int scroll = profileList_->verticalScrollBar()->value();
         if (!saveSubscriptions(std::move(sources))) return;
         rebuildSubscriptionRows();
         profileList_->setCurrentRow(qMin(row, profileList_->count() - 1), QItemSelectionModel::ClearAndSelect);
@@ -5397,12 +5772,16 @@ void MainWindow::rebuildTrayMenu() {
 void MainWindow::showWindow() {
     if (quitRequested_)
         return;
+    if (subscriptionRefreshTimer_ && !subscriptionRefreshTimer_->isActive()) scheduleSubscriptionRefresh();
     showNormal();
     raise();
     activateWindow();
 }
 
 void MainWindow::exitForManagedUpdate() {
+    quitRequested_ = true;
+    subscriptionRefreshTimer_->stop();
+    finishSubscriptionUpdate();
     core_.cancel();
     QCoreApplication::exit(0);
 }
@@ -5443,6 +5822,8 @@ void MainWindow::requestShutdown() {
         instance_ = currentInstance;
         autoConnectAttempted_ = true;
         quitRequested_ = true;
+        subscriptionRefreshTimer_->stop();
+        finishSubscriptionUpdate();
         hide();
         if (tray_)
             tray_->hide();

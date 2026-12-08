@@ -644,6 +644,170 @@ struct ConnectionManagementTest {
             "Desktop stopped and real Core reported clean disconnection");
     }
 
+    static void xrayCandidateScheduledRefresh(const QString &replacement) {
+        require(QCoreApplication::arguments().contains("--visual-check"), "scheduled candidate requires an isolated visual-check store");
+        const auto url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
+        const auto response = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_BODY");
+        const QUrl endpoint(url, QUrl::StrictMode);
+        require(XraySubscription::validUrl(endpoint) && endpoint.host() == "localhost"
+            && QFileInfo(qEnvironmentVariable("BIMERON_VISUAL_CHECK_LOCAL_CA")).isReadable(),
+            "provide a trusted localhost HTTPS fixture");
+        const auto read = [](const QString &path, qsizetype limit) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.read(limit + 1) : QByteArray{};
+        };
+        const auto a = read(response, XraySubscription::MaxBytes);
+        const auto b = read(replacement, XraySubscription::MaxBytes);
+        require(a != b && a.size() <= XraySubscription::MaxBytes && b.size() <= XraySubscription::MaxBytes
+            && QJsonDocument::fromJson(a).isObject() && QJsonDocument::fromJson(b).isObject(),
+            "provide two distinct strict Xray JSON objects with runnable VPN outbounds");
+
+        QTemporaryDir root;
+        require(root.isValid(), "isolated scheduled candidate store");
+        const auto profileRoot = root.filePath("profiles");
+        const auto previousRoot = qgetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", profileRoot.toUtf8());
+        MainWindow window;
+        if (previousRoot.isNull()) qunsetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        else qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", previousRoot);
+
+        // Visual-check skips the startup probes, so discover the CLI and poll the real service explicitly.
+        window.probeXrayCapabilities();
+        QTimer poll(&window);
+        QObject::connect(&poll, &QTimer::timeout, &window, &MainWindow::poll);
+        poll.start(250);
+        const bool ready = waitFor([&] {
+            return window.helloReady_ && !window.statusNeeded_ && window.xrayConnectionSupported();
+        }, 12000) && window.cleanDisconnected();
+        if (!ready) {
+            qWarning("Candidate preflight helloReady=%d statusNeeded=%d validationSupported=%d serviceXrayV1=%d cleanDisconnected=%d",
+                window.helloReady_, window.statusNeeded_, window.xrayValidationSupported(),
+                window.capabilities_.value("xrayJsonSubscription").toInt() == 1, window.cleanDisconnected());
+        }
+        require(ready, "real Core CLI and service advertise v1 and the VPN is idle");
+        QString error;
+        require(window.importSubscription(url, true, "Scheduled VPN candidate", {}, &error)
+            && window.subscriptions_.size() == 1 && window.subscriptions_.first().single
+            && window.subscriptions_.first().payload == a, "import snapshot A through verified HTTPS");
+
+        const auto connected = [&] {
+            return window.state_ == "connected" && window.sessionActive_ && window.sessionMode_ == "vpn"
+                && !window.statusNeeded_ && window.operation_.isEmpty() && !window.sessionId_.isEmpty();
+        };
+        const auto stopped = [&] { return window.cleanDisconnected() && window.operation_.isEmpty(); };
+        const auto check = [&](bool passed, const char *message) {
+            if (!passed && window.sessionActive_) {
+                qWarning("%s", message);
+                if (waitFor([&] { return window.connectButton_->isEnabled(); }, 12000)) {
+                    window.connectButton_->click();
+                    require(waitFor(stopped, 20000), "real Core did not disconnect after the failed check");
+                }
+            }
+            require(passed, message);
+        };
+        const auto stagedRecord = [&](const QString &id) {
+            const QDir directory(profileRoot);
+            for (const auto &file : directory.entryList({"xray-*.json"}, QDir::Files)) {
+                const auto path = directory.filePath(file);
+                if (ProfileStore::identity(path) == id) return read(path, 2 * XraySubscription::MaxBytes);
+            }
+            return QByteArray{};
+        };
+
+        const auto safeCode = [](const QString &value) {
+            static const QRegularExpression code("^[a-z][a-z0-9_]{0,63}$");
+            if (value.isEmpty()) return QStringLiteral("none");
+            return code.match(value).hasMatch() ? value : QStringLiteral("redacted");
+        };
+        QString startError;
+        const auto startObservation = QObject::connect(&window.core_, &CoreClient::replied, &window,
+            [&](const QString &command, const QJsonObject &reply) {
+                if (command == "start") startError = reply.value("error").toString();
+            });
+        // Let the real error handler complete so the observer can receive the reply after its dialog closes.
+        QTimer dismissError;
+        QObject::connect(&dismissError, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (box && box->parentWidget() == &window && box->icon() == QMessageBox::Warning)
+                box->accept();
+        });
+        const bool connectEnabled = window.connectButton_->isEnabled();
+        dismissError.start(100);
+        window.connectButton_->click();
+        const bool connectedA = waitFor([&] { return connected() || !startError.isEmpty(); }, 20000)
+            && connected();
+        dismissError.stop();
+        QObject::disconnect(startObservation);
+        if (!connectedA) {
+            qWarning("Candidate A connect buttonEnabled=%d state=%s mode=%s operation=%s cleanupBlocked=%d "
+                     "sessionActive=%d statusNeeded=%d staged=%d startError=%s lastError=%s",
+                connectEnabled, qPrintable(safeCode(window.state_)), qPrintable(safeCode(window.sessionMode_)),
+                qPrintable(safeCode(window.operation_)), window.cleanupBlocked_, window.sessionActive_,
+                window.statusNeeded_, !window.xrayStartIdentity_.profileId.isEmpty(),
+                qPrintable(safeCode(startError)), qPrintable(safeCode(window.lastCoreError_)));
+        }
+        check(connectedA, "connect a real VPN using snapshot A");
+        const auto sessionA = window.sessionId_;
+        const auto instance = window.instance_;
+        const auto profileA = window.activeProfileId_;
+        const auto recordA = stagedRecord(profileA);
+        check(!instance.isEmpty() && window.xrayStartIdentity_.payload == a
+            && window.xrayStartIdentity_.profileId == profileA && !recordA.isEmpty(), "Core uses the staged A record");
+        qInfo("Candidate VPN connected using snapshot A");
+
+        bool interrupted = false;
+        bool freshStatus = false;
+        const auto stillA = [&] {
+            return window.state_ == "connected" && window.sessionActive_ && window.instance_ == instance
+                && window.sessionId_ == sessionA && window.activeProfileId_ == profileA;
+        };
+        const auto observation = QObject::connect(&window.core_, &CoreClient::replied, &window,
+            [&](const QString &command, const QJsonObject &reply) {
+                if (!reply.value("status").isObject()) return;
+                interrupted |= !stillA();
+                if (command == "status") freshStatus = true;
+            });
+        check(ProfileStore::writeConfig(response, b), "publish snapshot B through the loopback fixture");
+        auto sources = window.subscriptions_;
+        const auto now = QDateTime::currentDateTimeUtc();
+        sources[0].refresh.setInterval(1, now);
+        sources[0].refresh.nextDue = now.addSecs(-1);
+        check(window.saveSubscriptions(std::move(sources), &error), "make the test subscription due for the real scheduler");
+        check(waitFor([&] {
+            const auto &source = window.subscriptions_.first();
+            return !window.subscriptionUpdate_ && source.payload == b && source.refresh.lastSuccess.isValid();
+        }, 26000), "the scheduler commits snapshot B while A is active");
+        freshStatus = false;
+        window.statusNeeded_ = true;
+        window.poll();
+        check(waitFor([&] { return freshStatus && !window.statusNeeded_; }, 12000)
+            && !interrupted && stillA() && window.xrayStartIdentity_.payload == a && stagedRecord(profileA) == recordA,
+            "the same live session and staged A record survive the update to B");
+        const auto saved = ProfileStore(profileRoot).loadSubscriptions();
+        check(saved.size() == 1 && saved.first().payload == b && saved.first().selected == 0
+            && saved.first().refresh.lastSuccess.isValid(), "snapshot B and its next schedule survive reopening the store");
+        qInfo("Scheduled refresh saved B while the VPN stayed on A");
+
+        const auto trafficDone = qEnvironmentVariable("BIMERON_XRAY_CANDIDATE_TRAFFIC_DONE");
+        if (!trafficDone.isEmpty())
+            check(waitFor([&] { return QFileInfo::exists(trafficDone); }, 90000) && !interrupted && stillA(),
+                "operator confirms traffic after refresh while A is still active");
+        QObject::disconnect(observation);
+        window.connectButton_->click();
+        require(waitFor(stopped, 20000), "disconnect snapshot A cleanly");
+
+        window.connectButton_->click();
+        check(waitFor(connected, 20000), "reconnect a real VPN using snapshot B");
+        const auto recordB = stagedRecord(window.activeProfileId_);
+        check(window.sessionId_ != sessionA && window.instance_ == instance && window.activeProfileId_ != profileA
+            && window.xrayStartIdentity_.payload == b && window.xrayStartIdentity_.profileId == window.activeProfileId_
+            && !recordB.isEmpty() && recordB != recordA && stagedRecord(profileA) == recordA,
+            "new session uses the staged B record and the A record remains intact");
+        qInfo("Candidate VPN reconnected with a new session using snapshot B");
+        window.connectButton_->click();
+        require(waitFor(stopped, 20000), "disconnect snapshot B cleanly");
+    }
+
     static void xrayJsoncCandidate() {
         const auto core = qEnvironmentVariable("BIMERON_XRAY_JSONC_CORE");
         if (core.isEmpty()) return;
@@ -1025,6 +1189,44 @@ struct ConnectionManagementTest {
         window.profileGear_->click();
         require(window.subscriptions_[0].location == savedUrl, "unchanged Save keeps saved source");
 
+        ProfileStore stale(root.filePath("profiles"));
+        const auto beforeSchedule = stale.loadSubscriptions();
+        const auto editInterval = [&](int hours, QDialogButtonBox::StandardButton action, bool expectError = false) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *editor = QApplication::activeModalWidget();
+                auto *interval = editor->findChild<QComboBox *>("subscriptionRefreshInterval");
+                auto *buttons = editor->findChild<QDialogButtonBox *>();
+                require(interval && interval->isEnabled() && interval->count() == 4
+                    && interval->currentData().toInt() == window.subscriptions_[0].refresh.intervalHours,
+                    "editor opens at the saved interval");
+                interval->setCurrentIndex(interval->findData(hours));
+                buttons->button(action)->click();
+                if (expectError) {
+                    require(editor->findChild<QLabel *>("subscriptionEditError")->isVisible(),
+                        "failed schedule save displays feedback");
+                    buttons->button(QDialogButtonBox::Cancel)->click();
+                }
+            });
+            window.editSubscription(0);
+        };
+        editInterval(6, QDialogButtonBox::Cancel);
+        require(window.subscriptions_[0].refresh.intervalHours == 0, "cancel keeps Manual");
+        editInterval(6, QDialogButtonBox::Save);
+        ProfileStore scheduleReader(root.filePath("profiles"));
+        const auto scheduled = scheduleReader.loadSubscriptions().at(0);
+        require(scheduled.location == savedUrl && scheduled.payload == payload && scheduled.selected == 0
+            && scheduled.refresh.intervalHours == 6 && scheduled.refresh.nextDue.isValid()
+            && scheduled.refresh.nextDue.timeSpec() == Qt::UTC && !scheduled.refresh.lastSuccess.isValid(),
+            "interval-only Save commits the schedule without fetching");
+        require(!stale.saveSubscriptions(beforeSchedule), "stale writer cannot restore the previous interval");
+        QLockFile scheduleLock(root.filePath("subscriptions.json.lock"));
+        require(scheduleLock.tryLock(0), "lock schedule store");
+        editInterval(24, QDialogButtonBox::Save, true);
+        scheduleLock.unlock();
+        require(window.subscriptions_[0].refresh == scheduled.refresh
+            && scheduleReader.loadSubscriptions().at(0).refresh == scheduled.refresh,
+            "write failure preserves live and saved schedule");
+
         QTimer::singleShot(0, &window, [&] {
             auto *edit = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             auto *url = edit->findChild<QLineEdit *>("subscriptionEditUrl");
@@ -1092,7 +1294,8 @@ struct ConnectionManagementTest {
         ProfileStore reopened(root.filePath("profiles"));
         const auto stored = reopened.loadSubscriptions();
         require(stored.size() == 2 && stored[0].location == savedUrl && stored[0].payload == payload
-            && stored[0].remote && !stored[1].remote && stored[1].location.isEmpty()
+            && stored[0].remote && stored[0].refresh == scheduled.refresh
+            && !stored[1].remote && stored[1].location.isEmpty() && stored[1].refresh == SubscriptionRefresh{}
             && stored[1].entries[0].toObject().value("remarks") == "Cloned object",
             "edited clone is an independent local source across reload");
         QByteArray updated = stored[1].payload;
@@ -1103,6 +1306,26 @@ struct ConnectionManagementTest {
             && edited[1].payload == updated && edited[1].name == "Edited clone"
             && !edited[1].remote && edited[1].location.isEmpty() && edited[1].single && edited[1].selected == 0,
             "standalone clone edits persist exact bytes in the same source");
+        const QString indexPath = root.filePath("subscriptions.json");
+        QFile index(indexPath);
+        require(index.open(QIODevice::ReadOnly), "read saved schedule index");
+        auto savedIndex = QJsonDocument::fromJson(index.readAll()).object();
+        index.close();
+        auto savedSources = savedIndex.value("sources").toArray();
+        auto savedSource = savedSources.first().toObject();
+        require(!savedSources.at(1).toObject().contains("refresh"), "local clone has no schedule on disk");
+        for (const auto &refresh : {QJsonObject{}, QJsonObject{{"intervalHours", 99}}}) {
+            if (refresh.isEmpty()) savedSource.remove("refresh");
+            else savedSource.insert("refresh", refresh);
+            savedSources[0] = savedSource;
+            savedIndex["sources"] = savedSources;
+            require(ProfileStore::writeConfig(indexPath, QJsonDocument(savedIndex).toJson()),
+                "write legacy or unsupported schedule fixture");
+            const auto compatible = reopened.loadSubscriptions().at(0);
+            require(compatible.refresh == SubscriptionRefresh{} && compatible.payload == payload
+                && compatible.selected == 0 && compatible.location == savedUrl,
+                "legacy and unsupported schedules open in Manual with the profile intact");
+        }
         QCoreApplication::removeTranslator(&translator);
     }
 
@@ -1145,7 +1368,10 @@ struct ConnectionManagementTest {
 
         writeResponse(QJsonArray{second, first});
         window.refreshSubscription(0);
-        require(window.subscriptions_[0].selected == 0, "HTTPS refresh keeps the unique exact match after reordering");
+        require(window.subscriptionUpdate_ && window.subscriptions_[0].selected == 1,
+            "manual refresh returns before the HTTPS snapshot is applied");
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000)
+            && window.subscriptions_[0].selected == 0, "HTTPS refresh keeps the unique exact match after reordering");
         ProfileStore reopened(root.filePath("profiles"));
         QString error;
         const auto saved = reopened.loadSubscriptions(&error);
@@ -1155,25 +1381,30 @@ struct ConnectionManagementTest {
         require(ProfileStore::writeConfig(response, "{}"), "write malformed managed response");
         respond(QMessageBox::Ok);
         window.refreshSubscription(0);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "invalid HTTPS refresh finishes");
         require(window.subscriptions_[0].entries == saved[0].entries && window.subscriptions_[0].selected == 0,
             "invalid HTTPS refresh keeps the saved list and selection");
         writeResponse(QJsonArray{second, second});
         respond(QMessageBox::Ok);
         window.refreshSubscription(0);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "ambiguous HTTPS refresh finishes");
         require(window.subscriptions_[0].selected == -1, "ambiguous HTTPS refresh requires another choice");
 
         window.openSubscription(0);
         window.subscriptionList_->setCurrentRow(0);
         window.closeSubscription();
         const QString replacedUrl = url + "?replacement=1";
-        const auto editUrl = [&](const QString &location, bool expectError) {
+        const auto editUrl = [&](const QString &location, int hours, bool expectError) {
             QTimer::singleShot(0, &window, [&] {
                 auto *edit = QApplication::activeModalWidget();
                 auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
                 auto *buttons = edit->findChild<QDialogButtonBox *>();
                 field->setText(location);
+                auto *interval = edit->findChild<QComboBox *>("subscriptionRefreshInterval");
+                interval->setCurrentIndex(interval->findData(hours));
                 buttons->button(QDialogButtonBox::Save)->click();
                 if (expectError) {
+                    require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "HTTPS URL edit finishes");
                     auto *error = edit->findChild<QLabel *>("subscriptionEditError");
                     require(error->isVisible() && field->text() == location, "failed HTTPS edit keeps draft and displays feedback");
                     buttons->button(QDialogButtonBox::Cancel)->click();
@@ -1182,25 +1413,28 @@ struct ConnectionManagementTest {
             window.editProfile(window.profileList_->currentRow());
         };
         writeResponse(QJsonArray{first, second});
-        editUrl(replacedUrl, false);
+        editUrl(replacedUrl, 6, false);
         const auto replaced = reopened.loadSubscriptions();
         require(replaced.size() == 1 && replaced[0].location == replacedUrl
-            && replaced[0].entries == QJsonArray{first, second} && replaced[0].selected == 1,
-            "new HTTPS location, validated snapshot and unique selection commit together");
+            && replaced[0].entries == QJsonArray{first, second} && replaced[0].selected == 1
+            && replaced[0].refresh.intervalHours == 6 && replaced[0].refresh.lastSuccess.isValid()
+            && replaced[0].refresh.nextDue == replaced[0].refresh.lastSuccess.addSecs(6 * 3600),
+            "new HTTPS location, validated snapshot, unique selection and schedule commit together");
         require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write valid object response");
-        editUrl(url, true);
+        editUrl(url, 24, true);
         const auto retained = reopened.loadSubscriptions();
         require(retained.size() == 1 && retained[0].location == replacedUrl
-            && retained[0].payload == replaced[0].payload && retained[0].selected == 1,
+            && retained[0].payload == replaced[0].payload && retained[0].selected == 1
+            && retained[0].refresh == replaced[0].refresh,
             "shape mismatch retains saved location, snapshot and selection");
         writeResponse(QJsonArray{second, first});
         QLockFile lock(root.filePath("subscriptions.json.lock"));
         require(lock.tryLock(0), "lock source index during HTTPS edit");
-        editUrl(url, true);
+        editUrl(url, 24, true);
         lock.unlock();
         const auto afterWriteFailure = reopened.loadSubscriptions();
         require(afterWriteFailure.size() == 1 && afterWriteFailure[0].location == replacedUrl
-            && afterWriteFailure[0].payload == replaced[0].payload
+            && afterWriteFailure[0].payload == replaced[0].payload && afterWriteFailure[0].refresh == replaced[0].refresh
             && window.subscriptions_[0].location == replacedUrl && window.subscriptions_[0].payload == replaced[0].payload,
             "store failure retains saved and live location and payload");
 
@@ -1220,7 +1454,7 @@ struct ConnectionManagementTest {
         const auto cloned = reopened.loadSubscriptions();
         require(cloned.size() == 2 && cloned[0].location == replacedUrl && cloned[0].payload == replaced[0].payload
             && !cloned[1].remote && cloned[1].location.isEmpty() && !cloned[1].single
-            && cloned[1].payload == replaced[0].payload, "unchanged group clone keeps full saved payload locally");
+            && cloned[1].payload == replaced[0].payload && cloned[1].refresh == SubscriptionRefresh{}, "unchanged group clone keeps full saved payload locally");
         window.openSubscription(1);
         window.subscriptionList_->setCurrentRow(1);
         window.closeSubscription();
@@ -1232,6 +1466,283 @@ struct ConnectionManagementTest {
             && edited[1].payload == updated && edited[1].name == "Edited clone"
             && !edited[1].remote && edited[1].location.isEmpty() && !edited[1].single && edited[1].selected == 0,
             "group clone edits persist exact bytes and restore the unique selected entry");
+
+        require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write standalone HTTPS response");
+        require(window.importSubscription(url, true, "Standalone HTTPS"), "import standalone HTTPS object");
+        const auto updatedObject = QJsonDocument(second).toJson();
+        require(ProfileStore::writeConfig(response, updatedObject), "write updated standalone HTTPS response");
+        QTimer::singleShot(0, &window, [&] {
+            auto *edit = QApplication::activeModalWidget();
+            auto *interval = edit->findChild<QComboBox *>("subscriptionRefreshInterval");
+            require(interval && interval->isEnabled() && interval->count() == 4 && interval->currentIndex() == 0,
+                "HTTPS editor displays Manual by default");
+            auto *field = edit->findChild<QLineEdit *>("subscriptionEditUrl");
+            auto *refresh = edit->findChild<QPushButton *>("refreshSubscriptionNow");
+            require(refresh && refresh->isEnabled(), "saved object can refresh from its editor");
+            field->setText(replacedUrl);
+            require(!refresh->isEnabled(), "a URL draft cannot refresh the saved source");
+            field->setText(url);
+            refresh->click();
+            require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "editor refresh finishes");
+            edit->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel)->click();
+        });
+        window.editSubscription(2);
+        const auto afterObjectRefresh = reopened.loadSubscriptions().at(2);
+        require(afterObjectRefresh.payload == updatedObject && afterObjectRefresh.refresh.lastSuccess.isValid(),
+            "standalone refresh commits updated bytes and the success timestamp");
+        auto withDelay = window.subscriptions_;
+        auto &schedule = withDelay[2].refresh;
+        schedule.setInterval(1, schedule.lastSuccess);
+        schedule.lastSuccess = schedule.lastSuccess.addDays(-1);
+        schedule.retryDelaySeconds = 60;
+        require(window.saveSubscriptions(withDelay) && reopened.loadSubscriptions().at(2).refresh == schedule,
+            "scheduled source retains its delay and timestamps across reload");
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(2);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "identical HTTPS refresh finishes");
+        const auto unchangedObject = reopened.loadSubscriptions().at(2);
+        require(unchangedObject.payload == updatedObject && unchangedObject.refresh.intervalHours == 1
+            && unchangedObject.refresh.lastSuccess > schedule.lastSuccess && unchangedObject.refresh.retryDelaySeconds == 0
+            && unchangedObject.refresh.nextDue == unchangedObject.refresh.lastSuccess.addSecs(3600),
+            "identical HTTPS response records success and clears delay");
+        writeResponse(QJsonArray{first});
+        respond(QMessageBox::Ok);
+        window.refreshSubscription(2);
+        require(waitFor([&] { return !window.subscriptionUpdate_; }, 26000), "standalone HTTPS refresh finishes");
+        const auto retainedObject = reopened.loadSubscriptions().at(2);
+        require(retainedObject.single && retainedObject.selected == 0 && retainedObject.payload == updatedObject
+            && retainedObject.refresh == unchangedObject.refresh && window.subscriptions_[2].payload == updatedObject,
+            "array response preserves the saved object and schedule");
+
+        require(ProfileStore::writeConfig(response, QJsonDocument(first).toJson()), "write background object response");
+        window.profileList_->setCurrentRow(0);
+        window.profileList_->setFocus();
+        const auto heldRow = window.profileList_->currentItem();
+        const auto heldFocus = QApplication::focusWidget();
+        window.validationExecutable_ = window.xrayCliExecutable_ = QCoreApplication::applicationFilePath();
+        window.xrayCliSourceSyntax_ = true;
+        bool backgroundFinished = false;
+        window.startSubscriptionUpdate(2, url, nullptr, [&](const QString &failure, bool changed, bool selectionLost, bool cancelled) {
+            require(failure.isEmpty() && changed && !selectionLost && !cancelled && !window.subscriptionUpdate_,
+                "background refresh succeeds and releases its slot before notifying the caller");
+            backgroundFinished = true;
+        });
+        require(window.subscriptionUpdate_ && !QApplication::activeModalWidget(), "background refresh is silent");
+        require(waitFor([&] {
+            const auto *job = window.subscriptionUpdate_;
+            const auto *process = job ? job->findChild<QProcess *>() : nullptr;
+            return process && process->state() == QProcess::Running;
+        }, 26000) && !backgroundFinished && window.subscriptions_[2].payload == updatedObject,
+            "event processing continues while Core validates the candidate");
+        require(waitFor([&] { return backgroundFinished; }, 26000)
+            && window.profileList_->currentItem() == heldRow && QApplication::focusWidget() == heldFocus
+            && reopened.loadSubscriptions().at(2).entries.first() == first,
+            "background refresh persists without moving focus or selection");
+
+        require(ProfileStore::writeConfig(response, updatedObject), "write canceled object response");
+        window.refreshSubscription(2);
+        auto *progress = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        require(progress && progress->findChild<QProgressBar *>("subscriptionDownloadProgress"), "manual refresh exposes Cancel");
+        progress->reject();
+        require(!window.subscriptionUpdate_ && reopened.loadSubscriptions().at(2).entries.first() == first,
+            "canceling refresh preserves the previous snapshot");
+
+        using Start = MainWindow::SubscriptionUpdateStart;
+        int available = 0;
+        QObject::connect(&window, &MainWindow::subscriptionUpdateAvailable, &window, [&] { ++available; });
+        bool cancelled = false;
+        const auto expectCancellation = [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+            require(failure.isEmpty() && !changed && !selectionLost && stopped && !window.subscriptionUpdate_,
+                "cancelled updates release the slot and do not report errors");
+            cancelled = true;
+        };
+        require(window.startSubscriptionUpdate(2, url, nullptr, expectCancellation) == Start::Started,
+            "background refresh reserves the slot");
+        const auto *job = window.subscriptionUpdate_;
+        require(window.startSubscriptionUpdate(2, url, nullptr, {}) == Start::Deferred
+            && window.startSubscriptionUpdate(0, window.subscriptions_[0].location, &window, {}) == Start::Deferred,
+            "duplicate background requests and unrelated manual requests are deferred");
+        bool manualCancelled = false;
+        require(window.startSubscriptionUpdate(2, url, &window,
+            [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+                expectCancellation(failure, changed, selectionLost, stopped);
+                manualCancelled = true;
+            }) == Start::Joined && window.subscriptionUpdate_ == job,
+            "manual refresh joins the existing request");
+        progress = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        require(progress, "joined refresh exposes progress");
+        progress->reject();
+        require(cancelled && manualCancelled && available == 1, "cancelling a joined refresh notifies both callers once");
+
+        cancelled = false;
+        require(window.startSubscriptionUpdate(2, url, nullptr, expectCancellation) == Start::Started,
+            "start a refresh before editing");
+        QTimer::singleShot(0, &window, [&] {
+            require(cancelled && window.startSubscriptionUpdate(2, url, nullptr, {}) == Start::Deferred,
+                "opening the source editor cancels its existing request and defers automatic dispatch");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        window.editSubscription(2);
+        require(available == 3 && !window.subscriptionEditorOpen_, "closing the editor signals availability");
+
+        require(ProfileStore::writeConfig(response, updatedObject), "write a valid response for stale requests");
+        const auto assertStale = [&](auto change) {
+            cancelled = false;
+            require(window.startSubscriptionUpdate(2, window.subscriptions_[2].location, nullptr, expectCancellation)
+                == Start::Started, "start a request before the source changes");
+            auto sources = window.subscriptions_;
+            change(sources);
+            require(window.saveSubscriptions(sources), "persist the source change before the pending reply");
+            require(waitFor([&] { return cancelled; }, 26000), "stale completion is discarded");
+            const auto persisted = reopened.loadSubscriptions();
+            require(persisted.size() == sources.size() && (sources.size() < 3
+                || (persisted[2].location == sources[2].location && persisted[2].refresh == sources[2].refresh
+                    && persisted[2].payload == sources[2].payload)),
+                "stale completion leaves the latest settings and snapshot intact");
+        };
+        assertStale([](auto &sources) { sources[2].refresh.setInterval(0, QDateTime::currentDateTimeUtc()); });
+        assertStale([&](auto &sources) { sources[2].location = replacedUrl; });
+        require(ProfileStore::writeConfig(response, "{}"), "write an invalid response for the removed source");
+        assertStale([](auto &sources) { sources.removeAt(2); });
+        window.rebuildSubscriptionRows();
+
+        writeResponse(QJsonArray{second, first});
+        window.openSubscription(0);
+        bool groupFinished = false;
+        require(window.startSubscriptionUpdate(0, replacedUrl, nullptr,
+            [&](const QString &failure, bool changed, bool selectionLost, bool stopped) {
+                require(failure.isEmpty() && changed && !selectionLost && !stopped, "open group refresh succeeds");
+                groupFinished = true;
+            }) == Start::Started, "start a background update while the group is open");
+        window.subscriptionList_->setCurrentRow(0);
+        const auto groupFocus = QApplication::focusWidget();
+        require(waitFor([&] { return groupFinished; }, 26000)
+            && window.openSubscription_ == 0 && window.subscriptionList_->isVisible()
+            && window.subscriptionList_->currentRow() == 1 && QApplication::focusWidget() == groupFocus
+            && reopened.loadSubscriptions()[0].selected == 1,
+            "refresh matches the latest selection and keeps the open group and focus");
+
+        writeResponse(QJsonArray{first, second});
+        require(window.startSubscriptionUpdate(0, replacedUrl, nullptr,
+            [](const QString &, bool, bool, bool) { require(false, "shutdown suppresses refresh callbacks"); })
+            == Start::Started && waitFor([&] {
+                const auto *running = window.subscriptionUpdate_;
+                const auto *process = running ? running->findChild<QProcess *>() : nullptr;
+                return process && process->state() == QProcess::Running;
+            }, 26000), "start Core validation before shutdown");
+        const int beforeShutdown = available;
+        window.quitRequested_ = true;
+        window.finishSubscriptionUpdate();
+        require(!window.subscriptionUpdate_ && available == beforeShutdown
+            && reopened.loadSubscriptions()[0].entries == QJsonArray{second, first},
+            "shutdown cancels validation without scheduling work or replacing the snapshot");
+        xrayScheduledHttps(url, response, first);
+    }
+
+    static void xrayScheduledHttps(const QString &url, const QString &response, const QJsonObject &entry) {
+        QTemporaryDir root;
+        require(root.isValid(), "temporary scheduled HTTPS store");
+        const auto entries = QJsonArray{entry};
+        const auto payload = QJsonDocument(entries).toJson();
+        const auto now = QDateTime::currentDateTimeUtc();
+        QList<Subscription> fixtures;
+        for (int row = 0; row < 4; ++row) {
+            Subscription source;
+            source.name = QString::number(row);
+            source.location = url + "?source=" + source.name;
+            source.remote = true;
+            source.entries = entries;
+            source.payload = payload;
+            source.selected = 0;
+            source.refresh.setInterval(row == 3 ? 0 : 1, now);
+            fixtures.append(source);
+        }
+        fixtures[0].refresh.nextDue = now.addSecs(-10);
+        fixtures[1].refresh.nextDue = now.addSecs(-20);
+        const QString profileRoot = root.filePath("profiles");
+        ProfileStore disk(profileRoot);
+        require(disk.saveSubscriptions(fixtures), "persist schedules before startup");
+        require(ProfileStore::writeConfig(response, "{}"), "serve invalid scheduled HTTPS response");
+
+        const auto previousRoot = qgetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", profileRoot.toUtf8());
+        MainWindow scheduler;
+        if (previousRoot.isNull()) qunsetenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT");
+        else qputenv("BIMERON_VISUAL_CHECK_PROFILE_ROOT", previousRoot);
+
+        const auto &sources = scheduler.subscriptions_;
+        QTimer::singleShot(0, &scheduler, [&] {
+            require(waitFor([&] { return !scheduler.subscriptionRefreshTimer_->isActive(); })
+                && !scheduler.subscriptionUpdate_ && sources[1].refresh == fixtures[1].refresh,
+                "an overdue request waits for the editor without polling or increasing the retry delay");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        scheduler.editSubscription(1);
+        constexpr int refreshTimeout = 26000;
+        require(waitFor([&] { return sources[1].refresh.retryDelaySeconds == 300; }, refreshTimeout)
+            && waitFor([&] { return sources[0].refresh.retryDelaySeconds == 300; }, refreshTimeout),
+            "closing the editor releases each overdue startup request within its refresh budget");
+        const auto saved = disk.loadSubscriptions();
+        require(saved[1].refresh.retryDelaySeconds == 300 && saved[1].refresh.nextDue <= saved[0].refresh.nextDue,
+            "the earliest deadline retries first");
+        require(saved[0].payload == payload && saved[0].selected == 0 && saved[1].payload == payload
+            && saved[1].selected == 0 && saved[2].refresh == fixtures[2].refresh && saved[3].refresh == SubscriptionRefresh{},
+            "failed refresh retains snapshots and selections while future and manual sources wait");
+
+        const auto makeDue = [&] {
+            auto due = sources;
+            due[0].refresh.nextDue = QDateTime::currentDateTimeUtc().addSecs(-1);
+            require(scheduler.saveSubscriptions(due), "advance scheduled retry fixture");
+        };
+        for (const int delay : {900, 1800, 3600}) {
+            makeDue();
+            require(waitFor([&] { return sources[0].refresh.retryDelaySeconds == delay; }, refreshTimeout)
+                && disk.loadSubscriptions()[0].refresh == sources[0].refresh,
+                "automatic retry escalates and survives reload");
+        }
+
+        makeDue();
+        const auto overdue = disk.loadSubscriptions()[0].refresh;
+        QLockFile lock(root.filePath("subscriptions.json.lock"));
+        require(lock.tryLock(0), "lock store during automatic retry");
+        require(waitFor([&] { return sources[0].refresh.nextDue > now; }, refreshTimeout)
+            && sources[0].refresh.retryDelaySeconds == 3600 && disk.loadSubscriptions()[0].refresh == overdue,
+            "failed retry write keeps the bounded delay in memory and the old deadline on disk");
+        lock.unlock();
+        require(waitFor([&] {
+            return !scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 1000;
+        }), "the in-memory deadline prevents an immediate retry");
+
+        require(ProfileStore::writeConfig(response, payload), "serve identical valid scheduled HTTPS response");
+        makeDue();
+        require(waitFor([&] { return sources[0].refresh.lastSuccess.isValid(); }, refreshTimeout),
+            "scheduled refresh recovers with an identical valid response");
+        const auto recovered = disk.loadSubscriptions()[0];
+        require(recovered.refresh.retryDelaySeconds == 0
+            && recovered.refresh.nextDue == recovered.refresh.lastSuccess.addSecs(3600)
+            && recovered.payload == payload && recovered.selected == 0,
+            "recovery persists the normal interval and preserves the selected snapshot");
+
+        makeDue();
+        const auto beforeCancellation = sources[0].refresh;
+        require(waitFor([&] { return scheduler.subscriptionUpdate_; }), "start an overdue request before editing");
+        QTimer::singleShot(0, &scheduler, [&] {
+            require(!scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 0,
+                "opening the editor cancels the request and leaves a short delay");
+            qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+        });
+        scheduler.editSubscription(0);
+        require(!scheduler.subscriptionUpdate_ && scheduler.subscriptionRefreshTimer_->remainingTime() > 0
+            && sources[0].refresh == beforeCancellation,
+            "closing the editor preserves the cancellation delay and saved retry state");
+
+        scheduler.quitRequested_ = true;
+        scheduler.subscriptionRefreshTimer_->stop();
+        scheduler.runScheduledSubscriptionRefresh();
+        emit scheduler.subscriptionUpdateAvailable();
+        require(!scheduler.subscriptionUpdate_ && !scheduler.subscriptionRefreshTimer_->isActive()
+            && disk.loadSubscriptions()[0].refresh == beforeCancellation,
+            "shutdown prevents a due refresh from restarting");
     }
 
     static void profileEditorInlineFlag() {
@@ -1450,12 +1961,18 @@ struct ConnectionManagementTest {
         window.subscriptions_[0].location = path;
         const QJsonArray replacement{entry};
         auto respond = [&](QMessageBox::StandardButton button) {
-            QTimer::singleShot(0, &window, [button] {
+            auto *timer = new QTimer(&window);
+            QObject::connect(timer, &QTimer::timeout, &window, [timer, button] {
                 auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                require(box && box->button(button), "subscription refresh confirmation");
+                if (!box) return;
+                timer->stop();
+                timer->deleteLater();
+                require(box->button(button), "subscription refresh confirmation");
                 box->button(button)->click();
             });
+            timer->start(10);
             window.sourceRefresh_->click();
+            require(waitFor([&] { return !window.subscriptionUpdate_; }), "local source refresh finishes");
         };
         respond(QMessageBox::Ok);
         require(window.subscriptions_[0].entries.size() == 2, "read failure retains entries");
@@ -1467,6 +1984,7 @@ struct ConnectionManagementTest {
         window.sessionActive_ = true;
         window.activeProfileId_ = "fixture-active-profile";
         window.sourceRefresh_->click();
+        require(waitFor([&] { return !window.subscriptionUpdate_; }), "replacement source refresh finishes");
         require(window.subscriptions_[0].entries == replacement, "refresh applies replacement without confirmation");
         require(window.sessionActive_ && window.activeProfileId_ == "fixture-active-profile" && window.operation_.isEmpty(),
             "refresh leaves the active connection untouched");
