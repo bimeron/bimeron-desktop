@@ -59,6 +59,8 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QGridLayout>
+#include <QScreen>
 #include <QInputDialog>
 #include <QIcon>
 #include <QImage>
@@ -7050,42 +7052,218 @@ void MainWindow::recoverNetwork() {
         emergencyRecovery_->activateWindow();
         return;
     }
-    auto *dialog = new QDialog(coreManagement_);
+    class RecoveryDialog final : public QDialog {
+    public:
+        using QDialog::QDialog;
+        std::function<void()> reflow;
+    protected:
+        void resizeEvent(QResizeEvent *event) override {
+            QDialog::resizeEvent(event);
+            if (reflow) reflow();
+        }
+    };
+
+    auto *dialog = new RecoveryDialog(coreManagement_);
     emergencyRecovery_ = dialog;
     new WindowPlacement::KeepFrameOnScreen(dialog, coreManagement_);
     dialog->setObjectName("emergencyRecovery");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(tr("Emergency network recovery"));
-    dialog->resize(540, 0);
+    const auto available = coreManagement_->screen()->availableGeometry().size();
+    dialog->setMaximumHeight(qMax(180, available.height() - 64));
     auto *layout = new QVBoxLayout(dialog);
-    const auto label = [layout] {
-        auto *row = new QLabel;
+    layout->setContentsMargins(24, 20, 24, 16);
+    layout->setSpacing(16);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFocusPolicy(Qt::NoFocus);
+    auto *body = new QWidget;
+    auto *bodyLayout = new QVBoxLayout(body);
+    bodyLayout->setContentsMargins(0, 0, 0, 0);
+    bodyLayout->setSpacing(16);
+    scroll->setWidget(body);
+    layout->addWidget(scroll, 1);
+    const auto label = [](const QString &text = {}) {
+        auto *row = new QLabel(text);
         row->setTextFormat(Qt::PlainText);
         row->setWordWrap(true);
-        layout->addWidget(row);
+        row->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         return row;
     };
+    auto *hero = new QVBoxLayout;
+    hero->setSpacing(5);
     auto *title = label();
     title->setObjectName("emergencyRecoveryTitle");
     title->setStyleSheet("font-size: 17px; font-weight: 700");
     auto *summary = label();
-    auto *vpn = label();
-    auto *dns = label();
-    auto *protection = label();
-    auto *detailsToggle = new QPushButton(tr("Technical details"));
+    hero->addWidget(title);
+    hero->addWidget(summary);
+    bodyLayout->addLayout(hero);
+
+    const auto grid = [] {
+        auto *rows = new QGridLayout;
+        rows->setHorizontalSpacing(12);
+        rows->setVerticalSpacing(5);
+        rows->setColumnStretch(1, 1);
+        return rows;
+    };
+    const auto fact = [label](QGridLayout *rows, int row, const QString &caption, const char *name) {
+        auto *value = label();
+        value->setObjectName(QString::fromLatin1(name));
+        rows->addWidget(label(caption), row, 0);
+        rows->addWidget(value, row, 1);
+        return value;
+    };
+    auto *facts = grid();
+    auto *vpn = fact(facts, 0, tr("VPN"), "emergencyVpn");
+    auto *dns = fact(facts, 1, tr("DNS"), "emergencyDns");
+    auto *protection = fact(facts, 2, tr("Protection"), "emergencyProtection");
+    bodyLayout->addLayout(facts);
+
+    auto *detailsSection = new QVBoxLayout;
+    detailsSection->setSpacing(6);
+    auto *detailsToggle = new QToolButton;
+    detailsToggle->setObjectName("emergencyDetailsToggle");
+    detailsToggle->setText(tr("Technical details"));
+    detailsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    detailsToggle->setArrowType(Qt::RightArrow);
+    detailsToggle->setAutoRaise(true);
     detailsToggle->setCheckable(true);
-    layout->addWidget(detailsToggle, 0, Qt::AlignLeft);
-    auto *details = label();
+    detailsToggle->setFocusPolicy(Qt::StrongFocus);
+    detailsSection->addWidget(detailsToggle, 0, Qt::AlignLeft);
+    auto *details = new QWidget;
     details->setObjectName("emergencyRecoveryDetails");
-    details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    details->setFocusPolicy(Qt::StrongFocus);
+    auto *technical = grid();
+    technical->setContentsMargins(0, 0, 0, 0);
+    details->setLayout(technical);
+    auto *serviceValue = fact(technical, 0, tr("Windows service (SCM)"), "emergencyService");
+    auto *localDnsValue = fact(technical, 1, tr("Local tunnel DNS rule"), "emergencyLocalDns");
+    auto *routes4Value = fact(technical, 2, tr("Possible IPv4 route matches"), "emergencyRoutes4");
+    auto *routes6Value = fact(technical, 3, tr("Possible IPv6 route matches"), "emergencyRoutes6");
+    auto *filtersValue = fact(technical, 4, tr("Bimeron filters"), "emergencyFilters");
+    detailsSection->addWidget(details);
     details->hide();
-    connect(detailsToggle, &QPushButton::toggled, details, &QLabel::setVisible);
-    auto *actions = new QDialogButtonBox(QDialogButtonBox::Close);
-    auto *again = actions->addButton(tr("Check again"), QDialogButtonBox::ActionRole);
-    auto *retry = actions->addButton(tr("Retry connection"), QDialogButtonBox::ActionRole);
-    layout->addWidget(actions);
-    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    bodyLayout->addLayout(detailsSection);
+    bodyLayout->addStretch();
+
+    auto *footer = new QBoxLayout(QBoxLayout::LeftToRight);
+    auto *again = new QPushButton(tr("Check", "emergency-action"));
+    auto *retry = new QPushButton(tr("Retry connection"));
+    retry->setObjectName("connectButton");
+    retry->setProperty("mode", "connect");
+    auto *close = new QPushButton(tr("Close"));
+    auto *right = new QHBoxLayout;
+    auto *rightGroup = new QWidget;
+    rightGroup->setLayout(right);
+    right->setContentsMargins(0, 0, 0, 0);
+    right->addStretch();
+    right->addWidget(retry);
+    right->addWidget(close);
+    auto retryPolicy = retry->sizePolicy();
+    retryPolicy.setRetainSizeWhenHidden(true);
+    retry->setSizePolicy(retryPolicy);
+    footer->addWidget(again, 0, Qt::AlignLeft);
+    footer->addWidget(rightGroup, 1);
+    layout->addLayout(footer);
+    connect(close, &QPushButton::clicked, dialog, &QDialog::reject);
+    for (const auto &key : {QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)}) {
+        auto *shortcut = new QShortcut(key, detailsToggle);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut, &QShortcut::activated, detailsToggle, &QToolButton::click);
+    }
+
+    const QHash<QString, QString> states{
+        {"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting")},
+        {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting")},
+        {"stopping", tr("Disconnecting")}, {"failed", tr("Connection failed")}};
+    const QHash<QString, QString> dnsStates{
+        {"tunnel", tr("Windows directs DNS queries to 198.18.0.2")},
+        {"other", tr("Windows DNS policy does not point to the tunnel")},
+        {"ambiguous", tr("Windows DNS policy is ambiguous")}};
+    const auto unknown = tr("Unknown");
+    const auto pending = QStringLiteral("—");
+    const auto checkingTitle = tr("Checking network settings");
+    const auto retryingTitle = tr("Connecting VPN");
+    const auto waitingText = tr("Waiting for Bimeron Core to respond.");
+    const auto timeoutTitle = tr("Network check timed out");
+    const auto timeoutText = tr("Bimeron Core did not finish the check in time.");
+    const auto retryFailedText = tr("Check the connection status before trying again.");
+    const auto incompleteText = tr("The available checks do not establish whether internet access works.");
+    const auto retryText = tr("You can retry the current VPN session.");
+    const auto updateText = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
+    const auto holding = tr("VPN protection is holding traffic");
+    const auto active = tr("VPN protection is active");
+    const auto detected = tr("Bimeron filters detected");
+    const auto noFilters = tr("No Bimeron filters detected");
+    const QList<QPair<QLabel *, QStringList>> samples{
+        {title, {checkingTitle, retryingTitle, timeoutTitle, tr("Network state is incomplete"),
+                 tr("VPN lost its connection"), tr("Protection after an update is active"),
+                 tr("A tunnel DNS rule was detected"), tr("Possible leftover VPN routes detected"), detected,
+                 tr("No leftover Bimeron settings detected"), tr("Could not determine network state"),
+                 tr("Bimeron Core service is not responding"), tr("VPN reconnected"), tr("VPN reconnection failed")}},
+        {summary, {waitingText, timeoutText, retryFailedText, incompleteText, retryText, updateText}},
+        {vpn, QStringList{unknown, pending} + states.values()},
+        {dns, QStringList{unknown, pending} + dnsStates.values()},
+        {protection, {unknown, pending, holding, active, detected, noFilters}},
+        {serviceValue, {unknown, pending, tr("Running"), tr("Stopped")}},
+        {localDnsValue, {unknown, pending, tr("Present"), tr("Absent")}},
+        {filtersValue, {unknown, pending, tr("Present"), tr("Absent")}},
+        {routes4Value, {unknown, pending, QStringLiteral("2147483647")}},
+        {routes6Value, {unknown, pending, QStringLiteral("2147483647")}}};
+    dialog->reflow = [=] {
+        const int width = dialog->width() - layout->contentsMargins().left() - layout->contentsMargins().right();
+        const int textWidth = width - scroll->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+        const int factCaption = qMin(120, textWidth / 3);
+        const int technicalCaption = textWidth / 2;
+        facts->setColumnMinimumWidth(0, factCaption);
+        technical->setColumnMinimumWidth(0, technicalCaption);
+        for (auto *rows : {facts, technical}) {
+            const int captionWidth = rows == facts ? factCaption : technicalCaption;
+            for (int row = 0; row < rows->rowCount(); ++row) {
+                auto *caption = rows->itemAtPosition(row, 0)->widget();
+                caption->setFixedWidth(captionWidth);
+            }
+        }
+        for (const auto &[field, texts] : samples) {
+            const int fieldWidth = field == title || field == summary ? textWidth
+                : field->parentWidget() == details ? textWidth - technicalCaption - 12 : textWidth - factCaption - 12;
+            QLabel sample;
+            sample.setFont(field->font());
+            sample.setTextFormat(Qt::PlainText);
+            sample.setWordWrap(true);
+            int height = 0;
+            for (const auto &text : texts) {
+                sample.setText(text);
+                height = qMax(height, sample.heightForWidth(fieldWidth));
+            }
+            field->setFixedHeight(height);
+        }
+        const bool wrap = width < again->sizeHint().width() + rightGroup->sizeHint().width() + footer->spacing();
+        footer->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    };
+    const auto preferredHeight = [=] {
+        bodyLayout->invalidate();
+        layout->invalidate();
+        return qMin(dialog->maximumHeight(), bodyLayout->sizeHint().height() + footer->sizeHint().height()
+                    + layout->contentsMargins().top() + layout->contentsMargins().bottom() + layout->spacing());
+    };
+    connect(detailsToggle, &QToolButton::toggled, dialog, [=, addedHeight = 0](bool expanded) mutable {
+        const int height = dialog->height();
+        const int collapsedHeight = expanded ? preferredHeight() : 0;
+        detailsToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        details->setVisible(expanded);
+        if (expanded) {
+            dialog->resize(dialog->width(), height + preferredHeight() - collapsedHeight);
+            addedHeight = dialog->height() - height;
+        } else {
+            dialog->resize(dialog->width(), height - addedHeight);
+        }
+    });
+    dialog->resize(qMin(560, available.width() - 32), 320);
+    dialog->reflow();
+    dialog->resize(dialog->width(), preferredHeight());
 
     // Keep these reads out of the normal poll handler, which can start a VPN session.
     auto *reader = new CoreClient(dialog);
@@ -7118,9 +7296,7 @@ void MainWindow::recoverNetwork() {
             && view.retryNow;
     };
     const auto render = [=, this](const QString &failure, bool checking) {
-        const auto unknown = tr("Unknown");
-        const auto checkingFact = tr("Checking");
-        const auto undetermined = checking ? checkingFact : unknown;
+        const auto undetermined = checking ? pending : unknown;
         const auto state = snapshot->status.value("State").toString();
         const auto killSwitch = snapshot->status.value("KillSwitch").toString();
         const auto observation = snapshot->observation;
@@ -7133,40 +7309,34 @@ void MainWindow::recoverNetwork() {
         };
         const int routes4 = count("routes4");
         const int routes6 = count("routes6");
-        const QHash<QString, QString> states{
-            {"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting")},
-            {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting")},
-            {"stopping", tr("Disconnecting")}, {"failed", tr("Connection failed")}};
-        const QHash<QString, QString> dnsStates{
-            {"tunnel", tr("Effective NRPT points to 198.18.0.2")},
-            {"other", tr("Effective NRPT does not point to the tunnel")},
-            {"ambiguous", tr("Effective NRPT is ambiguous")}};
         const auto presence = [&undetermined, this](const QString &value) {
             if (value == "present") return tr("Present");
             if (value == "absent") return tr("Absent");
             return undetermined;
         };
         auto protectionStatus = undetermined;
-        if (killSwitch == "holding") protectionStatus = tr("VPN protection is holding traffic");
-        else if (killSwitch == "active") protectionStatus = tr("VPN protection is active");
-        else if (filters == "present" || killSwitch == "residual") protectionStatus = tr("Bimeron filters detected");
-        else if (filters == "absent") protectionStatus = tr("No Bimeron filters detected");
+        if (killSwitch == "holding") protectionStatus = holding;
+        else if (killSwitch == "active") protectionStatus = active;
+        else if (filters == "present" || killSwitch == "residual") protectionStatus = detected;
+        else if (filters == "absent") protectionStatus = noFilters;
 
         const bool retryAvailable = !checking && failure.isEmpty() && canRetry();
         const bool updateHeld = !CoreUpdateResume::guard(snapshot->status, snapshot->capabilities, snapshot->instance).isEmpty();
         auto heading = tr("Network state is incomplete");
-        auto effect = tr("The available checks do not establish whether internet access works.");
+        auto effect = incompleteText;
         if (checking) {
-            heading = snapshot->retrying ? tr("Retrying the VPN connection") : tr("Checking network state");
-            effect = tr("Waiting for Bimeron Core to respond.");
+            heading = snapshot->retrying ? retryingTitle : checkingTitle;
+            effect = waitingText;
+        } else if (!failure.isEmpty()) {
+            heading = failure;
+            if (failure == timeoutTitle) effect = timeoutText;
         }
-        else if (!failure.isEmpty()) heading = failure;
         else if (retryAvailable) {
             heading = tr("VPN lost its connection");
-            effect = tr("You can retry the current VPN session.");
+            effect = retryText;
         } else if (updateHeld) {
             heading = tr("Protection after an update is active");
-            effect = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
+            effect = updateText;
         } else if (effectiveDns == "tunnel") heading = tr("A tunnel DNS rule was detected");
         else if (routes4 > 0 || routes6 > 0) heading = tr("Possible leftover VPN routes detected");
         else if (killSwitch == "residual" || filters == "present") heading = tr("Bimeron filters detected");
@@ -7175,18 +7345,17 @@ void MainWindow::recoverNetwork() {
                  && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
         title->setText(heading);
         summary->setText(effect);
-        vpn->setText(tr("VPN: %1").arg(checking ? checkingFact : states.value(state, unknown)));
-        dns->setText(tr("DNS: %1").arg(dnsStates.value(effectiveDns, undetermined)));
-        protection->setText(tr("Protection: %1").arg(protectionStatus));
-        const auto routeText = [&undetermined](int routes) { return routes < 0 ? undetermined : QString::number(routes); };
-        details->setText(QStringList{
-            tr("Windows service (SCM): %1").arg(snapshot->serviceState == 4 ? tr("Running")
-                : snapshot->serviceState == 1 ? tr("Stopped") : unknown),
-            tr("Local tunnel DNS rule: %1").arg(presence(localDns)),
-            tr("Possible IPv4 route matches: %1").arg(routeText(routes4)),
-            tr("Possible IPv6 route matches: %1").arg(routeText(routes6)),
-            tr("Bimeron filters: %1").arg(presence(filters))}.join('\n'));
-        again->setText(checking ? checkingFact : tr("Check again"));
+        summary->setToolTip({});
+        vpn->setText(checking ? pending : states.value(state, unknown));
+        dns->setText(checking ? pending : dnsStates.value(effectiveDns, unknown));
+        protection->setText(checking ? pending : protectionStatus);
+        const auto routeText = [&](int routes) { return checking || routes < 0 ? undetermined : QString::number(routes); };
+        serviceValue->setText(checking ? pending : snapshot->serviceState == 4 ? tr("Running")
+            : snapshot->serviceState == 1 ? tr("Stopped") : unknown);
+        localDnsValue->setText(checking ? pending : presence(localDns));
+        routes4Value->setText(routeText(routes4));
+        routes6Value->setText(routeText(routes6));
+        filtersValue->setText(checking ? pending : presence(filters));
         again->setEnabled(!checking);
         retry->setVisible(retryAvailable);
     };
@@ -7206,7 +7375,7 @@ void MainWindow::recoverNetwork() {
     connect(reader, &CoreClient::failed, dialog, [=](const QString &command, CoreClient::Failure reason, const QString &) {
         const bool noResponse = reason == CoreClient::Failure::Transport || reason == CoreClient::Failure::Timeout
             || reason == CoreClient::Failure::ServiceNotRunning;
-        render(command == "observe_windows_network" ? QString{}
+        render(reason == CoreClient::Failure::Timeout ? timeoutTitle : command == "observe_windows_network" ? QString{}
             : noResponse ? tr("Bimeron Core service is not responding") : invalid, false);
     });
     connect(reader, &CoreClient::replied, dialog, [=, this](const QString &command, const QJsonObject &reply) {
@@ -7277,7 +7446,8 @@ void MainWindow::recoverNetwork() {
             render(connected ? tr("VPN reconnected") : tr("VPN reconnection failed"), false);
             if (!connected) {
                 const auto reason = error.isEmpty() ? reconnectView_.detail : coreCodeText(errorCatalog(), error);
-                if (!reason.isEmpty()) summary->setText(reason);
+                summary->setText(retryFailedText);
+                summary->setToolTip(reason);
             }
         }
     });
@@ -7310,10 +7480,9 @@ void MainWindow::recoverNetwork() {
     });
     read();
     dialog->open();
-    QWidget::setTabOrder(detailsToggle, details);
-    QWidget::setTabOrder(details, again);
+    QWidget::setTabOrder(detailsToggle, again);
     QWidget::setTabOrder(again, retry);
-    QWidget::setTabOrder(retry, actions->button(QDialogButtonBox::Close));
+    QWidget::setTabOrder(retry, close);
 #else
     if (QMessageBox::warning(this, tr("Emergency recovery"),
         tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Use this only after a cleanup failure. Continue?"),

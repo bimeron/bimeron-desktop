@@ -2115,44 +2115,52 @@ struct ConnectionManagementTest {
         auto *dialog = window.emergencyRecovery_.data();
         require(dialog, "emergency dialog opened");
         auto *title = dialog->findChild<QLabel *>("emergencyRecoveryTitle");
-        auto *details = dialog->findChild<QLabel *>("emergencyRecoveryDetails");
+        auto *details = dialog->findChild<QWidget *>("emergencyRecoveryDetails");
+        auto *technical = dialog->findChild<QToolButton *>("emergencyDetailsToggle");
         const auto button = [dialog](const QString &text) -> QPushButton * {
             for (auto *candidate : dialog->findChildren<QPushButton *>())
                 if (candidate->text() == text) return candidate;
             return nullptr;
         };
-        auto *again = button(MainWindow::tr("Checking"));
-        auto *technical = button(MainWindow::tr("Technical details"));
+        auto *again = button(MainWindow::tr("Check", "emergency-action"));
         auto *retry = button(MainWindow::tr("Retry connection"));
-        require(title && details && again && technical && retry, "emergency dialog controls");
-        auto *actions = dialog->findChild<QDialogButtonBox *>();
-        require(actions && actions->buttons().contains(again) && actions->buttons().contains(retry)
-                && actions->button(QDialogButtonBox::Close) && !actions->buttons().contains(technical),
-                "emergency actions share a standard footer and details stay in the body");
+        auto *close = button(MainWindow::tr("Close"));
+        auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
+        require(title && details && again && technical && retry && close && routes6, "emergency dialog controls");
         const auto waiting = [&] {
-            const auto labels = dialog->findChildren<QLabel *>();
-            for (const auto &text : {MainWindow::tr("VPN: %1").arg(MainWindow::tr("Checking")),
-                                     MainWindow::tr("DNS: %1").arg(MainWindow::tr("Checking")),
-                                     MainWindow::tr("Protection: %1").arg(MainWindow::tr("Checking")),
-                                     MainWindow::tr("Waiting for Bimeron Core to respond.")}) {
-                require(std::any_of(labels.begin(), labels.end(), [&](const QLabel *label) { return label->text() == text; }),
-                        "emergency pending state has explicit progress text");
+            require(title->text() == MainWindow::tr("Checking network settings"), "emergency waiting replaces prior result");
+            for (const auto *name : {"emergencyVpn", "emergencyDns", "emergencyProtection", "emergencyService",
+                                     "emergencyLocalDns", "emergencyRoutes4", "emergencyRoutes6", "emergencyFilters"}) {
+                const auto *value = dialog->findChild<QLabel *>(QLatin1String(name));
+                require(value && value->text() == QStringLiteral("—"), "emergency pending values use a dash");
             }
-            require(!again->isEnabled() && again->text() == MainWindow::tr("Checking"),
-                    "emergency check is disabled during the read");
+            require(!again->isEnabled() && again->text() == MainWindow::tr("Check", "emergency-action")
+                    && technical->isEnabled() && close->isEnabled(), "only checking is disabled during a read");
         };
         waiting();
+        const auto collapsed = dialog->size();
+        const auto titlePos = title->mapTo(dialog, QPoint{});
+        technical->click();
+        QCoreApplication::processEvents();
+        const auto expanded = dialog->size();
+        require(expanded.height() > collapsed.height() && expanded.width() == collapsed.width()
+                && title->mapTo(dialog, QPoint{}) == titlePos, "emergency expands below the result");
+        require(!details->isHidden(), "technical details can open while reading");
         require(waitFor([&] { return again->isEnabled(); }), "legacy emergency status");
         require(commands == QStringList{"hello", "status"}, "old Core receives hello and status");
-        require(title->text() == MainWindow::tr("Network state is incomplete") && retry->isHidden(),
-                "missing observations do not claim clean or allow retry");
+        require(title->text() == MainWindow::tr("Network state is incomplete") && retry->isHidden()
+                && dialog->size() == expanded, "legacy result preserves geometry");
         technical->click();
-        require(!details->isHidden() && commands.size() == 2, "details do not issue requests");
-        dialog->resize(330, dialog->sizeHint().height());
         QCoreApplication::processEvents();
-        auto *close = actions->button(QDialogButtonBox::Close);
-        require(actions->rect().contains(again->geometry()) && actions->rect().contains(close->geometry())
-                && !again->geometry().intersects(close->geometry()), "emergency footer fits the narrow window");
+        require(dialog->size() == collapsed && title->mapTo(dialog, QPoint{}) == titlePos && commands.size() == 2,
+                "collapse restores the original size without another request");
+
+        dialog->resize(330, dialog->height());
+        QCoreApplication::processEvents();
+        const auto checkRect = QRect(again->mapTo(dialog, QPoint{}), again->size());
+        const auto closeRect = QRect(close->mapTo(dialog, QPoint{}), close->size());
+        require(dialog->rect().contains(checkRect) && dialog->rect().contains(closeRect)
+                && !checkRect.intersects(closeRect), "emergency footer fits the narrow window");
         const auto nextTabStop = [](QWidget *widget) {
             for (auto *next = widget->nextInFocusChain(); next != widget; next = next->nextInFocusChain()) {
                 if (next->isVisible() && next->isEnabled() && (next->focusPolicy() & Qt::TabFocus))
@@ -2160,9 +2168,10 @@ struct ConnectionManagementTest {
             }
             return widget;
         };
-        require(nextTabStop(technical) == details, "emergency details are reachable by Tab");
-        require(nextTabStop(details) == again, "emergency Check again follows details");
-        require(nextTabStop(again) == close, "emergency Close follows available actions");
+        require(nextTabStop(technical) == again && nextTabStop(again) == close, "emergency keyboard order");
+        technical->click();
+        QCoreApplication::processEvents();
+        const auto narrowExpanded = dialog->size();
 
         supported = true;
         struct Case {
@@ -2191,10 +2200,13 @@ struct ConnectionManagementTest {
             require(waitFor([&] { return again->isEnabled(); }), "emergency refresh completed");
             require(commands == QStringList{"hello", "status", "observe_windows_network"}, "bounded passive refresh");
             require(title->text() == MainWindow::tr(fixture.heading), "emergency summary");
-            require(details->text().contains(MainWindow::tr("Possible IPv6 route matches: %1")
-                .arg(MainWindow::tr(fixture.route6))), "emergency route details");
+            require(routes6->text() == MainWindow::tr(fixture.route6), "emergency route details");
+            require(dialog->size() == narrowExpanded && !details->isHidden(), "emergency refresh preserves size and details");
         }
-        dialog->close();
+        again->click();
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(dialog, &escape);
+        require(!dialog->isVisible(), "Escape closes emergency recovery while reading");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
     }
@@ -2334,7 +2346,7 @@ struct ConnectionManagementTest {
         require(window.reconnectNotifications_.recovering(), "cycle notification recorded");
 #ifdef Q_OS_WIN
         auto *result = recovery->findChild<QLabel *>("emergencyRecoveryTitle");
-        require(result->text() == MainWindow::tr("Retrying the VPN connection"), "retry acknowledgment is not success");
+        require(result->text() == MainWindow::tr("Connecting VPN"), "retry acknowledgment is not success");
         status = {{"State", "connected"}, {"Session", session(true)}, {"KillSwitch", "active"}};
         refresh();
         require(result->text() == MainWindow::tr("VPN reconnected"), "fresh connected status confirms retry");
