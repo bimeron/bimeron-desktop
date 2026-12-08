@@ -634,6 +634,13 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--wintun-reset-check")) {
+        require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
+        ConnectionManagementTest::wintunReset();
+        return 0;
+    }
+#endif
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
         ConnectionManagementTest::connectedProfileSelection();
@@ -847,6 +854,10 @@ int main(int argc, char **argv) {
     NativeIKEv2SessionTest::run();
     ConnectionManagementTest::profileGeometry(app, temporary.filePath("profile-geometry.png"));
     ConnectionManagementTest::endpointPingLayout();
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::wintunModeSelector();
+    ConnectionManagementTest::wintunReset();
+#endif
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
