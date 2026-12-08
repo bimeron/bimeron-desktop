@@ -2123,6 +2123,27 @@ struct ConnectionManagementTest {
 
 #ifdef Q_OS_WIN
     static void emergencyRecoveryView() {
+        const QString busyEndpoint = "bimeron-busy-check-" + QUuid::createUuid().toString(QUuid::Id128);
+        const auto busyPipe = (QStringLiteral("\\\\.\\pipe\\") + busyEndpoint).toStdWString();
+        const HANDLE occupied = CreateNamedPipeW(busyPipe.c_str(), PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+        require(occupied != INVALID_HANDLE_VALUE, "create single-instance check pipe");
+        const HANDLE holder = CreateFileW(busyPipe.c_str(), GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(holder != INVALID_HANDLE_VALUE, "occupy the sole check pipe instance");
+        CoreClient busyClient;
+        busyClient.setEndpoint(busyEndpoint);
+        bool timedOut = false;
+        QObject::connect(&busyClient, &CoreClient::failed, &busyClient,
+            [&](const QString &, CoreClient::Failure reason, const QString &) {
+                timedOut = reason == CoreClient::Failure::Timeout;
+            });
+        require(busyClient.request("hello", {}, 250) && busyClient.busy() && !timedOut,
+                "busy IPC must return to the UI event loop before timing out");
+        require(waitFor([&] { return timedOut && !busyClient.busy(); }), "busy pipe still has a bounded timeout");
+        CloseHandle(holder);
+        CloseHandle(occupied);
+
         QLocalServer server;
         require(server.listen("bimeron-emergency-" + QUuid::createUuid().toString()), "emergency endpoint");
         const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
@@ -2134,6 +2155,7 @@ struct ConnectionManagementTest {
         QJsonObject observation;
         bool supported = false;
         bool stale = false;
+        bool withholdHello = false;
         QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
             auto *socket = server.nextPendingConnection();
             QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
@@ -2144,6 +2166,7 @@ struct ConnectionManagementTest {
                 commands << command;
                 require(command == "hello" || command == "status" || command == "observe_windows_network",
                         "emergency view sends only passive requests");
+                if (withholdHello && command == "hello") return;
                 QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "emergency"},
                                   {"status", QJsonObject{{"State", "disconnected"}}}};
                 if (command == "hello" && supported)
@@ -2173,11 +2196,13 @@ struct ConnectionManagementTest {
             return nullptr;
         };
         auto *again = button(MainWindow::tr("Check", "emergency-action"));
+        auto *serviceDiagnostics = button(MainWindow::tr("Bimeron service"));
         auto *start = button(MainWindow::tr("Start service"));
         auto *retry = button(MainWindow::tr("Retry connection"));
         auto *close = button(MainWindow::tr("Close"));
         auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
-        require(title && details && again && start && technical && retry && close && routes6, "emergency dialog controls");
+        require(title && details && again && serviceDiagnostics && start && technical && retry && close && routes6,
+                "emergency dialog controls");
         auto *scroll = dialog->findChild<QScrollArea *>();
         require(technical->icon().isNull() && scroll && !scroll->widget()->autoFillBackground()
                 && !scroll->viewport()->autoFillBackground(), "emergency uses plain disclosure and transparent scrolling");
@@ -2208,6 +2233,27 @@ struct ConnectionManagementTest {
         QCoreApplication::processEvents();
         require(dialog->size() == collapsed && title->mapTo(dialog, QPoint{}) == titlePos && commands.size() == 2,
                 "collapse restores the original size without another request");
+
+        supported = true;
+        observation = QJsonObject{{"effective_dns", "other"}, {"local_dns_rule", "absent"},
+            {"routes4", 0}, {"routes6", 0}, {"protection_filters", "absent"}};
+        withholdHello = true;
+        commands.clear();
+        again->click();
+        waiting();
+        require(waitFor([&] { return again->isEnabled(); }, 6500)
+                && title->text() == MainWindow::tr("Network check timed out")
+                && commands == QStringList{"hello"} && serviceDiagnostics->isVisible() && serviceDiagnostics->isEnabled()
+                && start->isHidden(), "a running and unresponsive service offers diagnostics only");
+        withholdHello = false;
+        commands.clear();
+        again->click();
+        waiting();
+        require(waitFor([&] { return again->isEnabled(); })
+                && title->text() == MainWindow::tr("No leftover Bimeron settings detected")
+                && serviceDiagnostics->isHidden()
+                && commands == QStringList{"hello", "status", "observe_windows_network"},
+                "one click after timeout immediately clears the warning and reads fresh healthy state");
 
         dialog->resize(330, dialog->height());
         QCoreApplication::processEvents();
@@ -2285,6 +2331,21 @@ struct ConnectionManagementTest {
         QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QCoreApplication::sendEvent(dialog, &escape);
         require(!dialog->isVisible(), "Escape closes emergency recovery while reading");
+        require(waitFor([&] { return window.emergencyRecovery_.isNull(); }), "closed emergency window is released");
+        withholdHello = true;
+        window.serviceRecoveryButton_->click();
+        auto *diagnosticWindow = window.emergencyRecovery_.data();
+        require(diagnosticWindow, "emergency window reopens for a timeout");
+        QPushButton *backToService = nullptr;
+        for (auto *candidate : diagnosticWindow->findChildren<QPushButton *>())
+            if (candidate->text() == MainWindow::tr("Bimeron service")) { backToService = candidate; break; }
+        require(backToService && waitFor([&] { return backToService->isVisible(); }, 6500),
+                "timeout exposes the service diagnostics transition");
+        auto *existingServiceWindow = window.coreManagement_;
+        backToService->click();
+        require(!diagnosticWindow->isVisible() && window.coreManagement_ == existingServiceWindow
+                && existingServiceWindow->isVisible() && !window.repairSession_,
+                "diagnostics returns to the existing service window without starting repair");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
     }

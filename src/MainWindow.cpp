@@ -7431,6 +7431,8 @@ void MainWindow::recoverNetwork() {
 
     auto *footer = new QBoxLayout(QBoxLayout::LeftToRight);
     auto *again = new QPushButton(tr("Check", "emergency-action"));
+    auto *serviceDiagnostics = new QPushButton(tr("Bimeron service"));
+    serviceDiagnostics->hide();
     auto *startService = new QPushButton(tr("Start service"));
     startService->setObjectName("connectButton");
     startService->setProperty("mode", "connect");
@@ -7441,6 +7443,7 @@ void MainWindow::recoverNetwork() {
     auto *close = new QPushButton(tr("Close"));
     auto *left = new QHBoxLayout;
     left->addWidget(again);
+    left->addWidget(serviceDiagnostics);
     left->addWidget(startService);
     left->addWidget(retry);
     left->addStretch();
@@ -7470,6 +7473,7 @@ void MainWindow::recoverNetwork() {
     const auto waitingText = tr("Waiting for Bimeron Core to respond.");
     const auto timeoutTitle = tr("Network check timed out");
     const auto timeoutText = tr("Bimeron Core did not finish the check in time.");
+    const auto runningTimeoutText = tr("Open the Bimeron service window to check why Core is not responding.");
     const auto retryFailedText = tr("Check the connection status before trying again.");
     const auto incompleteText = tr("The available checks do not establish whether internet access works.");
     const auto retryText = tr("You can retry the current VPN session.");
@@ -7497,7 +7501,7 @@ void MainWindow::recoverNetwork() {
                  tr("No leftover Bimeron settings detected"), tr("Could not determine network state"),
                  tr("Bimeron Core service is not responding"), tr("VPN reconnected"), tr("VPN reconnection failed")}},
         {summary, {tr("Starting the service requires a protected installation of Bimeron."),
-                   tr("Safe startup could not be verified."), startTroubleshooting, stoppedText, waitingText, timeoutText, retryFailedText, incompleteText, retryText, updateText}},
+                   tr("Safe startup could not be verified."), startTroubleshooting, stoppedText, waitingText, timeoutText, runningTimeoutText, retryFailedText, incompleteText, retryText, updateText}},
         {vpn, QStringList{unknown, pending} + states.values()},
         {dns, QStringList{unknown, pending} + dnsStates.values()},
         {protection, {unknown, pending, holding, active, detected, noFilters}},
@@ -7534,7 +7538,7 @@ void MainWindow::recoverNetwork() {
             }
             field->setFixedHeight(height);
         }
-        const int actionWidth = qMax(startService->sizeHint().width(), retry->sizeHint().width());
+        const int actionWidth = qMax(serviceDiagnostics->sizeHint().width(), qMax(startService->sizeHint().width(), retry->sizeHint().width()));
         const bool wrap = width < again->sizeHint().width() + actionWidth + close->sizeHint().width()
             + left->spacing() + 2 * footer->spacing();
         footer->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
@@ -7646,6 +7650,10 @@ void MainWindow::recoverNetwork() {
         else if (effectiveDns == "other" && localDns == "absent" && routes4 == 0 && routes6 == 0
                  && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
         const bool startAvailable = !checking && startAllowed();
+        const bool serviceTimeout = !checking && failure == timeoutTitle
+            && snapshot->serviceState == SERVICE_RUNNING;
+        if (serviceTimeout) effect = runningTimeoutText;
+        serviceDiagnostics->setVisible(serviceTimeout);
         if (!checking && !startResult->isEmpty()) {
             heading = *startResult;
             if (heading == startFailed || heading == startTimedOut) effect = startTroubleshooting;
@@ -7844,7 +7852,18 @@ void MainWindow::recoverNetwork() {
         render({}, true);
     });
     connect(dialog, &QDialog::finished, reader, [reader] { reader->cancel(); });
+    connect(serviceDiagnostics, &QPushButton::clicked, dialog, [this, dialog] {
+        dialog->reject();
+        if (coreManagement_->isVisible()) {
+            coreManagement_->raise();
+            coreManagement_->activateWindow();
+            retryCoreAvailability();
+        } else {
+            openCoreManagement();
+        }
+    });
     connect(again, &QPushButton::clicked, dialog, [=] {
+        reader->cancel();
         startResult->clear();
         startDetail->clear();
         read();

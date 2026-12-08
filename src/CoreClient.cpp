@@ -118,27 +118,37 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
 
 // The server identity is verified before the first byte is written. A failed
 // check closes the endpoint and never falls back to another one.
-void CoreClient::connectVerified(QLocalSocket *socket, const QByteArray &payload, int timeoutMs) {
+void CoreClient::connectVerified(QLocalSocket *socket, const QByteArray &payload, int timeoutMs, quint64 pipeDeadline) {
     const Endpoint kind = policy();
     if (kind == Endpoint::Unknown) { finishUntrusted(QStringLiteral("unrecognized control endpoint")); return; }
+#ifndef Q_OS_WIN
+    Q_UNUSED(pipeDeadline);
+#endif
 #ifdef Q_OS_WIN
     // Open the pipe directly: QLocalSocket cannot request identification-only
     // SQOS, which keeps the server from impersonating this user. GENERIC_READ
     // includes the READ_CONTROL needed to read the pipe owner.
     const QString name = endpoint();
     const std::wstring path = (name.startsWith(QStringLiteral("\\\\")) ? name : QStringLiteral("\\\\.\\pipe\\") + name).toStdWString();
-    const ULONGLONG deadline = GetTickCount64() + ULONGLONG(qBound(0, timeoutMs, 5000));
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    for (;;) {
-        pipe = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) break;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG deadline = pipeDeadline ? pipeDeadline : now + ULONGLONG(qBound(0, timeoutMs, 5000));
+    HANDLE pipe = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         if (error == ERROR_ACCESS_DENIED) { finishError(tr("Access to Core was denied"), Failure::AccessDenied); return; }
         if (error != ERROR_PIPE_BUSY) { finishError(tr("Core unavailable")); return; }
-        const ULONGLONG now = GetTickCount64();
         if (now >= deadline) { finishError(tr("Core did not respond in time"), Failure::Timeout); return; }
-        WaitNamedPipeW(path.c_str(), DWORD(deadline - now));
+
+        // A stalled service can leave every pipe instance in use. Keep the UI
+        // event loop running while waiting for a fresh authenticated connection.
+        const QString requestId = requestId_;
+        QTimer::singleShot(int(qMin<ULONGLONG>(50, deadline - now)), this,
+            [this, socket, payload, timeoutMs, deadline, requestId] {
+                if (socket_ == socket && requestId_ == requestId)
+                    connectVerified(socket, payload, timeoutMs, deadline);
+            });
+        return;
     }
     QString mismatch;
     Failure failure = Failure::Untrusted;

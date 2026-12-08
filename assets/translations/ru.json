@@ -17,6 +17,7 @@
   "Checking network settings": "Проверяем настройки сети",
   "Connecting VPN": "Подключаем VPN",
   "Network check timed out": "Время проверки сети истекло",
+  "Open the Bimeron service window to check why Core is not responding.": "Откройте окно службы Bimeron, чтобы проверить, почему Core не отвечает.",
   "Bimeron Core did not finish the check in time.": "Служба Bimeron Core не завершила проверку вовремя.",
   "Check the connection status before trying again.": "Проверьте состояние подключения перед повторной попыткой.",
   "Windows directs DNS queries to 198.18.0.2": "Windows направляет DNS-запросы на 198.18.0.2",
