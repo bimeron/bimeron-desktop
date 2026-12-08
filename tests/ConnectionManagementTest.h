@@ -92,7 +92,7 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         window.autoConnectAttempted_ = true;
         auto *group = window.findChild<QGroupBox *>("settingsWintunMode");
-        require(group && group->title() == "VPN adapter creation", "Wintun modes have a named group");
+        require(group && group->title() == "TUN adapter creation", "Wintun modes have a named group");
         auto *buttons = window.wintunModeButtons_;
         auto *startup = group->findChild<QRadioButton *>("precreate");
         auto *first = group->findChild<QRadioButton *>("first_connect");
@@ -146,7 +146,7 @@ struct ConnectionManagementTest {
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json")
             && translator.translate("MainWindow", "At service startup", nullptr, -1) == QStringLiteral("При запуске службы")
-            && translator.translate("MainWindow", "VPN adapter creation", nullptr, -1) == QStringLiteral("Создание VPN-адаптера")
+            && translator.translate("MainWindow", "TUN adapter creation", nullptr, -1) == QStringLiteral("Создание TUN-адаптера")
             && !translator.translate("MainWindow", first->accessibleDescription().toUtf8().constData(), nullptr, -1).isEmpty(),
             "Wintun group, mode and hints have Russian labels");
 

@@ -1351,7 +1351,7 @@
   "system VPN": "системный VPN",
   "Hide": "Скрыть",
   "Bimeron service": "Служба Bimeron",
-  "VPN adapter creation": "Создание VPN-адаптера",
+  "TUN adapter creation": "Создание TUN-адаптера",
   "At service startup": "При запуске службы",
   "On first connection": "При первом подключении",
   "On every connection": "При каждом подключении",

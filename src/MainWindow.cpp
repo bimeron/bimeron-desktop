@@ -1355,7 +1355,7 @@ QWidget *MainWindow::settingsPage() {
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
 #ifdef Q_OS_WIN
-    auto *wintunGroup = new QGroupBox(tr("VPN adapter creation"));
+    auto *wintunGroup = new QGroupBox(tr("TUN adapter creation"));
     wintunGroup->setObjectName("settingsWintunMode");
     auto *wintunLayout = new QVBoxLayout(wintunGroup);
     wintunModeButtons_ = new QButtonGroup(wintunGroup);

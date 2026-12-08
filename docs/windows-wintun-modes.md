@@ -1,6 +1,6 @@
 # Windows VPN adapter modes
 
-The **VPN adapter creation** setting applies to profiles that use Wintun on Windows.
+The **TUN adapter creation** setting applies to profiles that use Wintun on Windows.
 
 | Mode | When Core creates the adapter | What happens on disconnect |
 | --- | --- | --- |
