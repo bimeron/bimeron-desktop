@@ -1528,12 +1528,14 @@ QWidget *MainWindow::settingsPage() {
     coreUpdateLabel_->hide();
     betaUpdatesCheck_->hide();
     managementLayout->addWidget(serviceAutomaticCheck_);
+#ifdef Q_OS_WIN
+    serviceRecoveryButton_ = new QPushButton(tr("Network recovery"));
+#else
     serviceRecoveryButton_ = new QPushButton(tr("Emergency network recovery"));
+#endif
     serviceRecoveryButton_->hide();
     connect(serviceRecoveryButton_, &QPushButton::clicked, this, &MainWindow::recoverNetwork);
-#ifdef Q_OS_WIN
-    service->addWidget(serviceRecoveryButton_);
-#else
+#ifndef Q_OS_WIN
     serviceRecoveryButton_->setObjectName("dangerButton");
     managementLayout->addWidget(serviceRecoveryButton_);
 #endif
@@ -1542,12 +1544,49 @@ QWidget *MainWindow::settingsPage() {
     connect(close, &QPushButton::clicked, this, [this] {
         coreManagement_->reject();
     });
+#ifdef Q_OS_WIN
+    class ServiceActions final : public QWidget {
+    public:
+        ServiceActions(QPushButton *details, QPushButton *recover, QPushButton *close, QPushButton *action) {
+            setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            layout_ = new QBoxLayout(QBoxLayout::LeftToRight, this);
+            layout_->setContentsMargins(0, 0, 0, 0);
+            left_->addWidget(details);
+            left_->addWidget(recover);
+            left_->addStretch();
+            right_->addStretch();
+            right_->addWidget(close);
+            right_->addWidget(action);
+            layout_->addLayout(left_);
+            layout_->addLayout(right_);
+        }
+
+    protected:
+        bool event(QEvent *event) override {
+            if (event->type() == QEvent::LayoutRequest || event->type() == QEvent::Resize) {
+                const bool wrap = width() < left_->sizeHint().width() + right_->sizeHint().width() + layout_->spacing();
+                layout_->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+            }
+            return QWidget::event(event);
+        }
+
+    private:
+        QBoxLayout *layout_ = nullptr;
+        QHBoxLayout *left_ = new QHBoxLayout;
+        QHBoxLayout *right_ = new QHBoxLayout;
+    };
+    dialogLayout->addWidget(new ServiceActions(details, serviceRecoveryButton_, close, settingsRetry_));
+    QWidget::setTabOrder(details, serviceRecoveryButton_);
+    QWidget::setTabOrder(serviceRecoveryButton_, close);
+    QWidget::setTabOrder(close, settingsRetry_);
+#else
     auto *dialogActions = new QHBoxLayout;
     dialogActions->addWidget(details);
     dialogActions->addStretch();
     dialogActions->addWidget(close);
     dialogActions->addWidget(settingsRetry_);
     dialogLayout->addLayout(dialogActions);
+#endif
     QTimer::singleShot(0, this, &MainWindow::refreshServiceStatus);
 #endif
     layout->addStretch();

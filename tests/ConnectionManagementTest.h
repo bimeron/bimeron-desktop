@@ -4448,6 +4448,16 @@ struct ConnectionManagementTest {
                 && window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready
                 && window.settingsRetry_->isHidden() && open->isEnabled() && !server.hasPendingConnections(),
                 "fresh status opens the ready window once without another request");
+#ifdef Q_OS_WIN
+        auto *details = window.coreManagement_->findChild<QPushButton *>("coreManagementDetailsToggle");
+        auto *recovery = window.serviceRecoveryButton_;
+        auto *close = window.coreManagementClose_;
+        auto *footer = details->parentWidget();
+        require(recovery->isVisible() && recovery->parentWidget() == footer
+                && details->geometry().right() < recovery->geometry().left()
+                && recovery->geometry().right() < close->geometry().left()
+                && details->y() == close->y(), "network recovery is beside Details in the service footer");
+#endif
 
         window.coreManagement_->reject();
         open->click();
@@ -4457,6 +4467,16 @@ struct ConnectionManagementTest {
                 && window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing
                 && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled() && open->isEnabled(),
                 "a fresh failure opens the window with the repair action");
+#ifdef Q_OS_WIN
+        footer->setFixedWidth(qMax(recovery->sizeHint().width() + details->sizeHint().width(),
+                                   close->sizeHint().width() + window.settingsRetry_->sizeHint().width()) + 8);
+        require(waitFor([&] { return close->y() > recovery->y(); })
+                && recovery->y() == details->y() && close->y() == window.settingsRetry_->y()
+                && footer->rect().contains(window.settingsRetry_->geometry()),
+                "narrow service footer wraps the right group together without clipping");
+        footer->setMinimumWidth(0);
+        footer->setMaximumWidth(QWIDGETSIZE_MAX);
+#endif
         window.coreManagement_->reject();
 
         open->click();
