@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <filesystem>
 #include "XraySubscription.h"
 #include "ProfileFlag.h"
 #include <QCryptographicHash>
@@ -4320,6 +4321,17 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
     }
     const QString keyReference = ProfileStore::keyFileReference(profileText);
     const bool managedWireGuard = ProfileStore::managedKeyFile(profiles_[row].path, keyReference);
+    if (managedWireGuard && !wireGuardFile) {
+        const auto path = ProfileStore::keyFilePath(profiles_[row].path, keyReference);
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(std::filesystem::path(path.toStdU16String()), error);
+        if (status.type() == std::filesystem::file_type::not_found
+            && (!error || error == std::errc::no_such_file_or_directory)) {
+            QMessageBox::warning(this, tr("Profile unavailable"),
+                tr("The WireGuard configuration file was not found. Add the profile again or restore the file."));
+            return false;
+        }
+    }
     if ((wireGuardFile || managedWireGuard) && !WireGuardCore::serviceSupported(capabilities_)) {
         QMessageBox::warning(this, tr("Feature not supported"), tr("The running Core does not support WireGuard and AmneziaWG. Start or update Core."));
         return false;

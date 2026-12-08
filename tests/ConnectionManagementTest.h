@@ -5263,6 +5263,30 @@ struct ConnectionManagementTest {
             attempt(advertisement.toBool(), 0);
             attempt(true, 1);
         }
+        QFile wrapperFile(plain);
+        require(wrapperFile.open(QIODevice::ReadOnly), "read the managed WireGuard wrapper");
+        const QString keyPath = ProfileStore::keyFilePath(plain,
+            ProfileStore::keyFileReference(QString::fromUtf8(wrapperFile.readAll())));
+        wrapperFile.close();
+        require(QFile::remove(keyPath), "remove only the managed WireGuard fixture");
+        const int startsBeforeUnreadableKey = starts;
+        const auto unavailable = [&](const QString &expected) {
+            QString notice;
+            QTimer dismiss;
+            QObject::connect(&dismiss, &QTimer::timeout, [&] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    notice = box->text();
+                    box->reject();
+                }
+            });
+            dismiss.start(1);
+            require(!window.startProfile(1) && notice == expected && starts == startsBeforeUnreadableKey,
+                "unavailable WireGuard configuration reports its reason and never sends Start");
+        };
+        unavailable(MainWindow::tr("The WireGuard configuration file was not found. Add the profile again or restore the file."));
+        require(ProfileStore::writeConfig(keyPath, QByteArray(64 * 1024 + 1, 'x'), &error), "write oversized WireGuard fixture");
+        unavailable(MainWindow::tr("The selected Core cannot open this WireGuard configuration. Check the profile file or update Core."));
+        require(ProfileStore::writeConfig(keyPath, key, &error), "restore the WireGuard fixture");
         for (const bool replaceInstance : {true, false}) {
             const int before = starts;
             holdStatus = true;

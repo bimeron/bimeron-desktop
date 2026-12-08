@@ -3303,6 +3303,7 @@
   "The running Core does not support WireGuard Reserved. Update Core before connecting.": "Запущенное ядро не поддерживает WireGuard Reserved. Обновите ядро перед подключением.",
   "Manage Core": "Управление ядром",
   "The selected Core cannot open this WireGuard configuration. Check the profile file or update Core.": "Выбранное ядро не может открыть эту конфигурацию WireGuard. Проверьте файл профиля или обновите ядро.",
+  "The WireGuard configuration file was not found. Add the profile again or restore the file.": "Файл конфигурации WireGuard не найден. Добавьте профиль заново или восстановите файл.",
   "Reserved byte %1": "Байт Reserved %1",
   "Optional (0–255)": "Необязательно (0–255)",
   "Enter all three Reserved bytes (0–255), or clear all three.": "Введите все три байта Reserved (0–255) или очистите все три поля.",
