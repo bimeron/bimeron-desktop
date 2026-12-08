@@ -7084,6 +7084,10 @@ void MainWindow::recoverNetwork() {
     bodyLayout->setContentsMargins(0, 0, 0, 0);
     bodyLayout->setSpacing(16);
     scroll->setWidget(body);
+    // Let the themed dialog show through the scroll area and its contents.
+    scroll->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
+    body->setAutoFillBackground(false);
     layout->addWidget(scroll, 1);
     const auto label = [](const QString &text = {}) {
         auto *row = new QLabel(text);
@@ -7124,25 +7128,12 @@ void MainWindow::recoverNetwork() {
 
     auto *detailsSection = new QVBoxLayout;
     detailsSection->setSpacing(6);
-    class DetailsButton final : public QToolButton {
-    protected:
-        void paintEvent(QPaintEvent *event) override {
-            QToolButton::paintEvent(event);
-            QPainter painter(this);
-            painter.setRenderHint(QPainter::Antialiasing);
-            painter.translate(12, height() / 2.0);
-            if (isChecked()) painter.rotate(90);
-            painter.setPen(QPen(palette().color(QPalette::ButtonText), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            const QPointF points[] = {{-2.5, -4.5}, {2, 0}, {-2.5, 4.5}};
-            painter.drawPolyline(points, 3);
-        }
-    };
-    auto *detailsToggle = new DetailsButton;
+    auto *detailsToggle = new QToolButton;
     detailsToggle->setObjectName("emergencyDetailsToggle");
     detailsToggle->setText(tr("Technical details"));
     detailsToggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
     detailsToggle->setStyleSheet(themedStyle(
-        "QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 6px 3px 24px; }"
+        "QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 6px; }"
         "QToolButton:hover { background: #edf5ff; }"
         "QToolButton:focus { border-color: #1677ff; }"));
     detailsToggle->setCheckable(true);
@@ -7169,18 +7160,13 @@ void MainWindow::recoverNetwork() {
     retry->setObjectName("connectButton");
     retry->setProperty("mode", "connect");
     auto *close = new QPushButton(tr("Close"));
-    auto *right = new QHBoxLayout;
-    auto *rightGroup = new QWidget;
-    rightGroup->setLayout(right);
-    right->setContentsMargins(0, 0, 0, 0);
-    right->addStretch();
-    right->addWidget(retry);
-    right->addWidget(close);
-    auto retryPolicy = retry->sizePolicy();
-    retryPolicy.setRetainSizeWhenHidden(true);
-    retry->setSizePolicy(retryPolicy);
-    footer->addWidget(again, 0, Qt::AlignLeft);
-    footer->addWidget(rightGroup, 1);
+    auto *left = new QHBoxLayout;
+    left->addWidget(again);
+    left->addWidget(retry);
+    left->addStretch();
+    footer->addLayout(left);
+    footer->addStretch();
+    footer->addWidget(close, 0, Qt::AlignRight);
     layout->addLayout(footer);
     connect(close, &QPushButton::clicked, dialog, &QDialog::reject);
     for (const auto &key : {QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)}) {
@@ -7255,7 +7241,9 @@ void MainWindow::recoverNetwork() {
             }
             field->setFixedHeight(height);
         }
-        const bool wrap = width < again->sizeHint().width() + rightGroup->sizeHint().width() + footer->spacing();
+        const int actionWidth = retry->sizeHint().width();
+        const bool wrap = width < again->sizeHint().width() + actionWidth + close->sizeHint().width()
+            + left->spacing() + 2 * footer->spacing();
         footer->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     };
     const auto preferredHeight = [=] {

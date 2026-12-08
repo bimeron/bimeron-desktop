@@ -2127,6 +2127,9 @@ struct ConnectionManagementTest {
         auto *close = button(MainWindow::tr("Close"));
         auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
         require(title && details && again && technical && retry && close && routes6, "emergency dialog controls");
+        auto *scroll = dialog->findChild<QScrollArea *>();
+        require(technical->icon().isNull() && scroll && !scroll->widget()->autoFillBackground()
+                && !scroll->viewport()->autoFillBackground(), "emergency uses plain disclosure and transparent scrolling");
         const auto waiting = [&] {
             require(title->text() == MainWindow::tr("Checking network settings"), "emergency waiting replaces prior result");
             for (const auto *name : {"emergencyVpn", "emergencyDns", "emergencyProtection", "emergencyService",
@@ -2328,13 +2331,27 @@ struct ConnectionManagementTest {
         require(waitFor([&] {
             return recovery->findChild<QLabel *>("emergencyRecoveryTitle")->text() == MainWindow::tr("VPN lost its connection");
         }), "emergency retry available");
+        QPushButton *check = nullptr;
+        QPushButton *retryAction = nullptr;
+        QPushButton *closeAction = nullptr;
         for (auto *button : recovery->findChildren<QPushButton *>()) {
-            if (button->text() == MainWindow::tr("Retry connection")) {
-                button->click();
-                button->click();
-                break;
-            }
+            if (button->text() == MainWindow::tr("Check", "emergency-action")) check = button;
+            if (button->text() == MainWindow::tr("Retry connection")) retryAction = button;
+            if (button->text() == MainWindow::tr("Close")) closeAction = button;
         }
+        require(check && retryAction && closeAction, "emergency retry footer controls");
+        QCoreApplication::processEvents();
+        const auto checkPos = check->mapTo(recovery, QPoint{});
+        const auto retryPos = retryAction->mapTo(recovery, QPoint{});
+        const auto closePos = closeAction->mapTo(recovery, QPoint{});
+        const auto recoverySize = recovery->size();
+        require(checkPos.x() < retryPos.x() && retryPos.x() < closePos.x(), "emergency retry follows Check before Close");
+        retryAction->click();
+        retryAction->click();
+        QCoreApplication::processEvents();
+        require(retryAction->isHidden() && check->mapTo(recovery, QPoint{}) == checkPos
+                && closeAction->mapTo(recovery, QPoint{}) == closePos && recovery->size() == recoverySize,
+                "emergency footer stays in place when retry disappears");
 #else
         window.retryNowButton_->click();
 #endif
