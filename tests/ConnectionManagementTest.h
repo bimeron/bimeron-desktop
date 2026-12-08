@@ -4643,6 +4643,9 @@ struct ConnectionManagementTest {
         require(starts == QStringList{"service start"} && window.manualServiceStartPending_
                 && !window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled(),
                 "guarded start dispatches once and immediately disables the visible action");
+        window.requestServiceStart();
+        require(starts.size() == 1 && !window.repairSession_,
+                "a second request while stopped adds no privileged command and never enters repair");
         window.serviceObservation_ = MainWindow::ServiceObservation::Transitional;
         window.updateCoreAvailability();
         window.requestServiceStart();
@@ -5031,6 +5034,8 @@ struct ConnectionManagementTest {
         window.helloReady_ = false;
         window.statusNeeded_ = true;
         window.availabilityFailure_ = CoreClient::Failure::Transport;
+        int mutations = 0;
+        window.repairCommandTest_ = [&](const QStringList &) { ++mutations; };
         const auto assess = [&](MainWindow::ServiceObservation state, const QString &expected) {
             window.serviceObservation_ = state;
             window.updateCoreAvailability();
@@ -5046,7 +5051,14 @@ struct ConnectionManagementTest {
         for (const auto observation : {MainWindow::ServiceObservation::Stopped, MainWindow::ServiceObservation::Failed}) {
             window.serviceObservation_ = observation;
             window.updateCoreAvailability();
-            require(window.recoveryAction_ == MainWindow::RecoveryAction::Restore && window.settingsRetry_->isEnabled(),
+            const bool canRequestRepair =
+#ifdef Q_OS_WIN
+                observation != MainWindow::ServiceObservation::Stopped;
+#else
+                true;
+#endif
+            require(window.recoveryAction_ == MainWindow::RecoveryAction::Restore
+                    && window.settingsRetry_->isEnabled() == canRequestRepair,
                     "abandoned lock requires bounded privileged diagnosis");
         }
         window.serviceStartBlock_ = DevelopmentCore::StartBlock::None;
@@ -5060,21 +5072,29 @@ struct ConnectionManagementTest {
                     "unknown observations retain the one-click repair entry point");
         }
         window.serviceStartBlock_ = DevelopmentCore::StartBlock::None;
+#ifdef Q_OS_WIN
+        assess(MainWindow::ServiceObservation::Running, "Service repair checks ownership");
+#else
         assess(MainWindow::ServiceObservation::Stopped, "Start the service");
         assess(MainWindow::ServiceObservation::Running, "Restore verifies ownership");
+#endif
         window.availabilityFailure_ = CoreClient::Failure::AccessDenied;
         window.updateCoreAvailability();
         require(window.coreManagementTitle_->text().contains("current permissions"),
                 "permission failure takes precedence over service state");
         require(window.connectionLabel_->text() == "Could not prepare connection",
                 "permission guidance agrees across pages");
-        int mutations = 0;
         window.serviceInstallButton_->disconnect(&window);
         window.serviceStartButton_->disconnect(&window);
         QObject::connect(window.serviceInstallButton_, &QPushButton::clicked, &window, [&] { ++mutations; });
         QObject::connect(window.serviceStartButton_, &QPushButton::clicked, &window, [&] { ++mutations; });
         window.core_.setEndpoint("recovery-action-" + QUuid::createUuid().toString());
-        for (const auto observation : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Stopped}) {
+        const QList observations{MainWindow::ServiceObservation::Missing
+#ifndef Q_OS_WIN
+            , MainWindow::ServiceObservation::Stopped
+#endif
+        };
+        for (const auto observation : observations) {
             for (const auto failure : {CoreClient::Failure::AccessDenied, CoreClient::Failure::Incompatible,
                                       CoreClient::Failure::Untrusted, CoreClient::Failure::InvalidResponse,
                                       CoreClient::Failure::ServiceNotRunning}) {
@@ -5605,6 +5625,11 @@ struct ConnectionManagementTest {
             window.startupPreparationPending_ = false;
             window.helloReady_ = false;
             window.statusNeeded_ = true;
+            window.probeTestMode_ = "valid";
+            window.repairSnapshotTest_ = [](auto &snapshot) {
+                snapshot.helperAvailable = true;
+                snapshot.helperTrusted = true;
+            };
             int launches = 0;
             window.repairCommandTest_ = [&](const QStringList &command) {
                 require(command.size() == 3 && command[0] == "repair-session"
@@ -5613,14 +5638,14 @@ struct ConnectionManagementTest {
                     "one bounded repair request binds nonce and caller PID");
                 ++launches;
             };
-            for (auto state : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Stopped,
-                               MainWindow::ServiceObservation::Unknown}) {
+            for (auto state : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Unknown}) {
                 window.availabilityVerificationDeadline_ = 0;
                 window.serviceObservation_ = state;
-                window.startRepairSession();
                 const int before = launches;
                 window.startRepairSession();
-                require(launches == before && window.repairSession_, "repeated Restore never elevates twice");
+                require(launches == before + 1 && window.repairSession_, "first Restore requests elevation once");
+                window.startRepairSession();
+                require(launches == before + 1 && window.repairSession_, "repeated Restore adds no elevation request");
                 window.coreManagement_->hide();
                 window.openCoreManagement();
                 require(window.repairSession_ && !window.settingsRetry_->isEnabled(), "close and reopen retains session");
@@ -5628,11 +5653,15 @@ struct ConnectionManagementTest {
                 window.repairSessionDone_ = true;
                 window.repairSessionOK_ = true;
                 window.finishServiceCommand(0);
-                require(launches == before && window.availabilityVerificationDeadline_ > 0
+                require(launches == before + 1 && window.availabilityVerificationDeadline_ > 0
                     && !window.helloReady_, "session completion verifies readiness without second elevation");
                 window.core_.cancel();
+                require(waitFor([&] { return !window.serviceStatusProcess_; }), "fixture SCM inspection completes before retry");
+                window.core_.cancel();
             }
+            window.probeTestMode_.clear();
             window.availabilityVerificationDeadline_ = 0;
+            window.serviceObservation_ = MainWindow::ServiceObservation::Unknown;
             window.startRepairSession();
             const int before = launches;
             window.repairSessionDone_ = true;
@@ -5810,7 +5839,12 @@ struct ConnectionManagementTest {
             require(window.availabilityVerificationDeadline_ > 0 && !window.helloReady_ && window.autoConnectAttempted_,
                     "start success verifies readiness without profile auto-connect");
             window.core_.cancel();
-            window.availabilityVerificationDeadline_ = 0;
+            window.helloReady_ = true;
+            window.statusNeeded_ = false;
+            window.updateCoreAvailability();
+            require(!window.availabilityVerificationDeadline_ && !window.manualServiceStartPending_,
+                    "verified readiness completes the first start before the separate recovery scenario");
+            window.invalidateConnection();
             commands.clear();
             window.startAfterRecovery_ = true;
             require(window.runServiceCommand({"recover"}, "Restoring network"), "authorized fake recovery begins");
