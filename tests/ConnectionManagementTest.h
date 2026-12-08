@@ -2071,6 +2071,102 @@ struct ConnectionManagementTest {
         else QSettings().remove("app/notifications");
     }
 
+#ifdef Q_OS_WIN
+    static void emergencyRecoveryView() {
+        QLocalServer server;
+        require(server.listen("bimeron-emergency-" + QUuid::createUuid().toString()), "emergency endpoint");
+        const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        MainWindow window;
+        window.core_.setEndpoint("bimeron-idle-" + QUuid::createUuid().toString());
+        window.validationExecutable_ = "missing-core";
+        QStringList commands;
+        QJsonObject observation;
+        bool supported = false;
+        bool stale = false;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                if (!socket->canReadLine()) return;
+                const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                const auto command = request.value("command").toString();
+                commands << command;
+                require(command == "hello" || command == "status" || command == "observe_windows_network",
+                        "emergency view sends only passive requests");
+                QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "emergency"},
+                                  {"status", QJsonObject{{"State", "disconnected"}}}};
+                if (command == "hello" && supported)
+                    reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1}};
+                if (command == "observe_windows_network") {
+                    require(request.value("instance") == "emergency", "observation is instance-bound");
+                    reply["windows_network_observation"] = observation;
+                    if (stale) reply["instance"] = "restarted";
+                }
+                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            });
+        });
+
+        window.updateCoreAvailability();
+        window.coreManagement_->show();
+        require(window.serviceRecoveryButton_->isVisible() && window.serviceRecoveryButton_->isEnabled(),
+                "emergency entry visible in service management");
+        window.serviceRecoveryButton_->click();
+        auto *dialog = window.emergencyRecovery_.data();
+        require(dialog, "emergency dialog opened");
+        auto *title = dialog->findChild<QLabel *>("emergencyRecoveryTitle");
+        auto *details = dialog->findChild<QLabel *>("emergencyRecoveryDetails");
+        const auto button = [dialog](const QString &text) -> QPushButton * {
+            for (auto *candidate : dialog->findChildren<QPushButton *>())
+                if (candidate->text() == text) return candidate;
+            return nullptr;
+        };
+        auto *again = button(MainWindow::tr("Check again"));
+        auto *technical = button(MainWindow::tr("Technical details"));
+        auto *retry = button(MainWindow::tr("Retry connection"));
+        require(title && details && again && technical && retry, "emergency dialog controls");
+        require(waitFor([&] { return again->isEnabled(); }), "legacy emergency status");
+        require(commands == QStringList{"hello", "status"}, "old Core receives hello and status");
+        require(title->text() == MainWindow::tr("Network state is incomplete") && retry->isHidden(),
+                "missing observations do not claim clean or allow retry");
+        technical->click();
+        require(!details->isHidden() && commands.size() == 2, "details do not issue requests");
+
+        supported = true;
+        struct Case {
+            QJsonObject observation;
+            const char *heading;
+            const char *route6;
+            bool stale = false;
+        };
+        const QList<Case> cases{
+            {{{"effective_dns", "tunnel"}, {"local_dns_rule", "unknown"}, {"routes4", 1},
+              {"routes6", QJsonValue::Null}, {"protection_filters", "present"}},
+             "A tunnel DNS rule was detected", "Unknown"},
+            {{{"effective_dns", "unknown"}, {"local_dns_rule", "present"}, {"routes4", 0},
+              {"routes6", 0}, {"protection_filters", "unknown"}}, "A tunnel DNS rule was detected", "0"},
+            {{{"effective_dns", "other"}, {"local_dns_rule", "absent"}, {"routes4", 0},
+              {"routes6", 0}, {"protection_filters", "absent"}}, "No leftover Bimeron settings detected", "0"},
+            {{{"routes6", 2}}, "Possible leftover VPN routes detected", "2"},
+            {{{"routes6", 2}}, "Could not determine network state", "Unknown", true},
+        };
+        for (const auto &fixture : cases) {
+            observation = fixture.observation;
+            stale = fixture.stale;
+            commands.clear();
+            again->click();
+            require(waitFor([&] { return again->isEnabled(); }), "emergency refresh completed");
+            require(commands == QStringList{"hello", "status", "observe_windows_network"}, "bounded passive refresh");
+            require(title->text() == MainWindow::tr(fixture.heading), "emergency summary");
+            require(details->text().contains(MainWindow::tr("Possible IPv6 route matches: %1")
+                .arg(MainWindow::tr(fixture.route6))), "emergency route details");
+        }
+        dialog->close();
+        if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
+    }
+#endif
+
     // Reconnect policy view (#60) through a private IPC endpoint. The policy field
     // names are provisional; ReconnectPolicy::fromIpc() is the only mapping.
     static void reconnectPolicyView() {
@@ -2177,13 +2273,41 @@ struct ConnectionManagementTest {
         require(QRegularExpression(QStringLiteral("^Server unavailable · retrying in 0:4\\d$")).match(window.connectionLabel_->text()).hasMatch(),
                 "countdown re-renders every tick");
 
+#ifdef Q_OS_WIN
+        const auto previousEmergencyEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        window.recoverNetwork();
+        if (previousEmergencyEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEmergencyEndpoint);
+        auto *recovery = window.emergencyRecovery_.data();
+        require(waitFor([&] {
+            return recovery->findChild<QLabel *>("emergencyRecoveryTitle")->text() == MainWindow::tr("VPN lost its connection");
+        }), "emergency retry available");
+        for (auto *button : recovery->findChildren<QPushButton *>()) {
+            if (button->text() == MainWindow::tr("Retry connection")) {
+                button->click();
+                button->click();
+                break;
+            }
+        }
+#else
         window.retryNowButton_->click();
+#endif
         require(waitFor([&] { return commands.count("reconnect_now") == 1 && synchronized(); }), "Retry now sends the command");
         require(window.connectionLabel_->text() == "Reconnecting… (1/10)", "next cycle attempt");
         require(window.connectionLabel_->styleSheet().contains("#d69200"), "attempts are yellow");
         require(window.retryNowButton_->isHidden() && !window.reconnectCountdown_->isActive(), "no Retry now while attempting");
         require(!window.reconnectDetailLabel_->isHidden(), "held line while attempting");
         require(window.reconnectNotifications_.recovering(), "cycle notification recorded");
+#ifdef Q_OS_WIN
+        auto *result = recovery->findChild<QLabel *>("emergencyRecoveryTitle");
+        require(result->text() == MainWindow::tr("Retrying the VPN connection"), "retry acknowledgment is not success");
+        status = {{"State", "connected"}, {"Session", session(true)}, {"KillSwitch", "active"}};
+        refresh();
+        require(result->text() == MainWindow::tr("VPN reconnected"), "fresh connected status confirms retry");
+        require(commands.count("reconnect_now") == 1, "double click sends one retry");
+        recovery->close();
+#endif
 
         const QJsonObject heldFailure{{"State", "failed"}, {"Session", session(true)}, {"ReconnectAttempt", 3},
                                       {"ReconnectLimit", 3}, {"KillSwitch", "holding"}, {"LastError", "transport_check_failed"}};

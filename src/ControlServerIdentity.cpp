@@ -43,7 +43,8 @@ bool tokenIdentity(HANDLE process, QString *user, bool *elevated) {
     return ok && !user->isEmpty();
 }
 
-// Queried after the pipe is open, so a service that stopped meanwhile is seen.
+} // namespace
+
 void queryService(PipeObservation *result) {
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!manager) return;
@@ -59,7 +60,6 @@ void queryService(PipeObservation *result) {
     if (service) CloseServiceHandle(service);
     CloseServiceHandle(manager);
 }
-} // namespace
 
 QString currentUserSid() {
     QString user;

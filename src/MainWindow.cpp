@@ -1479,10 +1479,14 @@ QWidget *MainWindow::settingsPage() {
     betaUpdatesCheck_->hide();
     managementLayout->addWidget(serviceAutomaticCheck_);
     serviceRecoveryButton_ = new QPushButton(tr("Emergency network recovery"));
-    serviceRecoveryButton_->setObjectName("dangerButton");
     serviceRecoveryButton_->hide();
     connect(serviceRecoveryButton_, &QPushButton::clicked, this, &MainWindow::recoverNetwork);
+#ifdef Q_OS_WIN
+    service->addWidget(serviceRecoveryButton_);
+#else
+    serviceRecoveryButton_->setObjectName("dangerButton");
     managementLayout->addWidget(serviceRecoveryButton_);
+#endif
     auto *close = new QPushButton(tr("Close"));
     coreManagementClose_ = close;
     connect(close, &QPushButton::clicked, this, [this] {
@@ -4387,6 +4391,13 @@ void MainWindow::poll() {
     }
     if (retryNowRequested_) {
         retryNowRequested_ = false;
+#ifdef Q_OS_WIN
+        const auto target = std::exchange(retryNowTarget_, {});
+        if (target.first != instance_ || target.second != sessionId_) {
+            updateConnectionButton();
+            return;
+        }
+#endif
         // The pause may have ended while the request waited for the client.
         if (reconnectView_.retryNow) {
             // Guarded like stop: Core rejects it for another instance or session.
@@ -5301,6 +5312,9 @@ void MainWindow::retryReconnectNow() {
     if (!reconnectView_.retryNow || !helloReady_ || statusNeeded_ || controlBlocked() || !operation_.isEmpty()
         || retryNowRequested_) return;
     retryNowRequested_ = true;
+#ifdef Q_OS_WIN
+    retryNowTarget_ = {instance_, sessionId_};
+#endif
     updateConnectionButton();
     poll();
 }
@@ -6911,10 +6925,14 @@ void MainWindow::updateCoreAvailability() {
     for (auto *button : {serviceInstallButton_, serviceStartButton_, serviceStopButton_, serviceUpdateButton_, serviceUninstallButton_})
         if (button) button->setEnabled(systemControls);
     if (serviceAutomaticCheck_) serviceAutomaticCheck_->setEnabled(systemControls);
-    if (serviceRecoveryButton_) serviceRecoveryButton_->setEnabled(systemControls);
     if (serviceRecoveryButton_) {
+#ifdef Q_OS_WIN
+        serviceRecoveryButton_->setVisible(!development_->local());
+        serviceRecoveryButton_->setEnabled(!development_->local());
+#else
         serviceRecoveryButton_->setVisible(repairDiagnosis_.cause == ConnectionRepair::Cause::Cleanup);
         serviceRecoveryButton_->setEnabled(!busy);
+#endif
     }
 }
 
@@ -7026,11 +7044,277 @@ void MainWindow::refreshServiceStatus() {
 }
 
 void MainWindow::recoverNetwork() {
+#ifdef Q_OS_WIN
+    if (emergencyRecovery_) {
+        emergencyRecovery_->raise();
+        emergencyRecovery_->activateWindow();
+        return;
+    }
+    auto *dialog = new QDialog(coreManagement_);
+    emergencyRecovery_ = dialog;
+    new WindowPlacement::KeepFrameOnScreen(dialog, coreManagement_);
+    dialog->setObjectName("emergencyRecovery");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("Emergency network recovery"));
+    dialog->resize(540, 0);
+    auto *layout = new QVBoxLayout(dialog);
+    const auto label = [layout] {
+        auto *row = new QLabel;
+        row->setTextFormat(Qt::PlainText);
+        row->setWordWrap(true);
+        layout->addWidget(row);
+        return row;
+    };
+    auto *title = label();
+    title->setObjectName("emergencyRecoveryTitle");
+    title->setStyleSheet("font-size: 17px; font-weight: 700");
+    auto *summary = label();
+    auto *vpn = label();
+    auto *dns = label();
+    auto *protection = label();
+    auto *actions = new QHBoxLayout;
+    layout->addLayout(actions);
+    auto *again = new QPushButton(tr("Check again"));
+    auto *retry = new QPushButton(tr("Retry connection"));
+    actions->addWidget(again);
+    actions->addWidget(retry);
+    actions->addStretch();
+    auto *detailsToggle = new QPushButton(tr("Technical details"));
+    detailsToggle->setCheckable(true);
+    layout->addWidget(detailsToggle, 0, Qt::AlignLeft);
+    auto *details = label();
+    details->setObjectName("emergencyRecoveryDetails");
+    details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    details->hide();
+    connect(detailsToggle, &QPushButton::toggled, details, &QLabel::setVisible);
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close);
+    layout->addWidget(close);
+    connect(close, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+
+    // Keep these reads out of the normal poll handler, which can start a VPN session.
+    auto *reader = new CoreClient(dialog);
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+    const auto endpoint = qEnvironmentVariable("BIMERON_TEST_EMERGENCY_ENDPOINT");
+    if (!endpoint.isEmpty()) reader->setEndpoint(endpoint);
+#endif
+    struct Snapshot {
+        QString instance;
+        QJsonObject status;
+        QJsonObject capabilities;
+        QJsonObject observation;
+        quint32 serviceState = 0;
+        quint64 connectionGeneration = 0;
+        bool retrying = false;
+        bool retryAcknowledged = false;
+    };
+    auto snapshot = std::make_shared<Snapshot>();
+    const auto canRetry = [this, snapshot] {
+        const auto session = snapshot->status.value("Session").toObject();
+        const auto reconnect = ReconnectPolicy::fromIpc(snapshot->status, snapshot->capabilities);
+        const auto view = ReconnectPolicy::present(snapshot->status.value("State").toString(), reconnect, {}, false,
+                                                   QDateTime::currentMSecsSinceEpoch());
+        return !development_->local() && helloReady_ && !statusNeeded_ && !controlBlocked()
+            && !coreUpdatePrompting_ && operation_.isEmpty() && !retryNowRequested_
+            && !stopRequested_ && snapshot->connectionGeneration == connectionGeneration_
+            && reconnectView_.retryNow && !activeProxyMode() && sessionActive_
+            && !sessionId_.isEmpty() && session.value("id") == QJsonValue(sessionId_)
+            && session.value("active") == QJsonValue(true) && snapshot->instance == instance_
+            && view.retryNow;
+    };
+    const auto render = [=, this](const QString &failure, bool checking) {
+        const auto unknown = tr("Unknown");
+        const auto state = snapshot->status.value("State").toString();
+        const auto killSwitch = snapshot->status.value("KillSwitch").toString();
+        const auto observation = snapshot->observation;
+        const auto effectiveDns = observation.value("effective_dns").toString();
+        const auto localDns = observation.value("local_dns_rule").toString();
+        const auto filters = observation.value("protection_filters").toString();
+        const auto count = [&observation](const QString &key) {
+            const auto value = observation.value(key);
+            return value.toInt(-1);
+        };
+        const int routes4 = count("routes4");
+        const int routes6 = count("routes6");
+        const QHash<QString, QString> states{
+            {"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting")},
+            {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting")},
+            {"stopping", tr("Disconnecting")}, {"failed", tr("Connection failed")}};
+        const QHash<QString, QString> dnsStates{
+            {"tunnel", tr("Effective NRPT points to 198.18.0.2")},
+            {"other", tr("Effective NRPT does not point to the tunnel")},
+            {"ambiguous", tr("Effective NRPT is ambiguous")}};
+        const auto presence = [&unknown, this](const QString &value) {
+            if (value == "present") return tr("Present");
+            if (value == "absent") return tr("Absent");
+            return unknown;
+        };
+        auto protectionStatus = unknown;
+        if (killSwitch == "holding") protectionStatus = tr("VPN protection is holding traffic");
+        else if (killSwitch == "active") protectionStatus = tr("VPN protection is active");
+        else if (filters == "present" || killSwitch == "residual") protectionStatus = tr("Bimeron filters detected");
+        else if (filters == "absent") protectionStatus = tr("No Bimeron filters detected");
+
+        const bool retryAvailable = !checking && failure.isEmpty() && canRetry();
+        const bool updateHeld = !CoreUpdateResume::guard(snapshot->status, snapshot->capabilities, snapshot->instance).isEmpty();
+        auto heading = tr("Network state is incomplete");
+        auto effect = tr("The available checks do not establish whether internet access works.");
+        if (checking) heading = snapshot->retrying ? tr("Retrying the VPN connection") : tr("Checking network state");
+        else if (!failure.isEmpty()) heading = failure;
+        else if (retryAvailable) {
+            heading = tr("VPN lost its connection");
+            effect = tr("You can retry the current VPN session.");
+        } else if (updateHeld) {
+            heading = tr("Protection after an update is active");
+            effect = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
+        } else if (effectiveDns == "tunnel") heading = tr("A tunnel DNS rule was detected");
+        else if (routes4 > 0 || routes6 > 0) heading = tr("Possible leftover VPN routes detected");
+        else if (killSwitch == "residual" || filters == "present") heading = tr("Bimeron filters detected");
+        else if (localDns == "present") heading = tr("A tunnel DNS rule was detected");
+        else if (effectiveDns == "other" && localDns == "absent" && routes4 == 0 && routes6 == 0
+                 && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
+        title->setText(heading);
+        summary->setText(effect);
+        vpn->setText(tr("VPN: %1").arg(states.value(state, unknown)));
+        dns->setText(tr("DNS: %1").arg(dnsStates.value(effectiveDns, unknown)));
+        protection->setText(tr("Protection: %1").arg(protectionStatus));
+        const auto routeText = [&unknown](int routes) { return routes < 0 ? unknown : QString::number(routes); };
+        details->setText(QStringList{
+            tr("Windows service (SCM): %1").arg(snapshot->serviceState == 4 ? tr("Running")
+                : snapshot->serviceState == 1 ? tr("Stopped") : unknown),
+            tr("Local tunnel DNS rule: %1").arg(presence(localDns)),
+            tr("Possible IPv4 route matches: %1").arg(routeText(routes4)),
+            tr("Possible IPv6 route matches: %1").arg(routeText(routes6)),
+            tr("Bimeron filters: %1").arg(presence(filters))}.join('\n'));
+        again->setEnabled(!checking);
+        retry->setVisible(retryAvailable);
+    };
+    const auto invalid = tr("Could not determine network state");
+    auto *retryDeadline = new QTimer(dialog);
+    retryDeadline->setSingleShot(true);
+    const auto read = [=, this] {
+        retryDeadline->stop();
+        *snapshot = {};
+        ControlServerIdentity::PipeObservation service;
+        ControlServerIdentity::queryService(&service);
+        snapshot->serviceState = service.serviceState;
+        snapshot->connectionGeneration = connectionGeneration_;
+        render({}, true);
+        reader->request("hello");
+    };
+    connect(reader, &CoreClient::failed, dialog, [=](const QString &command, CoreClient::Failure reason, const QString &) {
+        const bool noResponse = reason == CoreClient::Failure::Transport || reason == CoreClient::Failure::Timeout
+            || reason == CoreClient::Failure::ServiceNotRunning;
+        render(command == "observe_windows_network" ? QString{}
+            : noResponse ? tr("Bimeron Core service is not responding") : invalid, false);
+    });
+    connect(reader, &CoreClient::replied, dialog, [=, this](const QString &command, const QJsonObject &reply) {
+        const auto instance = reply.value("instance").toString();
+        if (snapshot->connectionGeneration != connectionGeneration_ || development_->local()
+            || instance.isEmpty() || (command != "hello" && instance != snapshot->instance)) {
+            snapshot->instance.clear();
+            snapshot->status = {};
+            snapshot->observation = {};
+            render(invalid, false);
+            return;
+        }
+        if (command == "hello" || command == "status") {
+            if (command == "hello" && reply.value("error").toString().isEmpty()) {
+                snapshot->instance = instance;
+                snapshot->capabilities = reply.value("capabilities").toObject();
+                reader->request("status");
+                return;
+            }
+            const auto status = reply.value("status").toObject();
+            if (!reply.value("error").toString().isEmpty() ||
+                !QStringList{"disconnected", "connecting", "connected", "reconnecting", "stopping", "failed"}
+                     .contains(status.value("State").toString())) {
+                render(invalid, false);
+                return;
+            }
+            snapshot->status = status;
+            if (snapshot->capabilities.value("windows_network_observation_contract") == QJsonValue(1)) {
+                reader->request("observe_windows_network", {{"instance", instance}});
+                return;
+            }
+        } else if (reply.value("error") == QJsonValue("stale_instance")) {
+            snapshot->instance.clear();
+            snapshot->status = {};
+            render(invalid, false);
+            return;
+        } else if (reply.value("error").toString().isEmpty()) {
+            snapshot->observation = reply.value("windows_network_observation").toObject();
+        }
+        render({}, false);
+    });
+    connect(&core_, &CoreClient::replied, dialog, [=, this](const QString &command, const QJsonObject &reply) {
+        if (snapshot->instance.isEmpty()) return;
+        const auto session = reply.value("status").toObject().value("Session").toObject();
+        const auto latest = reply.value("status").toObject();
+        if (latest.isEmpty() && reply.value("instance") == QJsonValue(snapshot->instance)) return;
+        if (reply.value("instance") != QJsonValue(snapshot->instance)
+            || (!snapshot->status.isEmpty() && session.value("id") != snapshot->status.value("Session").toObject().value("id"))) {
+            reader->cancel();
+            snapshot->instance.clear();
+            snapshot->status = {};
+            snapshot->observation = {};
+            snapshot->retrying = false;
+            render(invalid, false);
+        } else if (snapshot->retrying && (command == "status" || command == ReconnectPolicy::Ipc::reconnectNowCommand)) {
+            snapshot->status = latest;
+            const auto state = latest.value("State");
+            const auto error = reply.value("error").toString();
+            if (command == ReconnectPolicy::Ipc::reconnectNowCommand && error.isEmpty()) {
+                snapshot->retryAcknowledged = true;
+                return;
+            }
+            if (error.isEmpty() && (!snapshot->retryAcknowledged || (state != QJsonValue("connected")
+                && state != QJsonValue("failed") && latest.value("ReconnectPhase") != QJsonValue("waiting")))) return;
+            retryDeadline->stop();
+            snapshot->retrying = false;
+            const bool connected = error.isEmpty() && state == QJsonValue("connected") && session.value("active") == QJsonValue(true);
+            render(connected ? tr("VPN reconnected") : tr("VPN reconnection failed"), false);
+            if (!connected) {
+                const auto reason = error.isEmpty() ? reconnectView_.detail : coreCodeText(errorCatalog(), error);
+                if (!reason.isEmpty()) summary->setText(reason);
+            }
+        }
+    });
+    connect(&core_, &CoreClient::failed, dialog, [=](const QString &, CoreClient::Failure, const QString &) {
+        if (snapshot->instance.isEmpty()) return;
+        reader->cancel();
+        snapshot->instance.clear();
+        snapshot->status = {};
+        snapshot->observation = {};
+        snapshot->retrying = false;
+        render(invalid, false);
+    });
+    connect(dialog, &QDialog::finished, reader, [reader] { reader->cancel(); });
+    connect(again, &QPushButton::clicked, dialog, read);
+    connect(retryDeadline, &QTimer::timeout, dialog, [=] {
+        if (snapshot->retrying) read();
+    });
+    connect(retry, &QPushButton::clicked, dialog, [=, this] {
+        if (snapshot->retrying) return;
+        if (!canRetry()) {
+            read();
+            return;
+        }
+        snapshot->retrying = true;
+        snapshot->retryAcknowledged = false;
+        snapshot->observation = {};
+        render({}, true);
+        retryReconnectNow();
+        retryDeadline->start(30000);
+    });
+    read();
+    dialog->open();
+#else
     if (QMessageBox::warning(this, tr("Emergency recovery"),
         tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Use this only after a cleanup failure. Continue?"),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) { startAfterRecovery_ = false; return; }
     if (development_->interruptedRecovery()) development_->recoverInterruptedNetwork();
     else runServiceCommand({"recover"}, tr("Emergency network recovery"));
+#endif
 }
 
 void MainWindow::applyStartupSetting(bool enabled) {

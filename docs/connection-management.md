@@ -8,6 +8,21 @@ service probe; backend/mutation invalidation still rejects stale results. A read
 disconnected Core needs no repair. Interrupted developer restoration remains an
 explicit, separately gated action; IPC failure never silently switches endpoints.
 
+## Emergency network recovery on Windows
+
+Open **Emergency network recovery** in Bimeron service management. Opening,
+checking again, and expanding technical details leave the network configuration
+untouched. The screen reads SCM separately from the authenticated Core pipe.
+It requests fresh status and, when advertised by Core, reads effective NRPT,
+local DNS rule presence, possible route matches by address family, and Bimeron
+filter presence. Older Core versions and failed observations leave affected
+facts unknown. These observations do not establish internet connectivity or
+ownership of a leftover rule, route, or filter.
+
+**Retry connection** uses the existing reconnect handler for the current VPN
+session. The screen reports success after fresh connected status for that
+session. Update protection follows the existing update resume flow.
+
 ## VPN endpoint ping
 
 On Windows and Linux, Refresh in the Profiles connection status row requests an

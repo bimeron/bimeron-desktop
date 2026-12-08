@@ -281,6 +281,9 @@ private:
     qint64 serviceTransitionSince_ = -1;
     void reportCoreUpdateResult(const QString &message);
     void recoverNetwork();
+#ifdef Q_OS_WIN
+    QPointer<QDialog> emergencyRecovery_;
+#endif
     void applyStartupSetting(bool enabled);
     void editProfile(int row);
     QIcon trayIcon(bool connected) const;
@@ -466,6 +469,9 @@ private:
     QString validationExecutable_;
     bool stopRequested_ = false;
     bool retryNowRequested_ = false;
+#ifdef Q_OS_WIN
+    QPair<QString, QString> retryNowTarget_;
+#endif
     bool connectionAttempted_ = false;
     bool quitRequested_ = false;
     bool startServiceAfterInstall_ = false;

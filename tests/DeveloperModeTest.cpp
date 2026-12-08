@@ -634,6 +634,14 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--emergency-network-recovery-test")) {
+        require(app.arguments().contains("--visual-check"), "emergency tests require isolated visual-check mode");
+        ConnectionManagementTest::reconnectPolicyView();
+        ConnectionManagementTest::emergencyRecoveryView();
+        return 0;
+    }
+#endif
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
         ConnectionManagementTest::connectedProfileSelection();
@@ -873,6 +881,9 @@ int main(int argc, char **argv) {
     CoreUpdatePromptTest::run();
     require(CoreUpdatePromptTest::failures == 0, "core update prompt");
     ConnectionManagementTest::reconnectPolicyView();
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::emergencyRecoveryView();
+#endif
     ConnectionManagementTest::inactiveSessionProfileRemoval();
     DevelopmentCore backend(temporary.filePath("missing-helper"));
     bool completed = false;
