@@ -7124,37 +7124,27 @@ void MainWindow::recoverNetwork() {
 
     auto *detailsSection = new QVBoxLayout;
     detailsSection->setSpacing(6);
-    class ChevronIcon final : public QIconEngine {
-    public:
-        ChevronIcon(const QColor &color, bool expanded) : color_(color), expanded_(expanded) {}
-        QIconEngine *clone() const override { return new ChevronIcon(color_, expanded_); }
-        void paint(QPainter *painter, const QRect &rect, QIcon::Mode, QIcon::State) override {
-            painter->save();
-            painter->setRenderHint(QPainter::Antialiasing);
-            painter->translate(rect.center() + QPointF(0.5, 0.5));
-            if (expanded_) painter->rotate(90);
-            painter->setPen(QPen(color_, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            const QPointF points[] = {{-2, -3.5}, {1.5, 0}, {-2, 3.5}};
-            painter->drawPolyline(points, 3);
-            painter->restore();
+    class DetailsButton final : public QToolButton {
+    protected:
+        void paintEvent(QPaintEvent *event) override {
+            QToolButton::paintEvent(event);
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.translate(12, height() / 2.0);
+            if (isChecked()) painter.rotate(90);
+            painter.setPen(QPen(palette().color(QPalette::ButtonText), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            const QPointF points[] = {{-2.5, -4.5}, {2, 0}, {-2.5, 4.5}};
+            painter.drawPolyline(points, 3);
         }
-    private:
-        QColor color_;
-        bool expanded_;
     };
-    auto *detailsToggle = new QToolButton;
+    auto *detailsToggle = new DetailsButton;
     detailsToggle->setObjectName("emergencyDetailsToggle");
     detailsToggle->setText(tr("Technical details"));
-    detailsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    detailsToggle->setIconSize(QSize(12, 12));
+    detailsToggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
     detailsToggle->setStyleSheet(themedStyle(
-        "QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 6px; }"
+        "QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 6px 3px 24px; }"
         "QToolButton:hover { background: #edf5ff; }"
         "QToolButton:focus { border-color: #1677ff; }"));
-    const auto chevronColor = detailsToggle->palette().color(QPalette::ButtonText);
-    const QIcon collapsedChevron(new ChevronIcon(chevronColor, false));
-    const QIcon expandedChevron(new ChevronIcon(chevronColor, true));
-    detailsToggle->setIcon(collapsedChevron);
     detailsToggle->setCheckable(true);
     detailsToggle->setFocusPolicy(Qt::StrongFocus);
     detailsSection->addWidget(detailsToggle, 0, Qt::AlignLeft);
@@ -7277,7 +7267,6 @@ void MainWindow::recoverNetwork() {
     connect(detailsToggle, &QToolButton::toggled, dialog, [=, addedHeight = 0](bool expanded) mutable {
         const int height = dialog->height();
         const int collapsedHeight = expanded ? preferredHeight() : 0;
-        detailsToggle->setIcon(expanded ? expandedChevron : collapsedChevron);
         details->setVisible(expanded);
         if (expanded) {
             dialog->resize(dialog->width(), height + preferredHeight() - collapsedHeight);
