@@ -1,4 +1,6 @@
 {
+  "Checking": "Проверяем",
+  "Waiting for Bimeron Core to respond.": "Ждём ответа Bimeron Core.",
   "Network cleanup from the interrupted session is unconfirmed. The system service remains blocked.": "Очистка сети после прерванного сеанса не подтверждена. Запуск системной службы заблокирован.",
   "Connecting": "Подключение",
   "Reconnecting": "Переподключение",

@@ -7072,24 +7072,20 @@ void MainWindow::recoverNetwork() {
     auto *vpn = label();
     auto *dns = label();
     auto *protection = label();
-    auto *actions = new QHBoxLayout;
-    layout->addLayout(actions);
-    auto *again = new QPushButton(tr("Check again"));
-    auto *retry = new QPushButton(tr("Retry connection"));
-    actions->addWidget(again);
-    actions->addWidget(retry);
-    actions->addStretch();
     auto *detailsToggle = new QPushButton(tr("Technical details"));
     detailsToggle->setCheckable(true);
     layout->addWidget(detailsToggle, 0, Qt::AlignLeft);
     auto *details = label();
     details->setObjectName("emergencyRecoveryDetails");
     details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    details->setFocusPolicy(Qt::StrongFocus);
     details->hide();
     connect(detailsToggle, &QPushButton::toggled, details, &QLabel::setVisible);
-    auto *close = new QDialogButtonBox(QDialogButtonBox::Close);
-    layout->addWidget(close);
-    connect(close, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    auto *actions = new QDialogButtonBox(QDialogButtonBox::Close);
+    auto *again = actions->addButton(tr("Check again"), QDialogButtonBox::ActionRole);
+    auto *retry = actions->addButton(tr("Retry connection"), QDialogButtonBox::ActionRole);
+    layout->addWidget(actions);
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
 
     // Keep these reads out of the normal poll handler, which can start a VPN session.
     auto *reader = new CoreClient(dialog);
@@ -7123,6 +7119,8 @@ void MainWindow::recoverNetwork() {
     };
     const auto render = [=, this](const QString &failure, bool checking) {
         const auto unknown = tr("Unknown");
+        const auto checkingFact = tr("Checking");
+        const auto undetermined = checking ? checkingFact : unknown;
         const auto state = snapshot->status.value("State").toString();
         const auto killSwitch = snapshot->status.value("KillSwitch").toString();
         const auto observation = snapshot->observation;
@@ -7143,12 +7141,12 @@ void MainWindow::recoverNetwork() {
             {"tunnel", tr("Effective NRPT points to 198.18.0.2")},
             {"other", tr("Effective NRPT does not point to the tunnel")},
             {"ambiguous", tr("Effective NRPT is ambiguous")}};
-        const auto presence = [&unknown, this](const QString &value) {
+        const auto presence = [&undetermined, this](const QString &value) {
             if (value == "present") return tr("Present");
             if (value == "absent") return tr("Absent");
-            return unknown;
+            return undetermined;
         };
-        auto protectionStatus = unknown;
+        auto protectionStatus = undetermined;
         if (killSwitch == "holding") protectionStatus = tr("VPN protection is holding traffic");
         else if (killSwitch == "active") protectionStatus = tr("VPN protection is active");
         else if (filters == "present" || killSwitch == "residual") protectionStatus = tr("Bimeron filters detected");
@@ -7158,7 +7156,10 @@ void MainWindow::recoverNetwork() {
         const bool updateHeld = !CoreUpdateResume::guard(snapshot->status, snapshot->capabilities, snapshot->instance).isEmpty();
         auto heading = tr("Network state is incomplete");
         auto effect = tr("The available checks do not establish whether internet access works.");
-        if (checking) heading = snapshot->retrying ? tr("Retrying the VPN connection") : tr("Checking network state");
+        if (checking) {
+            heading = snapshot->retrying ? tr("Retrying the VPN connection") : tr("Checking network state");
+            effect = tr("Waiting for Bimeron Core to respond.");
+        }
         else if (!failure.isEmpty()) heading = failure;
         else if (retryAvailable) {
             heading = tr("VPN lost its connection");
@@ -7174,10 +7175,10 @@ void MainWindow::recoverNetwork() {
                  && filters == "absent" && state == "disconnected") heading = tr("No leftover Bimeron settings detected");
         title->setText(heading);
         summary->setText(effect);
-        vpn->setText(tr("VPN: %1").arg(states.value(state, unknown)));
-        dns->setText(tr("DNS: %1").arg(dnsStates.value(effectiveDns, unknown)));
+        vpn->setText(tr("VPN: %1").arg(checking ? checkingFact : states.value(state, unknown)));
+        dns->setText(tr("DNS: %1").arg(dnsStates.value(effectiveDns, undetermined)));
         protection->setText(tr("Protection: %1").arg(protectionStatus));
-        const auto routeText = [&unknown](int routes) { return routes < 0 ? unknown : QString::number(routes); };
+        const auto routeText = [&undetermined](int routes) { return routes < 0 ? undetermined : QString::number(routes); };
         details->setText(QStringList{
             tr("Windows service (SCM): %1").arg(snapshot->serviceState == 4 ? tr("Running")
                 : snapshot->serviceState == 1 ? tr("Stopped") : unknown),
@@ -7185,6 +7186,7 @@ void MainWindow::recoverNetwork() {
             tr("Possible IPv4 route matches: %1").arg(routeText(routes4)),
             tr("Possible IPv6 route matches: %1").arg(routeText(routes6)),
             tr("Bimeron filters: %1").arg(presence(filters))}.join('\n'));
+        again->setText(checking ? checkingFact : tr("Check again"));
         again->setEnabled(!checking);
         retry->setVisible(retryAvailable);
     };
@@ -7308,6 +7310,10 @@ void MainWindow::recoverNetwork() {
     });
     read();
     dialog->open();
+    QWidget::setTabOrder(detailsToggle, details);
+    QWidget::setTabOrder(details, again);
+    QWidget::setTabOrder(again, retry);
+    QWidget::setTabOrder(retry, actions->button(QDialogButtonBox::Close));
 #else
     if (QMessageBox::warning(this, tr("Emergency recovery"),
         tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Use this only after a cleanup failure. Continue?"),
