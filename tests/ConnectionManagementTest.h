@@ -714,8 +714,39 @@ struct ConnectionManagementTest {
             return QByteArray{};
         };
 
+        const auto safeCode = [](const QString &value) {
+            static const QRegularExpression code("^[a-z][a-z0-9_]{0,63}$");
+            if (value.isEmpty()) return QStringLiteral("none");
+            return code.match(value).hasMatch() ? value : QStringLiteral("redacted");
+        };
+        QString startError;
+        const auto startObservation = QObject::connect(&window.core_, &CoreClient::replied, &window,
+            [&](const QString &command, const QJsonObject &reply) {
+                if (command == "start") startError = reply.value("error").toString();
+            });
+        // Let the real error handler complete so the observer can receive the reply after its dialog closes.
+        QTimer dismissError;
+        QObject::connect(&dismissError, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (box && box->parentWidget() == &window && box->icon() == QMessageBox::Warning)
+                box->accept();
+        });
+        const bool connectEnabled = window.connectButton_->isEnabled();
+        dismissError.start(100);
         window.connectButton_->click();
-        check(waitFor(connected, 20000), "connect a real VPN using snapshot A");
+        const bool connectedA = waitFor([&] { return connected() || !startError.isEmpty(); }, 20000)
+            && connected();
+        dismissError.stop();
+        QObject::disconnect(startObservation);
+        if (!connectedA) {
+            qWarning("Candidate A connect buttonEnabled=%d state=%s mode=%s operation=%s cleanupBlocked=%d "
+                     "sessionActive=%d statusNeeded=%d staged=%d startError=%s lastError=%s",
+                connectEnabled, qPrintable(safeCode(window.state_)), qPrintable(safeCode(window.sessionMode_)),
+                qPrintable(safeCode(window.operation_)), window.cleanupBlocked_, window.sessionActive_,
+                window.statusNeeded_, !window.xrayStartIdentity_.profileId.isEmpty(),
+                qPrintable(safeCode(startError)), qPrintable(safeCode(window.lastCoreError_)));
+        }
+        check(connectedA, "connect a real VPN using snapshot A");
         const auto sessionA = window.sessionId_;
         const auto instance = window.instance_;
         const auto profileA = window.activeProfileId_;
