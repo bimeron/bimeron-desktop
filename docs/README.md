@@ -28,6 +28,7 @@ Start with the [repository README](../README.md) for installation and an overvie
 ## Connection and Core service
 
 - [Connection management](connection-management.md)
+- [Windows VPN adapter modes](windows-wintun-modes.md)
 - [Bounded reconnect recovery](reconnect-attempts.md)
 - [Reconnect policy presentation](reconnect-policy.md): retry cycles, countdown and held protection
 - [Connection repair and service actions](service-actions.md)

@@ -64,6 +64,9 @@ private:
     friend struct StartupPreparationTest;
     QWidget *profilesPage();
     QWidget *settingsPage();
+#ifdef Q_OS_WIN
+    void renderWintunMode();
+#endif
     QWidget *logPage();
     QWidget *aboutPage();
     QWidget *developmentPage();
@@ -332,6 +335,14 @@ private:
     QLabel *sessionStatsLabel_ = nullptr;
     QLabel *coreVersionLabel_ = nullptr;
     QLabel *serviceStatusLabel_ = nullptr;
+#ifdef Q_OS_WIN
+    QComboBox *wintunModeSelector_ = nullptr;
+    QLabel *wintunModeHint_ = nullptr;
+    QString wintunMode_;
+    QString pendingWintunMode_;
+    qint64 nextWintunModeRead_ = -1;
+    bool wintunModeSaveFailed_ = false;
+#endif
     QLabel *coreUpdateLabel_ = nullptr;
     QPushButton *serviceInstallButton_ = nullptr;
     QPushButton *serviceStartButton_ = nullptr;

@@ -80,6 +80,89 @@ struct ConnectionManagementTest {
         return 0;
     }
 
+#ifdef Q_OS_WIN
+    static void wintunModeSelector() {
+        QLocalServer server;
+        require(server.listen("bimeron-wintun-" + QUuid::createUuid().toString()), "Wintun fixture endpoint");
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        window.autoConnectAttempted_ = true;
+        auto *selector = window.findChild<QComboBox *>("settingsWintunMode");
+        require(selector && selector->count() == 3 && !selector->isEnabled() && selector->currentIndex() == -1,
+                "unavailable Core leaves modes disabled and unselected");
+
+        QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{
+            {"State", "connected"}, {"Session", QJsonObject{
+                {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
+        window.handleReply("hello", hello);
+        require(!selector->isEnabled() && selector->currentData() == "per_connect",
+                "legacy Core displays its effective lifetime");
+
+        const auto receive = [&](const QString &command, const QString &mode = {}) {
+            require(waitFor([&] { return server.hasPendingConnections(); }), "Wintun request opens the control pipe");
+            auto *peer = server.nextPendingConnection();
+            require(waitFor([&] { return peer->canReadLine(); }), "Wintun request reaches Core");
+            const auto request = QJsonDocument::fromJson(peer->readLine()).object();
+            require(request.value("command") == command && request.value("wintun_adapter_mode").toString() == mode,
+                    "Wintun request sends the agreed command and mode");
+            return std::make_pair(peer, request.value("id"));
+        };
+        const auto respond = [&](QLocalSocket *peer, const QJsonValue &id, QJsonObject response) {
+            response.insert("version", 1);
+            response.insert("id", id);
+            response.insert("instance", hello.value("instance"));
+            response.insert("status", hello.value("status"));
+            peer->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+            peer->flush();
+        };
+        const auto select = [&](const QString &mode) {
+            const int index = selector->findData(mode);
+            selector->setCurrentIndex(index);
+            emit selector->activated(index);
+            require(!selector->isEnabled(), "pending Wintun save prevents a second edit");
+            return receive("set_wintun_adapter_mode", mode);
+        };
+        hello.insert("capabilities", QJsonObject{{"wintun_adapter_modes", 1}});
+        window.handleReply("hello", hello);
+        require(!selector->isEnabled() && selector->currentIndex() == -1, "compatible Core must supply its saved mode");
+        window.poll();
+        const auto [getPeer, getId] = receive("get_wintun_adapter_mode");
+        window.statusNeeded_ = false;
+        window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
+        respond(getPeer, getId, {{"wintun_adapter_mode", "precreate"}});
+        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "precreate",
+                "compatible Core supplies the default mode");
+
+        const auto [setPeer, setId] = select("first_connect");
+        respond(setPeer, setId, {{"wintun_adapter_mode", "first_connect"}});
+        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "first_connect"
+            && window.state_ == "connected" && window.sessionId_ == "session", "save preserves active session");
+
+        const auto [rejectPeer, rejectId] = select("per_connect");
+        respond(rejectPeer, rejectId, {{"error", "owner_denied"}});
+        const auto [refreshPeer, refreshId] = receive("get_wintun_adapter_mode");
+        respond(refreshPeer, refreshId, {{"wintun_adapter_mode", "first_connect"}});
+        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "first_connect"
+            && window.wintunModeSaveFailed_, "rejected save reports failure and restores the confirmed mode");
+
+        const auto [lostPeer, lostId] = select("per_connect");
+        lostPeer->abort();
+        require(waitFor([&] { return !window.helloReady_; }, 6500) && selector->currentIndex() == -1
+            && window.wintunModeSaveFailed_, "lost reply makes save and current mode unconfirmed");
+        window.retryAt_ = 0;
+        window.poll();
+        const auto [helloPeer, helloId] = receive("hello");
+        respond(helloPeer, helloId, hello);
+        require(waitFor([&] { return window.helloReady_; }), "Wintun fixture reconnects");
+        window.poll();
+        const auto [resolvePeer, resolveId] = receive("get_wintun_adapter_mode");
+        respond(resolvePeer, resolveId, {{"wintun_adapter_mode", "per_connect"}});
+        require(waitFor([&] { return selector->isEnabled(); }) && selector->currentData() == "per_connect",
+                "fresh read finds the mode saved before a lost reply");
+    }
+#endif
+
     static void endpointPingLayout() {
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json"), "load Russian ping labels");

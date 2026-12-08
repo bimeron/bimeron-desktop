@@ -1351,6 +1351,39 @@ QWidget *MainWindow::settingsPage() {
     auto *manage = new QPushButton(tr("Open"));
     serviceHeader->addWidget(manage);
     connect(manage, &QPushButton::clicked, this, &MainWindow::openCoreManagement);
+#ifdef Q_OS_WIN
+    auto *wintunLabel = new QLabel(tr("VPN adapter"));
+    wintunModeHint_ = new QLabel;
+    wintunModeHint_->setObjectName("sectionHint");
+    wintunModeHint_->setWordWrap(true);
+    wintunModeSelector_ = new HiDpiComboBox;
+    wintunModeSelector_->setObjectName("settingsWintunMode");
+    wintunModeSelector_->setAccessibleName(tr("VPN adapter"));
+    wintunModeSelector_->setPlaceholderText(tr("Unavailable"));
+    wintunModeSelector_->addItem(tr("Pre-create"), "precreate");
+    wintunModeSelector_->addItem(tr("On first connection"), "first_connect");
+    wintunModeSelector_->addItem(tr("On every connection"), "per_connect");
+    wintunLabel->setBuddy(wintunModeSelector_);
+    auto *wintunText = new QVBoxLayout;
+    wintunText->setSpacing(1);
+    wintunText->addWidget(wintunLabel);
+    wintunText->addWidget(wintunModeHint_);
+    auto *wintunRow = new QHBoxLayout;
+    wintunRow->setSpacing(16);
+    wintunRow->addLayout(wintunText, 1);
+    wintunRow->addWidget(wintunModeSelector_, 0, Qt::AlignVCenter);
+    service->addLayout(wintunRow);
+    connect(wintunModeSelector_, &QComboBox::activated, this, [this](int index) {
+        if (!wintunModeSelector_->isEnabled()) return;
+        const QString mode = wintunModeSelector_->itemData(index).toString();
+        if (mode.isEmpty() || mode == wintunMode_) return;
+        pendingWintunMode_ = mode;
+        wintunModeSaveFailed_ = false;
+        renderWintunMode();
+        poll();
+    });
+    renderWintunMode();
+#endif
     layout->addWidget(serviceCard);
     coreManagement_ = new QDialog(this);
     coreManagement_->setWindowTitle(tr("Bimeron service"));
@@ -3974,6 +4007,23 @@ void MainWindow::resetMeasurements() {
     if (trayTrafficAction_) trayTrafficAction_->setText(trayTraffic_);
 }
 
+#ifdef Q_OS_WIN
+void MainWindow::renderWintunMode() {
+    const bool serviceReady = helloReady_ && !development_->local();
+    const bool legacy = serviceReady && !capabilities_.contains("wintun_adapter_modes");
+    const bool saving = !pendingWintunMode_.isEmpty();
+    const bool supported = serviceReady && capabilities_.value("wintun_adapter_modes") == QJsonValue(1);
+    const QString mode = legacy ? QStringLiteral("per_connect")
+        : !supported ? QString() : saving ? pendingWintunMode_ : wintunMode_;
+    wintunModeSelector_->setCurrentIndex(wintunModeSelector_->findData(mode));
+    wintunModeSelector_->setEnabled(supported && !saving && !wintunMode_.isEmpty());
+    wintunModeHint_->setText(wintunModeSaveFailed_ ? tr("Could not confirm that the VPN adapter mode was saved.")
+        : saving ? tr("Saving…")
+        : legacy ? tr("This version of Core uses this mode for all Wintun connections.")
+        : tr("Applies to Wintun profiles on the next connection."));
+}
+#endif
+
 void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     finishGeoDataReconnect(tr("GeoData reconnection interrupted while checking the Core connection"));
     connectionLabel_->setToolTip({});
@@ -4009,6 +4059,13 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     syncEndpointPing();
     statusNeeded_ = true;
     capabilities_ = {};
+#ifdef Q_OS_WIN
+    wintunModeSaveFailed_ |= !pendingWintunMode_.isEmpty();
+    pendingWintunMode_.clear();
+    wintunMode_.clear();
+    nextWintunModeRead_ = -1;
+    renderWintunMode();
+#endif
     diagnostics_.advertise({});
     diagnosticSent_ = false;
     if (diagnosticCommand_ != "diagnostic_start") diagnosticCommand_.clear();
@@ -4385,6 +4442,17 @@ void MainWindow::poll() {
         core_.request("stop", guard, 120000);
         return;
     }
+#ifdef Q_OS_WIN
+    if (!pendingWintunMode_.isEmpty()) {
+        core_.request("set_wintun_adapter_mode", {{"wintun_adapter_mode", pendingWintunMode_}});
+        return;
+    }
+    if (nextWintunModeRead_ >= 0 && now >= nextWintunModeRead_) {
+        nextWintunModeRead_ = -1;
+        core_.request("get_wintun_adapter_mode");
+        return;
+    }
+#endif
     if (retryNowRequested_) {
         retryNowRequested_ = false;
         // The pause may have ended while the request waited for the client.
@@ -4820,6 +4888,8 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         retryCount_ = 0;
         capabilities_ = response.value("capabilities").toObject();
 #ifdef Q_OS_WIN
+        nextWintunModeRead_ = !development_->local() && capabilities_.value("wintun_adapter_modes") == QJsonValue(1) ? 0 : -1;
+        renderWintunMode();
         msiCoordinator_ = MsiCoordinatorLaunch::descriptor(response);
         const auto launchArgs = QCoreApplication::arguments();
         const int rejoin = launchArgs.indexOf("--msi-origin-rejoin");
@@ -4869,6 +4939,23 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     }
     handleStatus(status);
     handleDiagnosticGeneration(command, status, response);
+#ifdef Q_OS_WIN
+    if (command == "get_wintun_adapter_mode" || command == "set_wintun_adapter_mode") {
+        const bool saving = command == "set_wintun_adapter_mode";
+        const QString mode = response.value("wintun_adapter_mode").toString();
+        const bool valid = error.isEmpty() && wintunModeSelector_->findData(mode) >= 0
+            && (!saving || mode == pendingWintunMode_);
+        wintunMode_ = valid ? mode : QString();
+        if (saving) {
+            pendingWintunMode_.clear();
+            wintunModeSaveFailed_ = !valid;
+        }
+        nextWintunModeRead_ = valid ? -1 : saving ? 0 : pollClock_.elapsed() + 5000;
+        renderWintunMode();
+        QTimer::singleShot(0, this, &MainWindow::poll);
+        return;
+    }
+#endif
     if (command.startsWith("diagnostic_")) {
         diagnosticReply(command, response);
         return;

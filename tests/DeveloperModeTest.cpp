@@ -847,6 +847,9 @@ int main(int argc, char **argv) {
     NativeIKEv2SessionTest::run();
     ConnectionManagementTest::profileGeometry(app, temporary.filePath("profile-geometry.png"));
     ConnectionManagementTest::endpointPingLayout();
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::wintunModeSelector();
+#endif
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
