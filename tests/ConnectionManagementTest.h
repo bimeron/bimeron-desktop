@@ -81,6 +81,12 @@ struct ConnectionManagementTest {
     }
 
     static void endpointPingLayout() {
+        const QString pingPreview = qEnvironmentVariable("BIMERON_ENDPOINT_PING_PREVIEW");
+        if (!pingPreview.isEmpty()) {
+            const QString theme = qEnvironmentVariable("BIMERON_ENDPOINT_PING_PREVIEW_THEME", "light");
+            QSettings().setValue("app/theme", theme);
+            applyThemePalette(*static_cast<QApplication *>(QCoreApplication::instance()), theme);
+        }
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json"), "load Russian ping labels");
         QCoreApplication::installTranslator(&translator);
@@ -141,8 +147,8 @@ struct ConnectionManagementTest {
                 && refresh->parentWidget()->layout()->indexOf(refresh) + 1
                     == refresh->parentWidget()->layout()->indexOf(connectionControl),
                 "ping is immediately before the connection control in the Profiles footer");
-        require(!refresh->icon().isNull() && refresh->toolTip() == QStringLiteral("Измерить пинг")
-                && refresh->accessibleName() == refresh->toolTip(), "ping has an icon and accessible action label");
+        require(refresh->icon().isNull() && refresh->toolTip() == QStringLiteral("Измерить пинг")
+                && refresh->accessibleName() == refresh->toolTip(), "ping paints its own icon and retains its accessible action label");
         require(refresh->text() == QStringLiteral("Пинг —") && timer->interval() == 30000 && timer->isActive(),
                 "connected VPN immediately starts ping and the 30-second timer");
         const auto takePing = [&](const QString &session, int attempt) {
@@ -186,6 +192,12 @@ struct ConnectionManagementTest {
         require(timer->remainingTime() >= 29750 && refresh->text() == QStringLiteral("42 мс"),
                 "manual refresh restarts the interval and retains the last result while pending");
         checkResult("measured", 0, QStringLiteral("<1 мс"));
+        if (!pingPreview.isEmpty()) {
+            require(refresh->grab().save(pingPreview + ".png"), "capture the sub-millisecond ping button");
+            refresh->setEnabled(false);
+            require(refresh->grab().save(pingPreview + "-disabled.png"), "capture disabled ping appearance");
+            refresh->setEnabled(true);
+        }
         QMetaObject::invokeMethod(timer, "timeout");
         checkResult("timeout", QJsonValue(), QStringLiteral("Пинг —"));
         QMetaObject::invokeMethod(timer, "timeout");

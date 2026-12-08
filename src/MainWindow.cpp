@@ -42,6 +42,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QIconEngine>
+#include <QStylePainter>
 #include <QTabWidget>
 #include <QDir>
 #include <QEvent>
@@ -317,6 +318,43 @@ public:
         painter->drawRoundedRect(QRectF(5, 5, 7.5, 7.5), 0.7, 0.7);
         painter->restore();
     }
+};
+
+class EndpointPingButton final : public QPushButton {
+public:
+    using QPushButton::QPushButton;
+
+    QSize sizeHint() const override {
+        return QPushButton::sizeHint() + QSize(iconExtent + iconSpacing, 0);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text.clear();
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+
+        const int textWidth = fontMetrics().horizontalAdvance(text());
+        const int left = (width() - textWidth - iconSpacing - iconExtent) / 2;
+        painter.drawItemText(QRect(left, 0, textWidth, height()), Qt::AlignCenter,
+                             option.palette, isEnabled(), text(), QPalette::ButtonText);
+
+        painter.translate(left + textWidth + iconSpacing, (height() - iconExtent) / 2.0);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QColor color = isEnabled()
+            ? (appDarkMode() ? QColor("#78b4ff") : option.palette.color(QPalette::Highlight))
+            : option.palette.color(QPalette::Disabled, QPalette::PlaceholderText);
+        painter.setPen(QPen(color, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawArc(QRectF(2, 2, 10, 10), 18 * 16, 295 * 16);
+        const QPointF head[] = {{11.75, 2.25}, {11.75, 5.45}, {8.55, 5.45}};
+        painter.drawPolyline(head, 3);
+    }
+
+private:
+    static constexpr int iconExtent = 14;
+    static constexpr int iconSpacing = 7;
 };
 
 class ConnectionButtonContainer final : public QWidget {
@@ -1066,10 +1104,9 @@ QWidget *MainWindow::profilesPage() {
     connect(openListButton_, &QPushButton::clicked, this, [this] { openSubscription(selectedSubscription()); });
     buttons->addWidget(openListButton_);
     buttons->addStretch();
-    endpointPingRefresh_ = new QPushButton(tr("Ping —"), normalActions);
+    endpointPingRefresh_ = new EndpointPingButton(tr("Ping —"), normalActions);
     endpointPingRefresh_->setObjectName("endpointPingRefresh");
     endpointPingRefresh_->setLayoutDirection(Qt::RightToLeft);
-    endpointPingRefresh_->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
     endpointPingRefresh_->setToolTip(tr("Measure ping"));
     endpointPingRefresh_->setAccessibleName(endpointPingRefresh_->toolTip());
     const int placeholderWidth = endpointPingRefresh_->sizeHint().width();
