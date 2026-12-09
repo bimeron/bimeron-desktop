@@ -4898,8 +4898,16 @@ void MainWindow::finishEndpointPing(const QJsonObject &response) {
         const auto outcome = result.value("outcome").toString();
         if (outcome == "measured") {
             const auto elapsed = result.value("elapsed_us").toInteger(-1);
-            if (elapsed >= 0) endpointPingResult_ = elapsed < 1000
-                ? tr("<1 ms") : tr("%1 ms").arg(elapsed / 1000);
+            if (elapsed >= 1000) {
+                endpointPingResult_ = tr("%1 ms").arg(elapsed / 1000 + (elapsed % 1000 >= 500));
+            } else if (elapsed >= 995) {
+                endpointPingResult_ = tr("%1 ms").arg(1);
+            } else if (elapsed >= 0) {
+                const auto hundredths = qMax<qint64>(1, (elapsed + 5) / 10);
+                QString fraction = QStringLiteral("%1").arg(hundredths, 2, 10, QLatin1Char('0'));
+                if (fraction.endsWith(QLatin1Char('0'))) fraction.chop(1);
+                endpointPingResult_ = tr("0.%1 ms").arg(fraction);
+            }
         }
     }
     renderEndpointPing();

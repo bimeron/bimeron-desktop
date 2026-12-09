@@ -469,12 +469,29 @@ struct ConnectionManagementTest {
         refresh->click();
         require(timer->remainingTime() >= 29750 && refresh->text() == QStringLiteral("42 мс"),
                 "manual refresh restarts the interval and retains the last result while pending");
-        checkResult("measured", 0, QStringLiteral("<1 мс"));
+        checkResult("measured", 0, QStringLiteral("0,01 мс"));
         if (!pingPreview.isEmpty()) {
             require(refresh->grab().save(pingPreview + ".png"), "capture the sub-millisecond ping button");
             refresh->setEnabled(false);
             require(refresh->grab().save(pingPreview + "-disabled.png"), "capture disabled ping appearance");
             refresh->setEnabled(true);
+        }
+        const std::pair<int, QString> roundingCases[] = {
+            {4, QStringLiteral("0,01 мс")},
+            {5, QStringLiteral("0,01 мс")},
+            {502, QStringLiteral("0,5 мс")},
+            {503, QStringLiteral("0,5 мс")},
+            {513, QStringLiteral("0,51 мс")},
+            {994, QStringLiteral("0,99 мс")},
+            {995, QStringLiteral("1 мс")},
+            {999, QStringLiteral("1 мс")},
+            {1000, QStringLiteral("1 мс")},
+            {1490, QStringLiteral("1 мс")},
+            {1500, QStringLiteral("2 мс")},
+        };
+        for (const auto &[elapsed, expected] : roundingCases) {
+            refresh->click();
+            checkResult("measured", elapsed, expected);
         }
         QMetaObject::invokeMethod(timer, "timeout");
         checkResult("timeout", QJsonValue(), QStringLiteral("Пинг —"));

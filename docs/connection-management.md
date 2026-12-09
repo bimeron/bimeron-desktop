@@ -45,8 +45,12 @@ IPC 1 hello advertises `endpoint_ping_version: 1`. Desktop sends
 separate verified control connection with a five-second IPC deadline. The
 `endpoint_ping` result echoes those fields and reports `measured`, `timeout`
 or `unavailable` as its `outcome`. Only `measured` carries the nonnegative
-integer `elapsed_us`. Values below 1000 show as `<1 ms`. Larger values show in
-whole milliseconds. Desktop drops results for retired connections.
+integer `elapsed_us`. Below 1000 microseconds, Desktop rounds to the nearest
+hundredth of a millisecond, uses the interface language's decimal separator,
+and omits trailing zeros. Values from 0 to 4 microseconds display as `0.01 ms`,
+and values from 995 to 999 microseconds display as `1 ms`. Starting at 1000
+microseconds, Desktop rounds to the nearest whole millisecond. Both rounding
+steps round halfway values up. Desktop drops results for retired connections.
 
 ## Contract
 
