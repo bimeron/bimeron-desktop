@@ -94,7 +94,8 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         window.wintunResetClient_.setEndpoint(server.serverName());
         auto *button = window.findChild<QPushButton *>("settingsWintunReset");
-        require(button && !button->isEnabled(), "unavailable Core disables reset");
+        require(button && button->text() == "Reset TUN adapter" && !button->isEnabled(),
+                "settings reset has a plain label and is disabled without Core");
         const QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{{"State", "disconnected"}}}};
         window.handleReply("hello", hello);
         require(!button->isEnabled(), "older Core disables reset");
@@ -196,6 +197,8 @@ struct ConnectionManagementTest {
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json") && QApplication::installTranslator(&translator),
                 "load Russian reset dialog labels");
+        require(MainWindow::tr("Reset TUN adapter") == QStringLiteral("Сбросить TUN-адаптер"),
+                "Russian reset button label has no ellipsis");
         const QString narrowError = QStringLiteral("Тестовая ошибка: проверьте состояние TUN-адаптера перед повторной попыткой.");
         window.wintunResetFeedback_ = narrowError;
         window.renderWintunReset();
@@ -2613,7 +2616,8 @@ struct ConnectionManagementTest {
             && retry->isHidden(), "confirmed session hold remains subject to the retry gate");
         status = QJsonObject{{"State", "disconnected"}};
         auto *resetTun = dialog->findChild<QPushButton *>("emergencyWintunReset");
-        require(resetTun && resetTun->isHidden(), "emergency reset requires an adapter observation");
+        require(resetTun && resetTun->text() == "Reset TUN adapter" && resetTun->isHidden(),
+                "emergency reset shares the plain label and requires an adapter observation");
         QLocalServer resetServer;
         require(resetServer.listen("emergency-reset-" + QUuid::createUuid().toString()), "private reset endpoint");
         window.wintunResetClient_.setEndpoint(resetServer.serverName());

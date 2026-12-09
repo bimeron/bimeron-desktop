@@ -1478,7 +1478,7 @@ QWidget *MainWindow::settingsPage() {
     renderWintunMode();
     wintunResetStatus_ = new WintunResetStatusLabel;
     wintunResetStatus_->setObjectName("sectionHint");
-    wintunResetButton_ = new QPushButton(tr("Reset TUN adapter…"));
+    wintunResetButton_ = new QPushButton(tr("Reset TUN adapter"));
     wintunResetButton_->setObjectName("settingsWintunReset");
     auto *resetRow = new QHBoxLayout;
     resetRow->addWidget(wintunResetStatus_, 1);
@@ -7741,7 +7741,7 @@ void MainWindow::recoverNetwork() {
     auto *retry = new QPushButton(tr("Retry connection"));
     retry->setObjectName("connectButton");
     retry->setProperty("mode", "connect");
-    auto *resetTun = new QPushButton(tr("Reset TUN adapter…"));
+    auto *resetTun = new QPushButton(tr("Reset TUN adapter"));
     resetTun->setObjectName("emergencyWintunReset");
     resetTun->hide();
     auto *close = new QPushButton(tr("Close"));
