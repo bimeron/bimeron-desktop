@@ -640,7 +640,24 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::wintunReset();
         return 0;
     }
+    if (app.arguments().contains("--emergency-network-recovery-test")) {
+        require(app.arguments().contains("--visual-check"), "emergency tests require isolated visual-check mode");
+        ConnectionManagementTest::reconnectPolicyView();
+        ConnectionManagementTest::emergencyRecoveryView();
+        return 0;
+    }
 #endif
+    if (app.arguments().contains("--wireguard-runtime-test")) {
+        require(app.arguments().contains("--visual-check"), "WireGuard runtime tests require isolated visual-check mode");
+        ConnectionManagementTest::wireGuardReservedRuntime();
+        return 0;
+    }
+    if (app.arguments().contains("--service-and-ping-test")) {
+        require(app.arguments().contains("--visual-check"), "service and ping tests require isolated visual-check mode");
+        ConnectionManagementTest::endpointPingLayout();
+        ConnectionManagementTest::serviceManagementFreshCheck();
+        return 0;
+    }
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
         ConnectionManagementTest::connectedProfileSelection();
@@ -861,6 +878,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::diagnosticContract();
     ConnectionManagementTest::run();
     ConnectionManagementTest::geoDataReconnect();
+    ConnectionManagementTest::serviceManagementFreshCheck();
     ConnectionManagementTest::serviceDialogPlacement();
     ConnectionManagementTest::geoDataManagerStates();
     ConnectionManagementTest::autoConnectSelector();
@@ -884,6 +902,9 @@ int main(int argc, char **argv) {
     CoreUpdatePromptTest::run();
     require(CoreUpdatePromptTest::failures == 0, "core update prompt");
     ConnectionManagementTest::reconnectPolicyView();
+#ifdef Q_OS_WIN
+    ConnectionManagementTest::emergencyRecoveryView();
+#endif
     ConnectionManagementTest::inactiveSessionProfileRemoval();
     DevelopmentCore backend(temporary.filePath("missing-helper"));
     bool completed = false;

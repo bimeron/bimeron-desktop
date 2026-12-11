@@ -161,6 +161,7 @@ inline QString peerMismatch(bool readable, quint32 uid, qint64 pid, qint64 expec
 
 // OS observations. Windows functions take a pipe HANDLE as quintptr.
 #ifdef Q_OS_WIN
+void queryService(PipeObservation *result);
 QString currentUserSid();
 QString processUserSid(quintptr process);
 // For the console daemon, the server process is opened once with

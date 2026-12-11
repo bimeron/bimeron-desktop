@@ -8,14 +8,34 @@ service probe; backend/mutation invalidation still rejects stale results. A read
 disconnected Core needs no repair. Interrupted developer restoration remains an
 explicit, separately gated action; IPC failure never silently switches endpoints.
 
+## Emergency network recovery on Windows
+
+Open **Emergency network recovery** in Bimeron service management. Opening,
+checking again, and expanding technical details leave the network configuration
+untouched. The screen reads SCM separately from the authenticated Core pipe.
+It requests fresh status and, when advertised by Core, reads effective NRPT,
+local DNS rule presence, possible route matches by address family, and Bimeron
+filter presence. Older Core versions and failed observations leave affected
+facts unknown. These observations do not establish internet connectivity or
+ownership of a leftover rule, route, or filter.
+
+**Retry connection** uses the existing reconnect handler for the current VPN
+session. The screen reports success after fresh connected status for that
+session. Update protection follows the existing update resume flow.
+
 ## VPN endpoint ping
 
-On Windows and Linux, Refresh in the Profiles connection status row requests an
-ICMP round-trip measurement from Core for the active VPN endpoint. The button is
-disabled until the request finishes. Replies below one millisecond show as
-`<1 ms`. A probe that receives no reply shows **No reply**. When the connection
-or Core cannot provide a measurement, the row shows **Unavailable**. A connection
-change clears the previous result.
+On Windows and Linux, the Profiles footer shows a fixed-width ping button
+immediately before the connection button for an active VPN session on Core
+with endpoint ping v1. It displays the measured round-trip time or **Ping —**
+while waiting for the first result or after a failed measurement. The button's
+tooltip and accessible name are **Measure ping**.
+
+Desktop probes on connection and every 30 seconds. Clicking the button starts
+a probe immediately and restarts the interval. The button is disabled during
+a probe. An unsuccessful probe keeps the retry schedule active. Disconnecting
+hides the button, stops the timer, and clears the result. Changing the active
+session cancels the old probe and starts a new one when eligible.
 
 On Windows, the TCP connect-time check remains available in the Diagnostics
 dialog's Check tab when supported by Core.
@@ -25,8 +45,12 @@ IPC 1 hello advertises `endpoint_ping_version: 1`. Desktop sends
 separate verified control connection with a five-second IPC deadline. The
 `endpoint_ping` result echoes those fields and reports `measured`, `timeout`
 or `unavailable` as its `outcome`. Only `measured` carries the nonnegative
-integer `elapsed_us`. Values below 1000 show as `<1 ms`. Larger values show in
-whole milliseconds. Desktop drops results for retired connections.
+integer `elapsed_us`. Below 1000 microseconds, Desktop rounds to the nearest
+hundredth of a millisecond, uses the interface language's decimal separator,
+and omits trailing zeros. Values from 0 to 4 microseconds display as `0.01 ms`,
+and values from 995 to 999 microseconds display as `1 ms`. Starting at 1000
+microseconds, Desktop rounds to the nearest whole millisecond. Both rounding
+steps round halfway values up. Desktop drops results for retired connections.
 
 ## Contract
 

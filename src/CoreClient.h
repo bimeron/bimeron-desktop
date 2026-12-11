@@ -37,7 +37,7 @@ private:
     ControlServerIdentity::Endpoint policy() const;
     void finishError(const QString &message, Failure reason = Failure::Transport);
     void finishUntrusted(const QString &diagnostic, Failure reason = Failure::Untrusted);
-    void connectVerified(QLocalSocket *socket, const QByteArray &payload, int timeoutMs);
+    void connectVerified(QLocalSocket *socket, const QByteArray &payload, int timeoutMs, quint64 pipeDeadline = 0);
 
     QLocalSocket *socket_ = nullptr;
     QByteArray input_;

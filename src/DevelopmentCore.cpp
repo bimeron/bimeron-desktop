@@ -486,7 +486,11 @@ void DevelopmentCore::verifiedLock(bool free) {
         }
         if (interruptedRecovery_ && !interruptedCleanupConfirmed_) {
             interruptedCleanupNeeded_ = true;
+#ifdef Q_OS_WIN
+            finish(false, tr("Network cleanup from the interrupted session is unconfirmed. The system service remains blocked."));
+#else
             finish(false, tr("Network cleanup from the interrupted session is unconfirmed. Use Emergency network recovery before restoring the service."));
+#endif
             return;
         }
         const Phase previous = exitPhase_;

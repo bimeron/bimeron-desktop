@@ -55,10 +55,14 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 Q_SIGNALS:
     void subscriptionUpdateAvailable();
+#ifdef Q_OS_WIN
+    void wintunResetChanged();
+#endif
 
 private:
     friend struct ConnectionManagementTest;
@@ -68,9 +72,10 @@ private:
 #ifdef Q_OS_WIN
     void renderWintunMode();
     bool wintunResetSupported() const;
+    bool wintunResetFresh() const;
     void renderWintunReset();
     void pollWintunReset(qint64 now);
-    void requestWintunReset();
+    void requestWintunReset(QWidget *parent);
     void finishWintunReset(const QString &command, const QJsonObject &response);
 #endif
     QWidget *logPage();
@@ -179,9 +184,8 @@ private:
     void queueDiagnostic(const QString &command, const QString &kind = {});
     bool pollDiagnostics(qint64 now);
     void diagnosticReply(const QString &command, const QJsonObject &response);
-    void renderEndpointPing(const QString &result, bool measuring, bool canRefresh);
-    void syncEndpointPing();
-    void refreshEndpointPing();
+    void renderEndpointPing();
+    void syncEndpointPing(bool refresh = false);
     void finishEndpointPing(const QJsonObject &response);
     void handleDiagnosticGeneration(const QString &command, const QJsonObject &status, const QJsonObject &response);
     void connectionFailure(const QString &command, CoreClient::Failure reason, const QString &message);
@@ -203,11 +207,22 @@ private:
     void pollServiceCommand();
     void finishServiceCommand(int exitCode, const QString &details = {});
     void refreshServiceStatus();
+#ifdef Q_OS_WIN
+    bool installedStoppedService() const;
+    bool serviceStartLocationTrusted() const;
+#endif
     void requestServiceStart();
     bool manualStartInspection_ = false;
+    bool manualServiceStartPending_ = false;
     DevelopmentCore::StartBlock serviceStartBlock_ = DevelopmentCore::StartBlock::None;
     void updateCoreAvailability();
     void openCoreManagement();
+    void cancelCoreManagementOpen();
+    enum class ServiceWindowResult { Current, Busy, Timeout };
+    void finishCoreManagementOpen(ServiceWindowResult result);
+    QTimer *coreManagementOpenTimer_ = nullptr;
+    QPointer<QPushButton> coreManagementInitiator_;
+    ServiceWindowResult coreManagementResult_ = ServiceWindowResult::Current;
     void startRepairSession();
     void connectRepairSession();
     void readRepairSession();
@@ -224,6 +239,8 @@ private:
     bool repairNetworkRecovery_ = false;
     int repairEventCount_ = 0;
     using RecoveryAction = ConnectionRepair::Action;
+    bool availabilityIpcCheckPending_ = false;
+    bool availabilityIpcCheckQueued_ = false;
     ConnectionRepair::Snapshot repairSnapshot_;
     std::function<void(ConnectionRepair::Snapshot &)> repairSnapshotTest_;
     ConnectionRepair::Diagnosis repairDiagnosis_{ConnectionRepair::Cause::Checking, RecoveryAction::None, ConnectionRepair::Phase::Diagnosing};
@@ -259,7 +276,7 @@ private:
     RecoveryAction recoveryAction_ = RecoveryAction::None;
     QDialog *coreManagement_ = nullptr;
     QPushButton *coreManagementClose_ = nullptr;
-    void retryCoreAvailability();
+    bool retryCoreAvailability();
     void beginAvailabilityVerification(bool preserveAutoConnect = false);
     void advanceStartupPreparation(std::function<void()> start = {});
     void finishStartupPreparation(bool success, const QString &diagnostic = {});
@@ -290,6 +307,9 @@ private:
     qint64 serviceTransitionSince_ = -1;
     void reportCoreUpdateResult(const QString &message);
     void recoverNetwork();
+#ifdef Q_OS_WIN
+    QPointer<QDialog> emergencyRecovery_;
+#endif
     void applyStartupSetting(bool enabled);
     void editProfile(int row);
     QIcon trayIcon(bool connected) const;
@@ -320,7 +340,7 @@ private:
     QStackedWidget *profileLists_ = nullptr;
     QStackedWidget *profileActions_ = nullptr;
     QLabel *connectionLabel_ = nullptr;
-    QLabel *endpointPingLabel_ = nullptr;
+    QTimer *endpointPingTimer_ = nullptr;
     QPushButton *endpointPingRefresh_ = nullptr;
     bool endpointPingSupported_ = false;
     QJsonObject endpointPingBinding_;
@@ -353,6 +373,7 @@ private:
     QPushButton *wintunResetButton_ = nullptr;
     QString wintunAdapterState_;
     QString wintunAdapterToken_;
+    qint64 wintunAdapterReadAt_ = -1;
     QString wintunResetFeedback_;
     qint64 nextWintunResetRead_ = 0;
     bool wintunResetPending_ = false;
@@ -492,6 +513,9 @@ private:
     QString validationExecutable_;
     bool stopRequested_ = false;
     bool retryNowRequested_ = false;
+#ifdef Q_OS_WIN
+    QPair<QString, QString> retryNowTarget_;
+#endif
     bool connectionAttempted_ = false;
     bool quitRequested_ = false;
     bool startServiceAfterInstall_ = false;

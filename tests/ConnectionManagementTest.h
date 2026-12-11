@@ -1,5 +1,6 @@
 #pragma once
 #include "GeoSitePicker.h"
+#include "TrustedCore.h"
 #include "ProfileFlag.h"
 #include "XraySubscription.h"
 
@@ -93,7 +94,8 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         window.wintunResetClient_.setEndpoint(server.serverName());
         auto *button = window.findChild<QPushButton *>("settingsWintunReset");
-        require(button && !button->isEnabled(), "unavailable Core disables reset");
+        require(button && button->text() == "Reset TUN adapter" && !button->isEnabled(),
+                "settings reset has a plain label and is disabled without Core");
         const QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{{"State", "disconnected"}}}};
         window.handleReply("hello", hello);
         require(!button->isEnabled(), "older Core disables reset");
@@ -185,11 +187,9 @@ struct ConnectionManagementTest {
             clickReset("Disconnect VPN and reset the adapter?", "Disconnect and reset");
         });
         button->click();
-        const auto [stalePeer, staleId] = receive("reset_wintun_adapter", "original");
-        respond(stalePeer, staleId, {{"error", "wintun_adapter_changed"}});
-        require(waitFor([&] { return !window.wintunResetPending_; }) && !button->isEnabled()
+        require(!server.hasPendingConnections() && !window.wintunResetPending_ && !button->isEnabled()
             && window.wintunResetFeedback_.contains("adapter changed") && window.wintunMode_ == "first_connect",
-            "stale reset reports the change and preserves the selected mode");
+            "a changed token during confirmation sends no reset and preserves the selected mode");
         snapshot("busy");
         require(window.wintunResetStatus_->text() == "The TUN adapter changed. Check its state before trying again.",
                 "the reset error replaces the state and stays visible after a refresh");
@@ -197,6 +197,8 @@ struct ConnectionManagementTest {
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json") && QApplication::installTranslator(&translator),
                 "load Russian reset dialog labels");
+        require(MainWindow::tr("Reset TUN adapter") == QStringLiteral("Сбросить TUN-адаптер"),
+                "Russian reset button label has no ellipsis");
         const QString narrowError = QStringLiteral("Тестовая ошибка: проверьте состояние TUN-адаптера перед повторной попыткой.");
         window.wintunResetFeedback_ = narrowError;
         window.renderWintunReset();
@@ -357,6 +359,12 @@ struct ConnectionManagementTest {
 #endif
 
     static void endpointPingLayout() {
+        const QString pingPreview = qEnvironmentVariable("BIMERON_ENDPOINT_PING_PREVIEW");
+        if (!pingPreview.isEmpty()) {
+            const QString theme = qEnvironmentVariable("BIMERON_ENDPOINT_PING_PREVIEW_THEME", "light");
+            QSettings().setValue("app/theme", theme);
+            applyThemePalette(*static_cast<QApplication *>(QCoreApplication::instance()), theme);
+        }
         JsonTranslator translator;
         require(translator.load(":/translations/ru.json"), "load Russian ping labels");
         QCoreApplication::installTranslator(&translator);
@@ -368,24 +376,23 @@ struct ConnectionManagementTest {
         QJsonObject hello{{"instance", "fixture"}, {"status", QJsonObject{
             {"State", "connected"}, {"Attempt", 1}, {"Session", QJsonObject{
                 {"id", "session"}, {"profile_id", "profile"}, {"mode", "vpn"}, {"active", true}}}}}};
+        window.show();
+        QApplication::processEvents();
+        require(window.endpointPingRefresh_->isHidden() && !window.endpointPingTimer_->isActive(),
+                "disconnected profile does not reserve a ping row");
         window.handleReply("hello", hello);
-        window.statusNeeded_ = false;
+        require(window.endpointPingRefresh_->isHidden() && !window.endpointPingTimer_->isActive(),
+                "hello alone does not confirm a connected profile");
+        window.handleReply("status", hello);
         window.nextStatus_ = window.nextEvents_ = window.nextStats_ = window.pollClock_.elapsed() + 10000;
         window.show();
         QApplication::processEvents();
-        const auto *label = window.endpointPingLabel_;
         auto *refresh = window.endpointPingRefresh_;
-        require(label->isVisible() && refresh->isVisible(), "ping appears in the connection status row");
-        require(label->textFormat() == Qt::PlainText && !label->font().bold(), "ping uses regular plain text");
-        require(label->text() == QStringLiteral("Пинг · Недоступно") && !refresh->isEnabled(),
-                "older Core leaves endpoint ping unavailable");
-        require(refresh->text() == QStringLiteral("Обновить") && refresh->icon().isNull(), "refresh is a text button");
-        require(label->geometry().right() < refresh->geometry().left(), "ping text sits left of refresh");
-        const int refreshWidth = refresh->width();
+        auto *timer = window.endpointPingTimer_;
+        require(refresh->isHidden() && !timer->isActive(),
+                "older Core does not offer endpoint ping");
 #ifdef Q_OS_WIN
         auto *diagnostics = window.findChild<QPushButton *>("openDiagnostics");
-        require(diagnostics && diagnostics->geometry().right() == refresh->geometry().right(),
-                "refresh and diagnostics align at the right edge");
         hello.insert("diagnostics", QJsonObject{{"version", 1}, {"actions", QJsonArray{"ping"}}});
         window.handleReply("hello", hello);
         window.statusNeeded_ = false;
@@ -410,11 +417,21 @@ struct ConnectionManagementTest {
         hello.insert("endpoint_ping_version", 1);
         window.handleReply("hello", hello);
         window.handleReply("status", hello);
-        const auto startPing = [&](const QString &session, int attempt) {
-            require(refresh->isEnabled(), "supported active VPN can refresh ping");
-            refresh->click();
-            require(label->text() == QStringLiteral("Пинг · —") && refresh->text() == QStringLiteral("Измеряем…")
-                && !refresh->isEnabled() && refresh->width() == refreshWidth, "pending ping keeps its button width");
+        QApplication::processEvents();
+        const int refreshWidth = refresh->width();
+        const auto *connectionControl = window.connectButton_->parentWidget();
+        require(refresh->isVisible() && refresh->parentWidget() == connectionControl->parentWidget()
+                && refresh->geometry().right() < connectionControl->geometry().left()
+                && refresh->parentWidget()->layout()->indexOf(refresh) + 1
+                    == refresh->parentWidget()->layout()->indexOf(connectionControl),
+                "ping is immediately before the connection control in the Profiles footer");
+        require(refresh->icon().isNull() && refresh->toolTip() == QStringLiteral("Измерить пинг")
+                && refresh->accessibleName() == refresh->toolTip(), "ping paints its own icon and retains its accessible action label");
+        require(refresh->text() == QStringLiteral("Пинг —") && timer->interval() == 30000 && timer->isActive(),
+                "connected VPN immediately starts ping and the 30-second timer");
+        const auto takePing = [&](const QString &session, int attempt) {
+            require(!refresh->isEnabled() && refresh->width() == refreshWidth,
+                    "pending ping disables refresh and keeps its width");
             require(waitFor([&] { return pingServer.hasPendingConnections(); }), "endpoint ping connects to Core");
             auto *peer = pingServer.nextPendingConnection();
             require(waitFor([&] { return peer->canReadLine(); }), "endpoint ping sends a request");
@@ -433,28 +450,66 @@ struct ConnectionManagementTest {
         };
         QJsonObject result{{"instance", "fixture"}, {"session", "session"}, {"attempt", 1}};
         const auto checkResult = [&](const QString &outcome, QJsonValue elapsed, const QString &expected) {
-            const auto [peer, id] = startPing("session", 1);
+            const auto [peer, id] = takePing("session", 1);
+            window.syncEndpointPing();
+            refresh->click();
+            QMetaObject::invokeMethod(timer, "timeout");
+            require(!pingServer.hasPendingConnections(), "pending ping suppresses duplicate probes");
             result.insert("outcome", outcome);
             if (elapsed.isNull()) result.remove("elapsed_us");
             else result.insert("elapsed_us", elapsed);
             replyPing(peer, id, result);
             require(waitFor([&] { return refresh->isEnabled(); }), "endpoint ping completes and restores refresh");
-            require(label->text() == expected && refresh->text() == QStringLiteral("Обновить")
-                && refresh->width() == refreshWidth, "endpoint ping renders the localized result");
+            require(refresh->text() == expected && refresh->width() == refreshWidth,
+                    "endpoint ping renders the localized result at a stable width");
         };
-        checkResult("measured", 68400, QStringLiteral("Пинг · 68 мс"));
-        checkResult("measured", 0, QStringLiteral("Пинг · <1 мс"));
-        checkResult("timeout", QJsonValue(), QStringLiteral("Пинг · Нет ответа"));
-        checkResult("unavailable", QJsonValue(), QStringLiteral("Пинг · Недоступно"));
-        checkResult("measured", 0.5, QStringLiteral("Пинг · Недоступно"));
+        checkResult("measured", 42400, QStringLiteral("42 мс"));
+
+        require(waitFor([&] { return timer->remainingTime() < 29500; }), "manual refresh starts after the timer has counted down");
+        refresh->click();
+        require(timer->remainingTime() >= 29750 && refresh->text() == QStringLiteral("42 мс"),
+                "manual refresh restarts the interval and retains the last result while pending");
+        checkResult("measured", 0, QStringLiteral("0,01 мс"));
+        if (!pingPreview.isEmpty()) {
+            require(refresh->grab().save(pingPreview + ".png"), "capture the sub-millisecond ping button");
+            refresh->setEnabled(false);
+            require(refresh->grab().save(pingPreview + "-disabled.png"), "capture disabled ping appearance");
+            refresh->setEnabled(true);
+        }
+        const std::pair<int, QString> roundingCases[] = {
+            {4, QStringLiteral("0,01 мс")},
+            {5, QStringLiteral("0,01 мс")},
+            {502, QStringLiteral("0,5 мс")},
+            {503, QStringLiteral("0,5 мс")},
+            {513, QStringLiteral("0,51 мс")},
+            {994, QStringLiteral("0,99 мс")},
+            {995, QStringLiteral("1 мс")},
+            {999, QStringLiteral("1 мс")},
+            {1000, QStringLiteral("1 мс")},
+            {1490, QStringLiteral("1 мс")},
+            {1500, QStringLiteral("2 мс")},
+        };
+        for (const auto &[elapsed, expected] : roundingCases) {
+            refresh->click();
+            checkResult("measured", elapsed, expected);
+        }
+        QMetaObject::invokeMethod(timer, "timeout");
+        checkResult("timeout", QJsonValue(), QStringLiteral("Пинг —"));
+        QMetaObject::invokeMethod(timer, "timeout");
+        checkResult("unavailable", QJsonValue(), QStringLiteral("Пинг —"));
+        refresh->click();
+        checkResult("measured", 0.5, QStringLiteral("Пинг —"));
         result.insert("attempt", 0);
-        checkResult("measured", 12000, QStringLiteral("Пинг · Недоступно"));
-        const auto [peer, id] = startPing("session", 1);
+        refresh->click();
+        checkResult("measured", 12000, QStringLiteral("Пинг —"));
+        refresh->click();
+        const auto [peer, id] = takePing("session", 1);
         replyPing(peer, id, {}, true);
-        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · Недоступно"),
+        require(waitFor([&] { return refresh->isEnabled(); }) && refresh->text() == QStringLiteral("Пинг —"),
                 "stale_binding completes the probe without displaying a measurement");
 
-        const auto [retiredPeer, retiredId] = startPing("session", 1);
+        refresh->click();
+        const auto [retiredPeer, retiredId] = takePing("session", 1);
         auto status = hello.value("status").toObject();
         auto session = status.value("Session").toObject();
         session.insert("id", "next-session");
@@ -463,18 +518,32 @@ struct ConnectionManagementTest {
         status.insert("Attempt", 2);
         hello.insert("status", status);
         window.handleReply("status", hello);
-        require(!window.endpointPingClient_.busy() && refresh->isEnabled() && label->text() == QStringLiteral("Пинг · Недоступно"),
-                "switching profiles cancels a pending ping and clears the row");
-        const auto [newPeer, newId] = startPing("next-session", 2);
+        require(refresh->text() == QStringLiteral("Пинг —"),
+                "switching sessions clears the old result and starts a new probe");
+        const auto [newPeer, newId] = takePing("next-session", 2);
         result = {{"instance", "fixture"}, {"session", "next-session"}, {"attempt", 2},
                   {"outcome", "measured"}, {"elapsed_us", 17000}};
         replyPing(newPeer, newId, result);
-        require(waitFor([&] { return refresh->isEnabled(); }) && label->text() == QStringLiteral("Пинг · 17 мс"),
+        require(waitFor([&] { return refresh->isEnabled(); }) && refresh->text() == QStringLiteral("17 мс"),
                 "the new generation accepts its own result");
         replyPing(retiredPeer, retiredId, {}, true);
         QApplication::processEvents();
-        require(refresh->isEnabled() && label->text() == QStringLiteral("Пинг · 17 мс"),
+        require(refresh->isEnabled() && refresh->text() == QStringLiteral("17 мс"),
                 "late stale_binding from the retired connection preserves the new result");
+        session.insert("mode", "proxy");
+        status.insert("Session", session);
+        hello.insert("status", status);
+        window.handleReply("status", hello);
+        require(refresh->isHidden() && !timer->isActive(), "proxy sessions do not probe the VPN endpoint");
+        session.insert("mode", "vpn");
+        status.insert("Session", session);
+        hello.insert("status", status);
+        window.handleReply("status", hello);
+        takePing("next-session", 2);
+        hello["status"] = QJsonObject{{"State", "disconnected"}};
+        window.handleReply("status", hello);
+        require(refresh->isHidden() && !timer->isActive() && !window.endpointPingClient_.busy()
+                && window.endpointPingResult_.isEmpty(), "disconnect hides ping and cancels pending and scheduled probes");
         QCoreApplication::removeTranslator(&translator);
     }
 
@@ -2347,6 +2416,337 @@ struct ConnectionManagementTest {
         else QSettings().remove("app/notifications");
     }
 
+#ifdef Q_OS_WIN
+    static void emergencyRecoveryView() {
+        const QString busyEndpoint = "bimeron-busy-check-" + QUuid::createUuid().toString(QUuid::Id128);
+        const auto busyPipe = (QStringLiteral("\\\\.\\pipe\\") + busyEndpoint).toStdWString();
+        const HANDLE occupied = CreateNamedPipeW(busyPipe.c_str(), PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+        require(occupied != INVALID_HANDLE_VALUE, "create single-instance check pipe");
+        const HANDLE holder = CreateFileW(busyPipe.c_str(), GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(holder != INVALID_HANDLE_VALUE, "occupy the sole check pipe instance");
+        CoreClient busyClient;
+        busyClient.setEndpoint(busyEndpoint);
+        bool timedOut = false;
+        QObject::connect(&busyClient, &CoreClient::failed, &busyClient,
+            [&](const QString &, CoreClient::Failure reason, const QString &) {
+                timedOut = reason == CoreClient::Failure::Timeout;
+            });
+        require(busyClient.request("hello", {}, 250) && busyClient.busy() && !timedOut,
+                "busy IPC must return to the UI event loop before timing out");
+        require(waitFor([&] { return timedOut && !busyClient.busy(); }), "busy pipe still has a bounded timeout");
+        CloseHandle(holder);
+        CloseHandle(occupied);
+
+        QLocalServer server;
+        require(server.listen("bimeron-emergency-" + QUuid::createUuid().toString()), "emergency endpoint");
+        const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        MainWindow window;
+        window.core_.setEndpoint("bimeron-idle-" + QUuid::createUuid().toString());
+        window.validationExecutable_ = "missing-core";
+        QStringList commands;
+        QJsonObject observation;
+        QJsonObject status{{"State", "disconnected"}};
+        bool routeDetailsSupported = false;
+        bool supported = false;
+        bool stale = false;
+        bool withholdHello = false;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                if (!socket->canReadLine()) return;
+                const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+                const auto command = request.value("command").toString();
+                commands << command;
+                require(command == "hello" || command == "status" || command == "observe_windows_network",
+                        "emergency view sends only passive requests");
+                if (withholdHello && command == "hello") return;
+                QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "emergency"},
+                                  {"status", status}};
+                if (command == "hello" && supported)
+                    reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1},
+                        {"wintun_adapter_reset", 1},
+                        {"windows_network_route_details_contract", routeDetailsSupported ? 1 : 0}};
+                if (command == "observe_windows_network") {
+                    require(request.value("instance") == "emergency", "observation is instance-bound");
+                    reply["windows_network_observation"] = observation;
+                    if (stale) reply["instance"] = "restarted";
+                }
+                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            });
+        });
+
+        window.updateCoreAvailability();
+        window.coreManagement_->show();
+        require(window.serviceRecoveryButton_->isVisible() && window.serviceRecoveryButton_->isEnabled(),
+                "emergency entry visible in service management");
+        window.serviceRecoveryButton_->click();
+        auto *dialog = window.emergencyRecovery_.data();
+        require(dialog, "emergency dialog opened");
+        auto *title = dialog->findChild<QLabel *>("emergencyRecoveryTitle");
+        auto *summary = dialog->findChild<QLabel *>("emergencyRecoverySummary");
+        auto *routeDetails = dialog->findChild<QPlainTextEdit *>("emergencyRouteDetails");
+        auto *details = dialog->findChild<QWidget *>("emergencyRecoveryDetails");
+        auto *technical = dialog->findChild<QToolButton *>("emergencyDetailsToggle");
+        const auto button = [dialog](const QString &text) -> QPushButton * {
+            for (auto *candidate : dialog->findChildren<QPushButton *>())
+                if (candidate->text() == text) return candidate;
+            return nullptr;
+        };
+        auto *again = button(MainWindow::tr("Check", "emergency-action"));
+        auto *serviceDiagnostics = button(MainWindow::tr("Bimeron service"));
+        auto *start = button(MainWindow::tr("Start service"));
+        auto *retry = button(MainWindow::tr("Retry connection"));
+        auto *close = button(MainWindow::tr("Close"));
+        auto *routes6 = dialog->findChild<QLabel *>("emergencyRoutes6");
+        require(title && summary && routeDetails && details && again && serviceDiagnostics && start && technical && retry && close && routes6,
+                "emergency dialog controls");
+        auto *scroll = dialog->findChild<QScrollArea *>();
+        require(technical->icon().isNull() && scroll && !scroll->widget()->autoFillBackground()
+                && !scroll->viewport()->autoFillBackground(), "emergency uses plain disclosure and transparent scrolling");
+        const auto waiting = [&] {
+            require(title->text() == MainWindow::tr("Checking network settings"), "emergency waiting replaces prior result");
+            for (const auto *name : {"emergencyVpn", "emergencyDns", "emergencyProtection", "emergencyService",
+                                     "emergencyLocalDns", "emergencyRoutes4", "emergencyRoutes6", "emergencyFilters"}) {
+                const auto *value = dialog->findChild<QLabel *>(QLatin1String(name));
+                require(value && value->text() == QStringLiteral("—"), "emergency pending values use a dash");
+            }
+            require(!again->isEnabled() && again->text() == MainWindow::tr("Check", "emergency-action")
+                    && technical->isEnabled() && close->isEnabled(), "only checking is disabled during a read");
+        };
+        waiting();
+        const auto collapsed = dialog->size();
+        const auto titlePos = title->mapTo(dialog, QPoint{});
+        technical->click();
+        QCoreApplication::processEvents();
+        const auto expanded = dialog->size();
+        require(expanded.height() > collapsed.height() && expanded.width() == collapsed.width()
+                && title->mapTo(dialog, QPoint{}) == titlePos, "emergency expands below the result");
+        require(!details->isHidden(), "technical details can open while reading");
+        require(waitFor([&] { return again->isEnabled(); }), "legacy emergency status");
+        require(commands == QStringList{"hello", "status"}, "old Core receives hello and status");
+        require(title->text() == MainWindow::tr("Network state is incomplete") && retry->isHidden()
+                && dialog->size() == expanded, "legacy result preserves geometry");
+        technical->click();
+        QCoreApplication::processEvents();
+        require(dialog->size() == collapsed && title->mapTo(dialog, QPoint{}) == titlePos && commands.size() == 2,
+                "collapse restores the original size without another request");
+
+        supported = true;
+        observation = QJsonObject{{"effective_dns", "other"}, {"local_dns_rule", "absent"},
+            {"routes4", 0}, {"routes6", 0}, {"protection_filters", "absent"}};
+        withholdHello = true;
+        commands.clear();
+        again->click();
+        waiting();
+        require(waitFor([&] { return again->isEnabled(); }, 6500)
+                && title->text() == MainWindow::tr("Network check timed out")
+                && commands == QStringList{"hello"} && serviceDiagnostics->isVisible() && serviceDiagnostics->isEnabled()
+                && start->isHidden(), "a running and unresponsive service offers diagnostics only");
+        withholdHello = false;
+        commands.clear();
+        again->click();
+        waiting();
+        require(waitFor([&] { return again->isEnabled(); })
+                && title->text() == MainWindow::tr("No leftover Bimeron settings detected")
+                && serviceDiagnostics->isHidden()
+                && commands == QStringList{"hello", "status", "observe_windows_network"},
+                "one click after timeout immediately clears the warning and reads fresh healthy state");
+
+        dialog->resize(330, dialog->height());
+        QCoreApplication::processEvents();
+        const auto checkRect = QRect(again->mapTo(dialog, QPoint{}), again->size());
+        const auto closeRect = QRect(close->mapTo(dialog, QPoint{}), close->size());
+        require(dialog->rect().contains(checkRect) && dialog->rect().contains(closeRect)
+                && !checkRect.intersects(closeRect), "emergency footer fits the narrow window");
+        const auto nextTabStop = [](QWidget *widget) {
+            for (auto *next = widget->nextInFocusChain(); next != widget; next = next->nextInFocusChain()) {
+                if (next->isVisible() && next->isEnabled() && (next->focusPolicy() & Qt::TabFocus))
+                    return next;
+            }
+            return widget;
+        };
+        require(nextTabStop(technical) == again && nextTabStop(again) == close, "emergency keyboard order");
+        technical->click();
+        QCoreApplication::processEvents();
+        const auto narrowExpanded = dialog->size();
+
+        supported = true;
+        struct Case {
+            QJsonObject observation;
+            const char *heading;
+            const char *route6;
+            bool stale = false;
+        };
+        const QList<Case> cases{
+            {{{"effective_dns", "tunnel"}, {"local_dns_rule", "unknown"}, {"routes4", 1},
+              {"routes6", QJsonValue::Null}, {"protection_filters", "present"}},
+             "A tunnel DNS rule was detected", "Unknown"},
+            {{{"effective_dns", "unknown"}, {"local_dns_rule", "present"}, {"routes4", 0},
+              {"routes6", 0}, {"protection_filters", "unknown"}}, "A tunnel DNS rule was detected", "0"},
+            {{{"effective_dns", "other"}, {"local_dns_rule", "absent"}, {"routes4", 0},
+              {"routes6", 0}, {"protection_filters", "absent"}}, "No leftover Bimeron settings detected", "0"},
+            {{{"routes6", 2}}, "Possible leftover VPN routes detected", "2"},
+            {{{"routes6", 2}}, "Could not determine network state", "Unknown", true},
+        };
+        for (const auto &fixture : cases) {
+            observation = fixture.observation;
+            stale = fixture.stale;
+            commands.clear();
+            again->click();
+            waiting();
+            require(waitFor([&] { return again->isEnabled(); }), "emergency refresh completed");
+            require(commands == QStringList{"hello", "status", "observe_windows_network"}, "bounded passive refresh");
+            require(title->text() == MainWindow::tr(fixture.heading), "emergency summary");
+            require(routes6->text() == MainWindow::tr(fixture.route6), "emergency route details");
+            require(dialog->size() == narrowExpanded && !details->isHidden(), "emergency refresh preserves size and details");
+        }
+        stale = false;
+        routeDetailsSupported = true;
+        observation = QJsonObject{{"routes4", 1}, {"routes6", 0}, {"route_matches4", QJsonObject{
+            {"entries", QJsonArray{QJsonObject{{"prefix", "128.0.0.0/1"}, {"interface_index", 17}, {"next_hop", "0.0.0.0"}}}},
+            {"complete", true}}}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }), "route details refresh completes");
+        require(summary->text().contains("could not confirm") && routeDetails->toPlainText().contains("128.0.0.0/1")
+            && routeDetails->toPlainText().contains("Interface 17") && routeDetails->toPlainText().contains("Next hop 0.0.0.0")
+            && routeDetails->toPlainText().contains("Unknown") && dialog->size() == narrowExpanded, "route details remain diagnostic");
+        observation["route_matches4"] = QJsonObject{{"entries", QJsonArray{}}, {"complete", false}};
+        observation["route_matches6"] = QJsonObject{{"entries", QJsonArray{}}, {"complete", true}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); })
+            && routeDetails->toPlainText().contains("Some matching routes are unavailable")
+            && routeDetails->toPlainText().contains("No matching routes")
+            && routes6->text() == "0", "partial and empty route lists keep their independent counts");
+        observation = QJsonObject{{"protection_filters", "present"}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && summary->text().contains("whether they block traffic")
+            && retry->isHidden(), "observed filters do not imply a session hold or retry");
+        status = QJsonObject{{"State", "failed"}, {"KillSwitch", "holding"},
+            {"Session", QJsonObject{{"id", "held-session"}, {"active", true}}}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); })
+            && title->text() == MainWindow::tr("Protection is held by the current VPN session")
+            && retry->isHidden(), "confirmed session hold remains subject to the retry gate");
+        status = QJsonObject{{"State", "disconnected"}};
+        auto *resetTun = dialog->findChild<QPushButton *>("emergencyWintunReset");
+        require(resetTun && resetTun->text() == "Reset TUN adapter" && resetTun->isHidden(),
+                "emergency reset shares the plain label and requires an adapter observation");
+        QLocalServer resetServer;
+        require(resetServer.listen("emergency-reset-" + QUuid::createUuid().toString()), "private reset endpoint");
+        window.wintunResetClient_.setEndpoint(resetServer.serverName());
+        window.instance_ = "emergency";
+        window.helloReady_ = true;
+        window.capabilities_.insert("wintun_adapter_reset", 1);
+        const auto adapter = [&](const QString &state, const QString &token, const QString &instance = "emergency") {
+            window.finishWintunReset("get_wintun_adapter_status", {{"instance", instance},
+                {"wintun_adapter_state", state}, {"wintun_adapter_token", token}});
+        };
+        adapter("absent", {});
+        require(resetTun->isHidden(), "absent adapter has no emergency reset");
+        adapter("idle", "foreign-token", "other-core");
+        require(resetTun->isHidden(), "wrong Core instance cannot enable emergency reset");
+        adapter("idle", "idle-token");
+        require(resetTun->isVisible() && resetTun->isEnabled(), "verified idle adapter enables emergency reset");
+        window.wintunAdapterReadAt_ = -1;
+        window.renderWintunReset();
+        require(resetTun->isHidden(), "expired observation cannot enable emergency reset");
+        adapter("active", "active-token");
+        QTimer::singleShot(0, dialog, [&] {
+            auto *prompt = dialog->findChild<QMessageBox *>("confirmWintunReset");
+            require(prompt && prompt->parentWidget() == dialog && !window.wintunResetButton_->isEnabled()
+                && !resetTun->isEnabled(), "active confirmation is modal to the emergency window and gates both actions");
+            window.requestWintunReset(&window);
+            require(!resetServer.hasPendingConnections(), "another entry point cannot request reset during confirmation");
+            for (auto *action : prompt->buttons())
+                if (action->text() == MainWindow::tr("Disconnect and reset")) { action->click(); return; }
+            require(false, "active VPN warning offers Disconnect and reset");
+        });
+        resetTun->click();
+        require(waitFor([&] { return resetServer.hasPendingConnections(); }), "emergency reset reaches the shared IPC client");
+        auto *resetPeer = resetServer.nextPendingConnection();
+        require(waitFor([&] { return resetPeer->canReadLine(); }), "emergency reset request is readable");
+        const auto resetRequest = QJsonDocument::fromJson(resetPeer->readLine()).object();
+        require(resetRequest.value("command") == "reset_wintun_adapter"
+            && resetRequest.value("wintun_adapter_token") == "active-token", "emergency sends the verified adapter token");
+        window.requestWintunReset(&window);
+        require(!resetServer.hasPendingConnections() && !resetTun->isEnabled(), "pending IPC blocks repeats from either entry point");
+        window.wintunResetClient_.cancel();
+        window.finishWintunReset("reset_wintun_adapter", {{"instance", "emergency"}});
+        window.capabilities_.remove("wintun_adapter_reset");
+        window.helloReady_ = false;
+        require(waitFor([&] { return again->isEnabled(); }) && resetTun->isHidden(), "reset completion refreshes and requires new evidence");
+        window.sessionActive_ = true; // The last IPC status may predate the SCM stop.
+        window.setProperty("emergencyFixtureStopped", true);
+        again->click();
+        require(start->isHidden(), "service start is hidden during a check");
+        require(waitFor([&] { return start->isVisible(); }), "fresh stopped SCM exposes service start");
+        require(title->text() == MainWindow::tr("Bimeron Core is stopped") && dialog->size() == narrowExpanded,
+                "stopped service preserves emergency geometry");
+        window.manualServiceStartPending_ = true;
+        again->click();
+        require(start->isVisible() && !start->isEnabled(),
+                "a pending guarded start keeps the emergency action visible and disabled");
+        require(waitFor([&] { return again->isEnabled(); }), "service check completes during guarded start");
+        window.manualServiceStartPending_ = false;
+        again->click();
+        require(waitFor([&] { return start->isEnabled() && start->isVisible(); }),
+                "retry becomes available after a fresh stopped observation");
+        start->click();
+        require(title->text() == MainWindow::tr("Service start canceled"), "canceled service start is explicit");
+        window.sessionActive_ = false;
+        window.setProperty("emergencyFixtureStopped", false);
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && start->isHidden(),
+                "running SCM hides service start");
+        again->click();
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(dialog, &escape);
+        require(!dialog->isVisible(), "Escape closes emergency recovery while reading");
+        require(waitFor([&] { return window.emergencyRecovery_.isNull(); }), "closed emergency window is released");
+        withholdHello = true;
+        window.serviceRecoveryButton_->click();
+        auto *diagnosticWindow = window.emergencyRecovery_.data();
+        require(diagnosticWindow, "emergency window reopens for a timeout");
+        QPushButton *backToService = nullptr;
+        for (auto *candidate : diagnosticWindow->findChildren<QPushButton *>())
+            if (candidate->text() == MainWindow::tr("Bimeron service")) { backToService = candidate; break; }
+        require(backToService && waitFor([&] { return backToService->isVisible(); }, 6500),
+                "timeout exposes the service diagnostics transition");
+        auto *existingServiceWindow = window.coreManagement_;
+        backToService->click();
+        require(!diagnosticWindow->isVisible() && window.coreManagement_ == existingServiceWindow
+                && existingServiceWindow->isVisible() && !window.repairSession_,
+                "diagnostics returns to the existing service window without starting repair");
+        window.invalidateConnection();
+        window.availabilityIpcCheckPending_ = false;
+        window.availabilityIpcCheckQueued_ = false;
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.availabilityFailure_ = CoreClient::Failure::Timeout;
+        window.repairSnapshotTest_ = [](auto &snapshot) {
+            snapshot.helperAvailable = true;
+            snapshot.helperTrusted = true;
+        };
+        window.updateCoreAvailability();
+        require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::Unresponsive
+                && window.serviceRecoveryButton_->isHidden(), "unresponsive service never links back to network recovery");
+        if (TrustedCore::repairExecutable().isEmpty()) {
+            require(window.settingsRetry_->isHidden() && window.settingsAvailability_->text().contains("trusted repair component"),
+                    "missing broker explains why repair is unavailable");
+        }
+        window.repairCommandTest_ = [](const QStringList &) {};
+        window.updateCoreAvailability();
+        require(window.settingsRetry_->isVisible() && window.settingsRetry_->isEnabled()
+                && !window.settingsAvailability_->text().contains("unavailable"),
+                "a trusted repair path exposes the existing consent action");
+        if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
+    }
+#endif
+
     // Reconnect policy view (#60) through a private IPC endpoint. The policy field
     // names are provisional; ReconnectPolicy::fromIpc() is the only mapping.
     static void reconnectPolicyView() {
@@ -2453,13 +2853,55 @@ struct ConnectionManagementTest {
         require(QRegularExpression(QStringLiteral("^Server unavailable · retrying in 0:4\\d$")).match(window.connectionLabel_->text()).hasMatch(),
                 "countdown re-renders every tick");
 
+#ifdef Q_OS_WIN
+        const auto previousEmergencyEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        window.recoverNetwork();
+        if (previousEmergencyEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEmergencyEndpoint);
+        auto *recovery = window.emergencyRecovery_.data();
+        require(waitFor([&] {
+            return recovery->findChild<QLabel *>("emergencyRecoveryTitle")->text() == MainWindow::tr("VPN lost its connection");
+        }), "emergency retry available");
+        QPushButton *check = nullptr;
+        QPushButton *retryAction = nullptr;
+        QPushButton *closeAction = nullptr;
+        for (auto *button : recovery->findChildren<QPushButton *>()) {
+            if (button->text() == MainWindow::tr("Check", "emergency-action")) check = button;
+            if (button->text() == MainWindow::tr("Retry connection")) retryAction = button;
+            if (button->text() == MainWindow::tr("Close")) closeAction = button;
+        }
+        require(check && retryAction && closeAction, "emergency retry footer controls");
+        QCoreApplication::processEvents();
+        const auto checkPos = check->mapTo(recovery, QPoint{});
+        const auto retryPos = retryAction->mapTo(recovery, QPoint{});
+        const auto closePos = closeAction->mapTo(recovery, QPoint{});
+        const auto recoverySize = recovery->size();
+        require(checkPos.x() < retryPos.x() && retryPos.x() < closePos.x(), "emergency retry follows Check before Close");
+        retryAction->click();
+        retryAction->click();
+        QCoreApplication::processEvents();
+        require(retryAction->isHidden() && check->mapTo(recovery, QPoint{}) == checkPos
+                && closeAction->mapTo(recovery, QPoint{}) == closePos && recovery->size() == recoverySize,
+                "emergency footer stays in place when retry disappears");
+#else
         window.retryNowButton_->click();
+#endif
         require(waitFor([&] { return commands.count("reconnect_now") == 1 && synchronized(); }), "Retry now sends the command");
         require(window.connectionLabel_->text() == "Reconnecting… (1/10)", "next cycle attempt");
         require(window.connectionLabel_->styleSheet().contains("#d69200"), "attempts are yellow");
         require(window.retryNowButton_->isHidden() && !window.reconnectCountdown_->isActive(), "no Retry now while attempting");
         require(!window.reconnectDetailLabel_->isHidden(), "held line while attempting");
         require(window.reconnectNotifications_.recovering(), "cycle notification recorded");
+#ifdef Q_OS_WIN
+        auto *result = recovery->findChild<QLabel *>("emergencyRecoveryTitle");
+        require(result->text() == MainWindow::tr("Connecting VPN"), "retry acknowledgment is not success");
+        status = {{"State", "connected"}, {"Session", session(true)}, {"KillSwitch", "active"}};
+        refresh();
+        require(result->text() == MainWindow::tr("VPN reconnected"), "fresh connected status confirms retry");
+        require(commands.count("reconnect_now") == 1, "double click sends one retry");
+        recovery->close();
+#endif
 
         const QJsonObject heldFailure{{"State", "failed"}, {"Session", session(true)}, {"ReconnectAttempt", 3},
                                       {"ReconnectLimit", 3}, {"KillSwitch", "holding"}, {"LastError", "transport_check_failed"}};
@@ -4428,6 +4870,143 @@ struct ConnectionManagementTest {
 
     // Acceptance: the service dialog keeps its whole frame, including the
     // title bar, inside the available screen area after it is shown or resized.
+    static void serviceManagementFreshCheck() {
+        QLocalServer server;
+        require(server.listen("bimeron-service-fresh-" + QUuid::createUuid().toString()), "service freshness endpoint");
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        window.startupPreparationPending_ = false;
+        window.probeTestMode_ = "valid";
+        window.repairCommandTest_ = [](const QStringList &) {};
+        window.pages_->setCurrentIndex(1);
+        window.show();
+        auto *open = window.findChild<QPushButton *>("openCoreManagement");
+        require(open && open->isVisible(), "service window opener is visible");
+        window.repairSnapshotTest_ = [](ConnectionRepair::Snapshot &snapshot) { snapshot.helperAvailable = false; };
+        window.updateCoreAvailability();
+        require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing, "stale diagnosis seeded");
+
+        const auto answer = [&](const QString &command, bool success) {
+            require(waitFor([&] { return server.hasPendingConnections(); }), "fresh service request connects");
+            auto *socket = server.nextPendingConnection();
+            require(waitFor([&] { return socket->canReadLine(); }), "fresh service request arrives");
+            const auto request = QJsonDocument::fromJson(socket->readLine()).object();
+            require(request.value("command") == command, "fresh service request command");
+            QJsonObject reply{{"version", 1}, {"id", request.value("id")}, {"instance", "fresh-service"},
+                              {"status", QJsonObject{{"State", "disconnected"}}}};
+            if (!success) reply["error"] = "fixture_failure";
+            socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+            socket->flush();
+        };
+        const auto checking = [&] {
+            return window.repairDiagnosis_.cause == ConnectionRepair::Cause::Checking
+                && window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled();
+        };
+        open->click();
+        require(checking() && !open->isEnabled() && !window.coreManagement_->isVisible(),
+                "first click disables the opener and holds the dialog");
+        open->click();
+        require(waitFor([&] { return !window.serviceStatusProcess_; }) && checking(),
+                "completed SCM probe still waits for fresh Core");
+        answer("hello", true);
+        require(waitFor([&] { return window.helloReady_; }) && checking(),
+                "hello still waits for status");
+        answer("status", true);
+        require(waitFor([&] { return window.coreManagement_->isVisible(); })
+                && window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready
+                && window.settingsRetry_->isHidden() && open->isEnabled() && !server.hasPendingConnections(),
+                "fresh status opens the ready window once without another request");
+#ifdef Q_OS_WIN
+        auto *details = window.coreManagement_->findChild<QPushButton *>("coreManagementDetailsToggle");
+        auto *recovery = window.serviceRecoveryButton_;
+        auto *close = window.coreManagementClose_;
+        auto *footer = details->parentWidget();
+        require(recovery->isVisible() && recovery->parentWidget() == footer
+                && details->geometry().right() < recovery->geometry().left()
+                && recovery->geometry().right() < close->geometry().left()
+                && details->y() == close->y(), "network recovery is beside Details in the service footer");
+#endif
+
+        window.coreManagement_->reject();
+        open->click();
+        require(checking() && !window.coreManagement_->isVisible(), "reopening waits for a fresh result");
+        answer("status", false);
+        require(waitFor([&] { return window.coreManagement_->isVisible(); })
+                && window.repairDiagnosis_.cause == ConnectionRepair::Cause::ComponentsMissing
+                && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled() && open->isEnabled(),
+                "a fresh failure opens the window with the repair action");
+#ifdef Q_OS_WIN
+        footer->setFixedWidth(340);
+        require(waitFor([&] { return recovery->parentWidget() != footer && close->y() == details->y(); })
+                && recovery->mapTo(window.coreManagement_, QPoint()).y() < details->mapTo(window.coreManagement_, QPoint()).y()
+                && close->y() == window.settingsRetry_->y()
+                && footer->rect().contains(window.settingsRetry_->geometry()),
+                "primary service action moves recovery above the single-row footer");
+        footer->setMinimumWidth(0);
+        footer->setMaximumWidth(QWIDGETSIZE_MAX);
+#endif
+        window.coreManagement_->reject();
+
+        open->click();
+        window.pages_->setCurrentIndex(0);
+        require(open->isEnabled() && !window.coreManagementOpenTimer_->isActive(), "leaving settings releases the opener");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_ && !window.serviceStatusProcess_; })
+                && !window.coreManagement_->isVisible(), "the retired check does not open the dialog");
+
+        window.pages_->setCurrentIndex(1);
+        open->click();
+        window.hide();
+        require(open->isEnabled() && !window.coreManagementOpenTimer_->isActive(), "hiding the window releases the opener");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_ && !window.serviceStatusProcess_; })
+                && !window.coreManagement_->isVisible(), "hidden window does not receive a delayed dialog");
+
+        window.show();
+        open->click();
+        require(QMetaObject::invokeMethod(window.coreManagementOpenTimer_, "timeout"), "trigger service check deadline");
+        require(window.coreManagement_->isVisible() && open->isEnabled() && window.settingsRetry_->isHidden()
+                && window.coreManagementTitle_->text() == MainWindow::tr("Service check timed out"),
+                "the bounded timeout opens once with a concrete outcome");
+        answer("hello", false);
+        require(waitFor([&] { return !window.availabilityIpcCheckPending_; }) && window.settingsRetry_->isHidden(),
+                "late failure does not replace the timeout outcome");
+        window.coreManagement_->reject();
+#ifdef Q_OS_WIN
+        window.core_.cancel();
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        window.helloReady_ = false;
+        window.statusNeeded_ = true;
+        QStringList starts;
+        window.repairInspectionTest_ = [](auto done) { done({DevelopmentCore::StartBlock::None, {}}); };
+        window.repairCommandTest_ = [&](const QStringList &command) { starts.append(command.join(' ')); };
+        window.requestServiceStart();
+        require(starts == QStringList{"service start"} && window.manualServiceStartPending_
+                && !window.settingsRetry_->isHidden() && !window.settingsRetry_->isEnabled(),
+                "guarded start dispatches once and immediately disables the visible action");
+        window.requestServiceStart();
+        require(starts.size() == 1 && !window.repairSession_,
+                "a second request while stopped adds no privileged command and never enters repair");
+        window.serviceObservation_ = MainWindow::ServiceObservation::Transitional;
+        window.updateCoreAvailability();
+        window.requestServiceStart();
+        require(starts.size() == 1 && window.manualServiceStartPending_, "SCM transition cannot trigger a second start");
+        window.finishServiceCommand(0);
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.updateCoreAvailability();
+        require(window.manualServiceStartPending_ && !window.settingsRetry_->isEnabled(),
+                "running SCM and helper success still wait for fresh IPC");
+        answer("hello", true);
+        require(waitFor([&] { return window.helloReady_; }) && window.manualServiceStartPending_,
+                "fresh hello alone cannot complete a start");
+        window.handleReply("status", QJsonObject{{"instance", "fresh-service"},
+            {"status", QJsonObject{{"State", "disconnected"}}}});
+        require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
+                "fresh status completes start and hides the action");
+#endif
+    }
+
     static void serviceDialogPlacement() {
         using WindowPlacement::fittedFramePosition;
         const QRect desk(0, 0, 1280, 800);
@@ -4797,6 +5376,8 @@ struct ConnectionManagementTest {
         window.helloReady_ = false;
         window.statusNeeded_ = true;
         window.availabilityFailure_ = CoreClient::Failure::Transport;
+        int mutations = 0;
+        window.repairCommandTest_ = [&](const QStringList &) { ++mutations; };
         const auto assess = [&](MainWindow::ServiceObservation state, const QString &expected) {
             window.serviceObservation_ = state;
             window.updateCoreAvailability();
@@ -4812,7 +5393,14 @@ struct ConnectionManagementTest {
         for (const auto observation : {MainWindow::ServiceObservation::Stopped, MainWindow::ServiceObservation::Failed}) {
             window.serviceObservation_ = observation;
             window.updateCoreAvailability();
-            require(window.recoveryAction_ == MainWindow::RecoveryAction::Restore && window.settingsRetry_->isEnabled(),
+            const bool canRequestRepair =
+#ifdef Q_OS_WIN
+                observation != MainWindow::ServiceObservation::Stopped;
+#else
+                true;
+#endif
+            require(window.recoveryAction_ == MainWindow::RecoveryAction::Restore
+                    && window.settingsRetry_->isEnabled() == canRequestRepair,
                     "abandoned lock requires bounded privileged diagnosis");
         }
         window.serviceStartBlock_ = DevelopmentCore::StartBlock::None;
@@ -4826,21 +5414,29 @@ struct ConnectionManagementTest {
                     "unknown observations retain the one-click repair entry point");
         }
         window.serviceStartBlock_ = DevelopmentCore::StartBlock::None;
+#ifdef Q_OS_WIN
+        assess(MainWindow::ServiceObservation::Running, "Service repair checks ownership");
+#else
         assess(MainWindow::ServiceObservation::Stopped, "Start the service");
         assess(MainWindow::ServiceObservation::Running, "Restore verifies ownership");
+#endif
         window.availabilityFailure_ = CoreClient::Failure::AccessDenied;
         window.updateCoreAvailability();
         require(window.coreManagementTitle_->text().contains("current permissions"),
                 "permission failure takes precedence over service state");
         require(window.connectionLabel_->text() == "Could not prepare connection",
                 "permission guidance agrees across pages");
-        int mutations = 0;
         window.serviceInstallButton_->disconnect(&window);
         window.serviceStartButton_->disconnect(&window);
         QObject::connect(window.serviceInstallButton_, &QPushButton::clicked, &window, [&] { ++mutations; });
         QObject::connect(window.serviceStartButton_, &QPushButton::clicked, &window, [&] { ++mutations; });
         window.core_.setEndpoint("recovery-action-" + QUuid::createUuid().toString());
-        for (const auto observation : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Stopped}) {
+        const QList observations{MainWindow::ServiceObservation::Missing
+#ifndef Q_OS_WIN
+            , MainWindow::ServiceObservation::Stopped
+#endif
+        };
+        for (const auto observation : observations) {
             for (const auto failure : {CoreClient::Failure::AccessDenied, CoreClient::Failure::Incompatible,
                                       CoreClient::Failure::Untrusted, CoreClient::Failure::InvalidResponse,
                                       CoreClient::Failure::ServiceNotRunning}) {
@@ -5029,6 +5625,30 @@ struct ConnectionManagementTest {
             attempt(advertisement.toBool(), 0);
             attempt(true, 1);
         }
+        QFile wrapperFile(plain);
+        require(wrapperFile.open(QIODevice::ReadOnly), "read the managed WireGuard wrapper");
+        const QString keyPath = ProfileStore::keyFilePath(plain,
+            ProfileStore::keyFileReference(QString::fromUtf8(wrapperFile.readAll())));
+        wrapperFile.close();
+        require(QFile::remove(keyPath), "remove only the managed WireGuard fixture");
+        const int startsBeforeUnreadableKey = starts;
+        const auto unavailable = [&](const QString &expected) {
+            QString notice;
+            QTimer dismiss;
+            QObject::connect(&dismiss, &QTimer::timeout, [&] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    notice = box->text();
+                    box->reject();
+                }
+            });
+            dismiss.start(1);
+            require(!window.startProfile(1) && notice == expected && starts == startsBeforeUnreadableKey,
+                "unavailable WireGuard configuration reports its reason and never sends Start");
+        };
+        unavailable(MainWindow::tr("The WireGuard configuration file was not found. Add the profile again or restore the file."));
+        require(ProfileStore::writeConfig(keyPath, QByteArray(64 * 1024 + 1, 'x'), &error), "write oversized WireGuard fixture");
+        unavailable(MainWindow::tr("The selected Core cannot open this WireGuard configuration. Check the profile file or update Core."));
+        require(ProfileStore::writeConfig(keyPath, key, &error), "restore the WireGuard fixture");
         for (const bool replaceInstance : {true, false}) {
             const int before = starts;
             holdStatus = true;
@@ -5347,6 +5967,11 @@ struct ConnectionManagementTest {
             window.startupPreparationPending_ = false;
             window.helloReady_ = false;
             window.statusNeeded_ = true;
+            window.probeTestMode_ = "valid";
+            window.repairSnapshotTest_ = [](auto &snapshot) {
+                snapshot.helperAvailable = true;
+                snapshot.helperTrusted = true;
+            };
             int launches = 0;
             window.repairCommandTest_ = [&](const QStringList &command) {
                 require(command.size() == 3 && command[0] == "repair-session"
@@ -5355,14 +5980,14 @@ struct ConnectionManagementTest {
                     "one bounded repair request binds nonce and caller PID");
                 ++launches;
             };
-            for (auto state : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Stopped,
-                               MainWindow::ServiceObservation::Unknown}) {
+            for (auto state : {MainWindow::ServiceObservation::Missing, MainWindow::ServiceObservation::Unknown}) {
                 window.availabilityVerificationDeadline_ = 0;
                 window.serviceObservation_ = state;
-                window.startRepairSession();
                 const int before = launches;
                 window.startRepairSession();
-                require(launches == before && window.repairSession_, "repeated Restore never elevates twice");
+                require(launches == before + 1 && window.repairSession_, "first Restore requests elevation once");
+                window.startRepairSession();
+                require(launches == before + 1 && window.repairSession_, "repeated Restore adds no elevation request");
                 window.coreManagement_->hide();
                 window.openCoreManagement();
                 require(window.repairSession_ && !window.settingsRetry_->isEnabled(), "close and reopen retains session");
@@ -5370,11 +5995,15 @@ struct ConnectionManagementTest {
                 window.repairSessionDone_ = true;
                 window.repairSessionOK_ = true;
                 window.finishServiceCommand(0);
-                require(launches == before && window.availabilityVerificationDeadline_ > 0
+                require(launches == before + 1 && window.availabilityVerificationDeadline_ > 0
                     && !window.helloReady_, "session completion verifies readiness without second elevation");
                 window.core_.cancel();
+                require(waitFor([&] { return !window.serviceStatusProcess_; }), "fixture SCM inspection completes before retry");
+                window.core_.cancel();
             }
+            window.probeTestMode_.clear();
             window.availabilityVerificationDeadline_ = 0;
+            window.serviceObservation_ = MainWindow::ServiceObservation::Unknown;
             window.startRepairSession();
             const int before = launches;
             window.repairSessionDone_ = true;
@@ -5552,7 +6181,12 @@ struct ConnectionManagementTest {
             require(window.availabilityVerificationDeadline_ > 0 && !window.helloReady_ && window.autoConnectAttempted_,
                     "start success verifies readiness without profile auto-connect");
             window.core_.cancel();
-            window.availabilityVerificationDeadline_ = 0;
+            window.helloReady_ = true;
+            window.statusNeeded_ = false;
+            window.updateCoreAvailability();
+            require(!window.availabilityVerificationDeadline_ && !window.manualServiceStartPending_,
+                    "verified readiness completes the first start before the separate recovery scenario");
+            window.invalidateConnection();
             commands.clear();
             window.startAfterRecovery_ = true;
             require(window.runServiceCommand({"recover"}, "Restoring network"), "authorized fake recovery begins");
