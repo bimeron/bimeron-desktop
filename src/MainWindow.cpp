@@ -5359,12 +5359,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 const QString text = coreCodeText(errorCatalog(), error);
                 appendLog(tr("Core: %1 (%2)").arg(text.isEmpty() ? tr("A session is already running") : text, error));
             } else if (command == "start" || command == "stop" || command == "shutdown") showCoreError(response);
-            else if (command == ReconnectPolicy::Ipc::reconnectNowCommand) {
-                // reconnect_not_pending: an attempt already started; the status refresh shows it.
-                const QString text = coreCodeText(errorCatalog(), error);
-                appendLog(text.isEmpty() ? tr("Core: %1").arg(safeCoreDiagnostic(error.toUtf8()))
-                                         : tr("Core: %1 (%2)").arg(text, error));
-            } else if (lastCoreError_ != error) { appendLog(safeCoreDiagnostic(error.toUtf8())); lastCoreError_ = error; }
+            else if (command == ReconnectPolicy::Ipc::reconnectNowCommand || lastCoreError_ != error) {
+                appendLog(coreConnectionProblemText(errorCatalog(), error));
+                if (command != ReconnectPolicy::Ipc::reconnectNowCommand) lastCoreError_ = error;
+            }
             if (command != "status") statusNeeded_ = true;
             if (command == "shutdown") { quitRequested_ = false; if (tray_) tray_->show(); showWindow(); }
         }
@@ -5684,12 +5682,7 @@ void MainWindow::handleStatus(const QJsonObject &status) {
     const QString lastError = status.value("LastError").toString();
     if (lastError != lastCoreError_) {
         lastCoreError_ = lastError;
-        if (!lastError.isEmpty()) {
-            // Connection failures are catalog codes; show the human text and keep the code.
-            const QString text = coreCodeText(errorCatalog(), lastError);
-            appendLog(text.isEmpty() ? tr("Core: %1").arg(safeCoreDiagnostic(lastError.toUtf8()))
-                                     : tr("Core: %1 (%2)").arg(text, lastError));
-        }
+        if (!lastError.isEmpty()) appendLog(coreConnectionProblemText(errorCatalog(), lastError));
     }
     if (state_ == "failed" && previousState != "failed" && lastError == "access_key_unavailable")
         QMessageBox::warning(this, tr("Key unavailable"),
@@ -5854,20 +5847,23 @@ void MainWindow::showCoreError(const QJsonObject &response) {
     const QHash<QString, QString> messages{{"unsupported_protocol", tr("The GUI and core protocol versions are incompatible")}, {"absolute_config_path_required", tr("Core requires an absolute profile path")}, {"invalid_configuration", tr("The profile configuration is invalid")}, {"session_already_running", tr("A session is already running")}, {"session_start_failed", tr("Failed to start the session")}, {"session_stop_failed", tr("Failed to fully clean up network settings")}, {"daemon_shutting_down", tr("Core is shutting down")}};
     const CoreErrorCatalog catalog = errorCatalog();
     const QString catalogText = coreCodeText(catalog, code);
-    QString message = !catalogText.isEmpty() ? catalogText : messages.value(code, tr("Core error: %1").arg(code.left(16384)));
-    QString details = safeCoreDiagnostic(response.value("detail").toString().toUtf8());
-    // A rejected start explains the configuration problem; see Core docs/ERRORS.MD.
-    const QList<CoreProblem> problems = parseCoreProblems(response.value("problems"));
-    QStringList problemDetails;
-    for (const auto &problem : problems) {
-        message += "\n\n" + describeCoreProblem(problem, catalog, coreFieldLabel(problem));
-        problemDetails << coreProblemDetails(problem);
+    const QString fallback = tr("The requested action could not be completed.");
+    QString message = catalogText.isEmpty() ? messages.value(code, fallback) : catalogText;
+    QStringList details;
+    if (catalog.contains(code) || messages.contains(code)) details << code;
+    for (const auto &problem : parseCoreProblems(response.value("problems"))) {
+        const bool known = catalog.contains(problem.code);
+        QString text = coreCodeText(catalog, problem.code);
+        if (text.isEmpty() || text.contains('{')) text = coreCodeText(catalog, QStringLiteral("unclassified"));
+        message += "\n\n" + (text.isEmpty() ? fallback : text);
+        if (known) details << problem.code;
+        if (problem.rule > 0) details << QCoreApplication::translate("CoreProblems", "rule %1").arg(problem.rule);
+        if (problem.line > 0) details << QCoreApplication::translate("CoreProblems", "line %1").arg(problem.line);
     }
-    if (!problemDetails.isEmpty()) details = QStringList{details, problemDetails.join("\n\n")}.filter(QRegularExpression(".+")).join("\n\n");
-    appendLog(QStringList{message, details}.filter(QRegularExpression(".+")).join("\n"));
+    appendLog((QStringList{message} + details).join('\n'));
     QMessageBox box(QMessageBox::Warning, tr("Error"), message, QMessageBox::Ok, this);
     box.setTextFormat(Qt::PlainText);
-    if (!details.isEmpty()) box.setDetailedText(details);
+    if (!details.isEmpty()) box.setDetailedText(details.join('\n'));
     box.exec();
 }
 
