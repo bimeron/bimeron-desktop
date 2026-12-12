@@ -13,8 +13,8 @@ not tell which field was wrong. Connection failures were logged as bare codes.
 
 - The GUI loads the error catalog of the bundled or selected Core CLI with
   `bimeron errors --json` and caches it per executable path, size and
-  modification time. A Core without the command yields no catalog; every flow
-  then keeps its previous behavior.
+  modification time. With older Cores that lack this command, the GUI
+  uses legacy validation and built-in control error messages.
 - With a catalog, profile validation always uses `validate --json` and reads
   `problems`. Decisions use the problem `code` and location only, never the
   English `message`.
@@ -32,13 +32,15 @@ not tell which field was wrong. Connection failures were logged as bare codes.
 - Secret fields listed by the catalog show a fixed mask of eight bullets when
   Core reports `value: present`, or "not set" otherwise. Show value reveals the
   value from the editor field only; Core never sends it.
-- Details shows the code, the location and the English Core message.
+- In the profile editor, Details shows the code, location and English Core message.
 - Messages outside the editor (import, post-save checks) use the same catalog
   texts with generic field labels.
-- A rejected control `start` (`invalid_configuration`) appends the described
-  problems to the error dialog and log.
-- `Status.LastError` is logged as `Core: <catalog text> (<code>)`. Unknown codes
-  keep the previous diagnostic text.
+- A rejected control `start` shows catalog or built-in text in the dialog and log.
+  Only known codes and positive line or rule numbers appear in details.
+  Free-form IPC detail, problem messages, arguments and unknown codes stay private
+  with both current and older services.
+- `Status.LastError` retains recognized codes in the log. Unknown codes
+  show a generic message.
 
 ## Field mapping
 
@@ -58,7 +60,11 @@ when the problem names a `source`. Canonical names follow Core `docs/ERRORS.MD`.
 - Save with a Core problem shows the problem dialog, keeps the draft and does
   not accept the dialog; Go to field selects the tab, outlines the field and the
   outline clears on edit; unknown locations open Raw config at the line.
-- Older Cores without `errors --json` keep the previous validation and messages.
+- Older Cores without `errors --json` keep the previous validation command.
+- For a rejected IPC request, synthetic private detail must stay out of the
+  dialog, log and diagnostic export. A known problem retains its code and line.
 
-`profile-vless-test` covers these criteria with injected validators and an
-injected catalog; it needs no Core executable.
+`profile-vless-test` covers the editor using injected validators and a catalog.
+`developer-mode-test --visual-check --ipc-error-privacy-test` checks IPC errors.
+Set `BIMERON_PROBLEMS_CORE` and `BIMERON_IPC_ERROR_FIXTURE` to exercise it with
+a Core executable and a serialized rejection for `interface_name_invalid` on line 7.

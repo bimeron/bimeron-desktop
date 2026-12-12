@@ -2371,6 +2371,42 @@ struct ConnectionManagementTest {
 
     }
 
+    static void ipcErrorPrivacy() {
+        MainWindow window;
+        window.core_.cancel();
+        window.validationExecutable_ = qEnvironmentVariable("BIMERON_PROBLEMS_CORE", "missing-core");
+        const QString marker = QStringLiteral("private_identifier");
+        QList<QJsonObject> replies;
+        const QString exchange = qEnvironmentVariable("BIMERON_IPC_ERROR_FIXTURE");
+        if (!exchange.isEmpty()) {
+            QFile file(exchange);
+            require(file.open(QIODevice::ReadOnly), "read Core contract response");
+            replies.append(QJsonDocument::fromJson(file.readAll()).object());
+            require(replies.first().value("error") == "invalid_configuration", "Core rejected fixture configuration");
+        } else {
+            for (const QString &code : {QStringLiteral("invalid_configuration"), marker}) {
+                const QJsonObject problem{{"code", marker}, {"message", "https://private_identifier@example.invalid/"}, {"line", 7}};
+                replies.append({{"error", code}, {"detail", "/private/private_identifier"}, {"problems", QJsonArray{problem}}});
+            }
+        }
+        for (const auto &reply : replies) {
+            const QString code = reply.value("error").toString();
+            QTimer::singleShot(0, [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                require(box && box->detailedText().contains("line 7"), "IPC rejection retains the line number");
+                if (exchange.isEmpty() && code == "invalid_configuration") require(box->detailedText().contains(code), "known IPC code retained");
+                if (!exchange.isEmpty()) require(box->detailedText().contains("interface_name_invalid"), "known Core problem retained");
+                require(!(box->text() + box->detailedText()).contains(marker), "IPC error dialog keeps private fields out");
+                box->accept();
+            });
+            window.showCoreError(reply);
+            require(!window.log_->toPlainText().contains(marker), "IPC error log keeps private fields out");
+            const QJsonObject report{{"schema", 1}, {"status", QJsonObject{{"last_error", code}}}, {"events", QJsonArray{reply}}};
+            const QByteArray exported = safeDiagnosticReport(QJsonDocument(report).toJson());
+            require(!exported.isEmpty() && !exported.contains(marker.toUtf8()), "diagnostic export keeps private fields out");
+        }
+    }
+
     static void reconnectProgress() {
         const QVariant previousLanguage = QSettings().value("app/language");
         const QVariant previousNotifications = QSettings().value("app/notifications");
@@ -2407,6 +2443,7 @@ struct ConnectionManagementTest {
             require(window.connectionLabel_->toolTip().startsWith("transport_check_failed\n"), "failed cause");
             window.handleStatus({{"State", "connected"}});
             require(window.connectionLabel_->toolTip().isEmpty(), "success clears tooltip");
+            require(!coreConnectionProblemText(catalog, "private_identifier").contains("private_identifier"), "unknown identifiers stay private");
             require(!coreConnectionProblemText(catalog, "vless://secret <b>bad</b>").contains("secret"), "legacy errors stay private");
             if (language == "ru") QCoreApplication::removeTranslator(&translator);
         }
@@ -6702,7 +6739,9 @@ struct ConnectionManagementTest {
                     ++starts;
                     if (failStart) {
                         status = {{"State", "disconnected"}};
-                        respond(socket, request, {{"error", "invalid_configuration"}, {"detail", "OUTER_SENTINEL"}});
+                        respond(socket, request, {{"error", "invalid_configuration"}, {"detail", "/private/OUTER_SENTINEL"},
+                            {"problems", QJsonArray{QJsonObject{{"code", "private_identifier"}, {"line", 7},
+                                {"message", "https://OUTER_SENTINEL@example.invalid/"}}}}});
                         return;
                     }
                     status = {{"State", "connecting"}, {"Session", QJsonObject{
@@ -7013,7 +7052,10 @@ struct ConnectionManagementTest {
         QTimer dismiss;
         QObject::connect(&dismiss, &QTimer::timeout, [&] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-                rejectionShown = box->text().contains("configuration is invalid") && box->detailedText().contains("OUTER_SENTINEL");
+                rejectionShown = box->text().contains("configuration is invalid") && box->detailedText().contains("invalid_configuration")
+                    && box->detailedText().contains("line 7")
+                    && !(box->text() + box->detailedText()).contains("OUTER_SENTINEL")
+                    && !(box->text() + box->detailedText()).contains("private_identifier");
                 box->accept();
             }
         });
@@ -7023,7 +7065,8 @@ struct ConnectionManagementTest {
         dismiss.stop();
         QFile retainedProfile(window.profiles_[0].path);
         require(retainedProfile.open(QIODevice::ReadOnly) && retainedProfile.readAll() == wrapped, "service rejection preserves profile bytes");
-        require(window.log_->toPlainText().contains("OUTER_SENTINEL"), "service rejection retains supplied diagnostic detail");
+        const QString output = window.log_->toPlainText() + window.diagnostics_.report;
+        require(!output.contains("OUTER_SENTINEL") && !output.contains("private_identifier"), "service rejection keeps supplied detail private");
 
         // The selection checks below need row 0 to stay an unsupported packet profile.
         write(window.profiles_[0].path, "[Profile]\nName = Unsupported\n[AccessKey]\nType = future\n");

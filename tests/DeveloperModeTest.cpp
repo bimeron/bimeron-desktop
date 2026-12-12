@@ -647,6 +647,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--ipc-error-privacy-test")) {
+        require(app.arguments().contains("--visual-check"), "IPC error tests require isolated visual-check mode");
+        ConnectionManagementTest::ipcErrorPrivacy();
+        return 0;
+    }
     if (app.arguments().contains("--wireguard-runtime-test")) {
         require(app.arguments().contains("--visual-check"), "WireGuard runtime tests require isolated visual-check mode");
         ConnectionManagementTest::wireGuardReservedRuntime();
@@ -894,6 +899,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::geoDataRoutingNotice();
     ConnectionManagementTest::sharedGeoDataPreparation();
     ConnectionManagementTest::settingsGeoDataChecking();
+    ConnectionManagementTest::ipcErrorPrivacy();
     ConnectionManagementTest::reconnectProgress();
     ConnectionManagementTest::captivePortalHint();
     ConnectionManagementTest::wireGuardReservedRuntime();

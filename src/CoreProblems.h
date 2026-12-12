@@ -250,5 +250,7 @@ inline QString coreConnectionProblemText(const CoreErrorCatalog &catalog, const 
     const QString fallback = QCoreApplication::translate("CoreProblems", "Connection interrupted. Error details are unavailable.");
     if (!identifier.match(code).hasMatch()) return fallback;
     const QString message = coreCodeText(catalog, code);
-    return code + "\n" + (message.isEmpty() ? fallback : message.toHtmlEscaped());
+    if (!message.isEmpty()) return code + "\n" + message.toHtmlEscaped();
+    if (safeCoreCode(code) != "redacted_error") return code + "\n" + fallback;
+    return fallback;
 }
