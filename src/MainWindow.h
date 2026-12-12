@@ -313,7 +313,7 @@ private:
     void applyStartupSetting(bool enabled);
     void editProfile(int row);
     QIcon trayIcon(bool connected) const;
-    void showCoreError(const QJsonObject &response);
+    void showCoreError(const QJsonObject &response, const QStringList &startDetails);
     void appendLog(const QString &message);
     bool prepareSharedGeoData(const QString &path, QString *error, QStringList *skipped = nullptr);
     bool validateConfig(const QString &path, QString *error = nullptr) const;

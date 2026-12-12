@@ -278,6 +278,20 @@ inline void translationsComplete(const QJsonObject &ru) {
 }
 
 inline void run() {
+    QJsonObject rejected{{"error", "session_start_failed"}};
+    expect(startFailureReason(rejected).isEmpty(), "legacy start rejection");
+    for (const char *code : {"kill_switch_inspect_failed", "kill_switch_arm_failed_run_recover",
+                             "kill_switch_pending_run_recover", "cleanup_failed_run_recover"}) {
+        rejected["start_failure_reason"] = code;
+        expectText(startFailureReason(rejected), code, "known immediate start failure");
+    }
+    rejected["start_failure_reason"] = "unknown_run_recover";
+    expect(startFailureReason(rejected).isEmpty(), "ignore unknown reason");
+    rejected["start_failure_reason"] = "kill_switch_inspect_failed";
+    rejected.remove("error");
+    expect(startFailureReason(rejected).isEmpty(), "accepted start has no immediate failure");
+    rejected["error"] = "kill_switch_held";
+    expect(startFailureReason(rejected).isEmpty(), "preserve separate held error");
     QFile file(QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("../assets/translations/ru.json"));
     if (!file.open(QIODevice::ReadOnly)) { std::fprintf(stderr, "FAIL: ru.json\n"); ++failures; return; }
     JsonTranslator translator;
