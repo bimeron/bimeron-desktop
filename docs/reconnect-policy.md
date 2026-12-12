@@ -77,6 +77,16 @@ English is the source text; Russian is in `assets/translations/ru.json`.
 
 ## Leftover protection and network recovery
 
+For a rejected `start` or `resume_update`, Desktop recognizes the optional `start_failure_reason`
+only alongside `session_start_failed`. The supported reasons are
+`kill_switch_inspect_failed`, `kill_switch_arm_failed_run_recover`,
+`kill_switch_pending_run_recover` and `cleanup_failed_run_recover`.
+Missing or unknown reasons retain the generic start error. The dialog reports
+protection from that reply's `status.KillSwitch`. Protected update resume writes
+the same information to its existing log. A recognized recovery reason
+or residual protection enables emergency recovery. A later failure after an
+accepted start continues through the normal status and reconnect flow.
+
 After a crash, a power loss or a reboot during a protected session, Core can
 run with no session while its protection is still installed. It reports
 `failed`, `KillSwitch: "residual"`, `LastErrorPermanent: true` and

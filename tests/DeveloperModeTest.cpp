@@ -634,6 +634,13 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    if (app.arguments().contains("--reconnect-policy-test")) {
+        require(app.arguments().contains("--visual-check"), "reconnect tests require visual-check mode");
+        ReconnectPolicyTest::run();
+        require(ReconnectPolicyTest::failures == 0, "reconnect policy model");
+        ConnectionManagementTest::reconnectPolicyView();
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--wintun-reset-check")) {
         require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
