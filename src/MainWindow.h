@@ -144,6 +144,13 @@ private:
     void toggleConnection();
     void poll();
     void clearSSHAuthentication();
+    void endSSHOperation();
+    void beginSSHOperation(QJsonObject &request);
+    quint64 sshGeneration_ = 0;
+    quint64 sshRequestGeneration_ = 0;
+    bool sshAttemptActive_ = false;
+    QString sshOperation_;
+    QString sshSession_;
     void handleSSHAuthentication(const QJsonObject &auth);
     QPointer<QDialog> sshDialog_;
     QTimer *sshAuthExpiry_ = nullptr;

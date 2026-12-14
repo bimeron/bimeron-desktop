@@ -1,3 +1,4 @@
+#include <QRandomGenerator>
 #include <algorithm>
 #include <filesystem>
 #include "XraySubscription.h"
@@ -3961,7 +3962,7 @@ void MainWindow::reconnectActiveProfile(const QString &profileId) {
     geoDataReconnectProfileId_ = profileId;
     geoDataStopSessionId_ = sessionId_;
     operation_ = "stop";
-    clearSSHAuthentication();
+    endSSHOperation();
     stopRequested_ = true;
     updateConnectionButton();
     poll();
@@ -4302,8 +4303,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     finishGeoDataReconnect(tr("GeoData reconnection interrupted while checking the Core connection"));
     connectionLabel_->setToolTip({});
     networkHintLabel_->hide();
-    clearSSHAuthentication();
-    sshSeen_.clear();
+    endSSHOperation();
     sshAuthSupported_ = true;
     ++connectionGeneration_;
     if (validationProcess_) {
@@ -4378,6 +4378,8 @@ static QString untrustedServerGuidance(const CoreErrorCatalog &catalog) {
 }
 
 void MainWindow::connectionFailure(const QString &command, CoreClient::Failure reason, const QString &message) {
+    if ((command == "auth_pending" || command == "auth_reply")
+        && (!sshAttemptActive_ || sshRequestGeneration_ != sshGeneration_)) return;
     if (nativeOwnerBlocked_) return;
     if (command == "stop") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to stop the VPN"));
     if (command == "start") finishGeoDataReconnect(tr("GeoData reconnection failed while waiting for Core to start the VPN"));
@@ -4503,7 +4505,7 @@ void MainWindow::toggleConnection() {
         if (!held && row >= 0 && profiles_[row].id != activeProfileId_ && packetProfile(row) && !cleanupBlocked_)
             pendingStartPath_ = profiles_[row].path;
         operation_ = "stop";
-        clearSSHAuthentication();
+        endSSHOperation();
         stopRequested_ = true;
         updateConnectionButton();
         poll();
@@ -4729,7 +4731,7 @@ void MainWindow::poll() {
             core_.request("status");
             return;
         }
-        clearSSHAuthentication();
+        endSSHOperation();
         stopRequested_ = false;
         QJsonObject guard;
         if (!geoDataStopSessionId_.isEmpty()) {
@@ -4805,10 +4807,12 @@ void MainWindow::poll() {
                 QJsonObject request{{"config", path}};
                 if (xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
                     request.insert("instance", instance_);
+                beginSSHOperation(request);
                 core_.request("start", request, 120000);
             } else {
                 attemptedResumeProfile_ = resume.value("residual_profile").toString();
                 resume.insert("config", path);
+                beginSSHOperation(resume);
                 core_.request("resume_update", resume, 120000);
             }
         } else {
@@ -4821,19 +4825,23 @@ void MainWindow::poll() {
         }
         return;
     }
-    if (sshReplyReady_ && !nativeSession_) {
+    if (sshReplyReady_ && !sshOperation_.isEmpty() && !nativeSession_) {
         sshReplyReady_ = false;
-        const QJsonObject arguments{{"challenge_id", sshChallenge_}, {"answers", sshAnswers_}};
+        const QJsonObject arguments{{"ssh_operation", sshOperation_}, {"challenge_id", sshChallenge_}, {"answers", sshAnswers_}};
         sshAnswers_ = {};
+        sshRequestGeneration_ = sshGeneration_;
         core_.request("auth_reply", arguments);
         return;
     }
     // Prefer the oldest due read so delayed status/events cannot starve authentication.
-    if (!nativeSession_ && sshAuthSupported_ && now >= nextSSHAuth_
+    if (!nativeSession_ && sshAttemptActive_ && sshAuthSupported_ && now >= nextSSHAuth_
         && nextSSHAuth_ <= nextStatus_ && nextSSHAuth_ <= nextEvents_
         && (state_ == "connecting" || state_ == "reconnecting")) {
         nextSSHAuth_ = now + 1000;
-        core_.request("auth_pending");
+        QJsonObject request;
+        if (!sshOperation_.isEmpty()) request.insert("ssh_operation", sshOperation_);
+        sshRequestGeneration_ = sshGeneration_;
+        core_.request("auth_pending", request);
         return;
     }
     if (pollDiagnostics(now)) return;
@@ -5158,6 +5166,8 @@ void MainWindow::refreshDiagnostics() {
 
 void MainWindow::handleReply(const QString &command, const QJsonObject &response) {
     if (nativeOwnerBlocked_) return;
+    if ((command == "auth_pending" || command == "auth_reply")
+        && (!sshAttemptActive_ || sshRequestGeneration_ != sshGeneration_)) return;
     const bool wasReady = helloReady_ && !statusNeeded_ && operation_.isEmpty();
     const QString previousSession = sessionId_;
     const QString newInstance = response.value("instance").toString();
@@ -5263,6 +5273,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         refreshDiagnostics();
         return;
     }
+    if ((command == "start" || command == "resume_update") && !error.isEmpty()) {
+        endSSHOperation();
+        if (error == "ssh_client_update_required") appendLog(tr("Update Bimeron Desktop to use interactive SSH authentication."));
+    }
     handleStatus(status);
     handleDiagnosticGeneration(command, status, response);
 #ifdef Q_OS_WIN
@@ -5305,7 +5319,12 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
             clearSSHAuthentication();
             statusNeeded_ = true;
             appendLog(tr("SSH authentication could not be completed. Check the connection state."));
-        } else if (command == "auth_pending") {
+        } else if (command == "auth_pending" && sshAttemptActive_ && sshOperation_.isEmpty()) {
+            if (!response.value("auth").toObject().isEmpty()) {
+                endSSHOperation();
+                appendLog(tr("Update Bimeron Core to use interactive SSH authentication."));
+            }
+        } else if (command == "auth_pending" && sshAttemptActive_) {
             handleSSHAuthentication(response.value("auth").toObject());
         }
         return;
@@ -5601,12 +5620,15 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         rebuildTrayMenu();
     const QString newSession = session.value("id").toString();
     if (newSession != sessionId_) {
-        clearSSHAuthentication();
+        if (!sshSession_.isEmpty() && newSession != sshSession_) endSSHOperation();
+        else clearSSHAuthentication();
         sshSeen_.clear();
         sessionId_ = newSession;
         resetMeasurements();
     }
-    if ((state_ != "connecting" && state_ != "reconnecting") || nativeSession_) clearSSHAuthentication();
+    if (sshAttemptActive_ && sshSession_.isEmpty()) sshSession_ = newSession;
+    if (state_ == "failed" || state_ == "disconnected" || state_ == "stopping" || nativeSession_) endSSHOperation();
+    else if (state_ != "connecting" && state_ != "reconnecting") clearSSHAuthentication();
     const QHash<QString, QString> labels{{"disconnected", tr("Disconnected")}, {"connecting", tr("Connecting…")}, {"connected", tr("Connected")}, {"reconnecting", tr("Reconnecting…")}, {"stopping", tr("Disconnecting…")}, {"failed", tr("Connection failed")}};
     QString connectionText = labels.value(state_, tr("Unknown state"));
     if (state_ == "reconnecting") {
@@ -5686,7 +5708,8 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         lastCoreError_ = lastError;
         if (!lastError.isEmpty()) {
             // Connection failures are catalog codes; show the human text and keep the code.
-            const QString text = coreCodeText(errorCatalog(), lastError);
+            const QString text = lastError == "ssh_client_update_required"
+                ? tr("Update Bimeron Desktop to use interactive SSH authentication.") : coreCodeText(errorCatalog(), lastError);
             appendLog(text.isEmpty() ? tr("Core: %1").arg(safeCoreDiagnostic(lastError.toUtf8()))
                                      : tr("Core: %1 (%2)").arg(text, lastError));
         }
@@ -6223,7 +6246,7 @@ void MainWindow::requestShutdown() {
         QTimer::singleShot(250, this, &MainWindow::requestShutdown);
         return;
     }
-    clearSSHAuthentication();
+    endSSHOperation();
     if (development_->busy()) {
         QTimer::singleShot(250, this, &MainWindow::requestShutdown);
         return;
@@ -8527,15 +8550,35 @@ void MainWindow::restartApplication(bool development) {
     }
 }
 
+void MainWindow::endSSHOperation() {
+    ++sshGeneration_;
+    sshAttemptActive_ = false;
+    sshSession_.clear();
+    sshOperation_.clear();
+    sshSeen_.clear();
+    clearSSHAuthentication();
+}
+
+void MainWindow::beginSSHOperation(QJsonObject &request) {
+    endSSHOperation();
+    sshAttemptActive_ = true;
+    if (capabilities_.value("sshOperation") != QJsonValue(1)) return;
+    quint32 words[4];
+    QRandomGenerator::system()->fillRange(words);
+    sshOperation_ = QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(words), sizeof(words)).toHex());
+    request.insert("ssh_operation", sshOperation_);
+}
+
 void MainWindow::clearSSHAuthentication() {
     sshReplyReady_ = false;
     sshAnswers_ = {};
     sshChallenge_.clear();
     if (sshAuthExpiry_) sshAuthExpiry_->stop();
-    if (sshDialog_) { sshDialog_->reject(); sshDialog_->deleteLater(); sshDialog_ = nullptr; }
+    if (auto dialog = std::exchange(sshDialog_, nullptr)) { dialog->reject(); dialog->deleteLater(); }
 }
 
 void MainWindow::handleSSHAuthentication(const QJsonObject &auth) {
+    if (sshOperation_.isEmpty()) return;
     if (auth.isEmpty()) { clearSSHAuthentication(); return; }
     if (state_ != "connecting" && state_ != "reconnecting") return;
     const QString id = auth.value("id").toString();
@@ -8597,8 +8640,8 @@ void MainWindow::handleSSHAuthentication(const QJsonObject &auth) {
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, dialog, [this, dialog, inputs, id, answerError] {
-        if (sshDialog_ != dialog || sshChallenge_ != id || stopRequested_
+    connect(buttons, &QDialogButtonBox::accepted, dialog, [this, dialog, inputs, id, answerError, generation = sshGeneration_] {
+        if (generation != sshGeneration_ || sshDialog_ != dialog || sshChallenge_ != id || stopRequested_
             || (state_ != "connecting" && state_ != "reconnecting")) return;
         QJsonArray answers;
         for (auto *input : inputs) {
@@ -8606,7 +8649,7 @@ void MainWindow::handleSSHAuthentication(const QJsonObject &auth) {
             answers.append(input->text());
         }
         const QJsonObject request{{"version", 1}, {"id", QString(32, 'x')}, {"command", "auth_reply"},
-            {"challenge_id", id}, {"answers", answers}};
+            {"ssh_operation", sshOperation_}, {"challenge_id", id}, {"answers", answers}};
         if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() + 1 > 16 * 1024) { answerError->show(); return; }
         sshAnswers_ = answers;
         sshReplyReady_ = true;
@@ -8614,7 +8657,13 @@ void MainWindow::handleSSHAuthentication(const QJsonObject &auth) {
         sshDialog_ = nullptr;
         dialog->accept();
     });
-    connect(dialog, &QDialog::rejected, this, [inputs] { for (auto *input : inputs) input->clear(); });
+    connect(dialog, &QDialog::rejected, this, [this, dialog, inputs] {
+        for (auto *input : inputs) input->clear();
+        if (sshDialog_ == dialog) {
+            sshDialog_ = nullptr;
+            endSSHOperation();
+        }
+    });
     if (!sshAuthExpiry_) {
         sshAuthExpiry_ = new QTimer(this);
         sshAuthExpiry_->setSingleShot(true);

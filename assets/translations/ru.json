@@ -1667,6 +1667,8 @@
   "SSH known_hosts file": "Файл known_hosts SSH",
   "Identity file (optional)": "Файл ключа (необязательно)",
   "Known hosts file": "Файл known_hosts",
+  "Update Bimeron Core to use interactive SSH authentication.": "Обновите Bimeron Core для интерактивной аутентификации SSH.",
+  "Update Bimeron Desktop to use interactive SSH authentication.": "Обновите Bimeron Desktop для интерактивной аутентификации SSH.",
   "SSH authentication": "Аутентификация SSH",
   "SSH files unavailable": "Файлы SSH недоступны",
   "SSH authentication could not be completed. Check the connection state.": "Не удалось завершить аутентификацию SSH. Проверьте состояние соединения.",

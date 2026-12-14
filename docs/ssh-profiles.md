@@ -35,9 +35,11 @@ direct routes retain their behavior. Do not add proxy auto-reconnection.
 
 Use the existing protected endpoint and single-request scheduler. Poll
 auth_pending approximately once a second during connecting/reconnecting,
-without starving status/events or delaying stop/resynchronization. Polling applies
-to connecting packet sessions, including adopted sessions whose protocol is not
-known to Desktop; Core returns no challenge for other protocols. Use a
+without starving status/events or delaying stop/resynchronization. Poll only for attempts started by this Desktop instance. With numeric
+capability `sshOperation: 1`, send a fresh system-random 128-bit `ssh_operation`
+as 32 lowercase hex characters on start or resume_update and on each poll and reply.
+Keep it in memory with the active attempt. With an older Core, a pending prompt
+displays a Core update message and receives no reply. Use a
 nonmodal dialog and continue polling while it is open.
 
 Accept key_passphrase, password and keyboard_interactive only. Require matching
