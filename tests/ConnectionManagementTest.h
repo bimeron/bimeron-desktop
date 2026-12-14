@@ -5896,6 +5896,12 @@ struct ConnectionManagementTest {
         if (review)
             require(menu->actions().first()->text() == window.tr("Review pending Core update"),
                     "pending operation exposes the standard review action");
+        if (review) {
+            window.instance_ = QString(32, 'b');
+            window.startupPreparationPending_ = false;
+            void exerciseReviewMenu(QMenu *, QAction *);
+            exerciseReviewMenu(menu, menu->actions().first());
+        }
         QPointer<QAction> update = menu->actions().last();
         require(update->text() == window.tr("Update Desktop from MSI..."), "standard update action");
         int triggers = 0;
