@@ -320,6 +320,7 @@ if(BUILD_TESTING)
             add_test(NAME xray-redirect-test COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/xray_redirect_fixture.py"
                 "$<TARGET_FILE:developer-mode-test>" --openssl "${BIMERON_TEST_OPENSSL}")
+            set_tests_properties(xray-redirect-test PROPERTIES TIMEOUT 270)
         endif()
         add_test(NAME repair-payload-test COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/RepairPayloadNegativeTest.py")
         add_test(NAME msi-inventory-test
