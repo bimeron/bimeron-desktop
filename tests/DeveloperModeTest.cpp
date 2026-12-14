@@ -658,6 +658,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::serviceManagementFreshCheck();
         return 0;
     }
+    if (app.arguments().contains("--shared-only")) {
+        require(app.arguments().contains("--visual-check"), "shared GeoData tests require isolated visual-check mode");
+        ConnectionManagementTest::sharedGeoDataPreparation();
+        return 0;
+    }
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
     if (app.arguments().contains("--xray-subscription-edit")) {
         ConnectionManagementTest::connectedProfileSelection();

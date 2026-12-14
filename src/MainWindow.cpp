@@ -2146,8 +2146,8 @@ void MainWindow::editProfile(int row) {
     const auto validateDraft = [this, row](const QString &text, CoreFailure *failure) {
         QString *error = failure ? &failure->text : nullptr;
         QStringList skipped;
-        const QString prepared = GeoDataSelection::materialize(text, profiles_[row].path,
-            validationExecutable_, GeoDataSelection::instance()->paths(), error, {}, &skipped);
+        const QString prepared = GeoDataSelection::materializeDraft(text, profiles_[row].path,
+            validationExecutable_, GeoDataSelection::instance()->paths(), error, {}, &skipped, {}, failure);
         if (error && !error->isEmpty()) {
             explainRejectedDraft(text, QFileInfo(profiles_[row].path).absolutePath(), failure);
             return false;
@@ -3742,8 +3742,8 @@ bool MainWindow::importProfile(const QString &source) {
         const auto validateImport = [this, correctionPath, source](const QString &text, CoreFailure *failure) {
             QString *details = failure ? &failure->text : nullptr;
             QStringList unavailable;
-            const QString prepared = GeoDataSelection::materialize(text, source,
-                validationExecutable_, GeoDataSelection::instance()->paths(), details, QFileInfo(correctionPath).absolutePath(), &unavailable);
+            const QString prepared = GeoDataSelection::materializeDraft(text, source,
+                validationExecutable_, GeoDataSelection::instance()->paths(), details, QFileInfo(correctionPath).absolutePath(), &unavailable, {}, failure);
             if (details && !details->isEmpty()) {
                 explainRejectedDraft(text, QFileInfo(source).absolutePath(), failure);
                 return false;
@@ -5929,7 +5929,7 @@ CoreErrorCatalog MainWindow::errorCatalog() const {
 // draft, ask Core about the unprepared draft; its located problem (rule, field
 // and line) replaces the generic message. Other failures keep the message.
 void MainWindow::explainRejectedDraft(const QString &text, const QString &directory, CoreFailure *failure) const {
-    if (!failure || !errorCatalog().available() || !QFileInfo(directory).isDir()) return;
+    if (!failure || !failure->problems.isEmpty() || !errorCatalog().available() || !QFileInfo(directory).isDir()) return;
     const QString temporary = QDir(directory).filePath(QString(".bimeron-validate-%1.conf").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
     QString error;
     if (!ProfileStore::writeConfig(temporary, text.toUtf8(), &error)) return;

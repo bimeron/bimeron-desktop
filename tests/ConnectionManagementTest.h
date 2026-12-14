@@ -3962,13 +3962,16 @@ struct ConnectionManagementTest {
         const QList<Profile> profiles{{ProfileStore::identity(first), "First", first}, {ProfileStore::identity(second), "Second", second}};
         auto *selection = GeoDataSelection::instance(); const auto previous = selection->paths();
         QString error;
-        require(selection->apply({{"geoip", ip}}, core, profiles, &error), "apply global GeoIP");
+        const QString site = directory.filePath("geosite.dat");
+        require(ProfileStore::writeConfig(site, QByteArray::fromHex("0a1c0a0667697468756212120802120e6769746875622e6578616d706c65")), "write github GeoSite fixture");
+        require(selection->apply({{"geoip", ip}, {"geosite", site}}, core, profiles, &error), "apply global GeoData");
         require(read(first) == source && read(second) == source, "shared Apply must not rewrite profiles");
         MainWindow window; window.core_.cancel();
         window.core_.setEndpoint("bimeron-shared-test-" + QUuid::createUuid().toString());
         for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
         window.validationExecutable_ = core;
         window.capabilities_ = {{"geoip_split", true}, {"geosite_split", true}, {"geodata_schema", "v2ray-protobuf"}, {"proxy", true}};
+        bool causesMatch = true;
         // Exercise the actual modal Raw Save gate, not just preparation after acceptance.
         for (const bool stale : {false, true}) {
             QByteArray original = source;
@@ -3976,7 +3979,7 @@ struct ConnectionManagementTest {
             original += " # [FutureDesktop]\n# Opaque=retained\n";
             if (stale) original += "[GeoData]\nGeoIPFile=missing-old.dat\n";
             const QByteArray validDraft = original + "[Rule]\nGeoIP=ru\nAction=direct\n";
-            for (const int action : {0, 1, 2, 3}) {
+            for (const int action : {0, 1, 2, 3, 4}) {
                 require(ProfileStore::writeConfig(first, original), "reset Raw Save original");
                 window.profiles_ = {profiles.first()};
                 bool visited = false, rejected = false;
@@ -3987,7 +3990,8 @@ struct ConnectionManagementTest {
                     tabs->setCurrentIndex(tabs->count() - 1);
                     auto *raw = dialog->findChild<QPlainTextEdit *>("rawConfig");
                     QByteArray draft = validDraft;
-                    if (action == 1) draft.replace("GeoIP=ru", "GeoIP=missing");
+                    if (action == 1) draft.replace("GeoIP=ru", "GeoIP=MISSING");
+                    if (action == 4) draft = original + "[Rule]\nDomain=example.org\nAction=direct\n[Rule]\nGeoSite=github,MISSING\nAction=direct\n[Rule]\nGeoIP=absent\nAction=direct\n";
                     if (action == 3) draft += "[FutureDesktop]\nOpaque=retained\n";
                     raw->setPlainText(QString::fromUtf8(draft));
                     auto *buttons = dialog->findChild<QDialogButtonBox *>();
@@ -4016,9 +4020,24 @@ struct ConnectionManagementTest {
                         else if (modal->objectName() == "coreProblemDialog") text = modal->findChild<QLabel *>("coreProblemText")->text();
                         else require(false, "unexpected dialog during Raw Save");
                         if (action == 0) fprintf(stderr, "Raw validation: %s\n", qPrintable(text));
-                        require(action == 1 || action == 3, "valid Raw Save must not show validation error");
+                        require(action == 1 || action == 3 || action == 4, "valid Raw Save must not show validation error");
                         require(raw->toPlainText().toUtf8() == draft && read(first) == original,
                             "invalid groups and unknown fields retain Raw draft and original");
+                        CoreProblem expected;
+                        if (action == 1 || action == 4) {
+                            expected.code = "geodata_group_unknown";
+                            expected.section = "Rule";
+                            expected.field = action == 4 ? "GeoSite" : "GeoIP";
+                            expected.rule = action == 4 ? 2 : 1;
+                            causesMatch &= text.contains("missing", Qt::CaseSensitive);
+                        } else {
+                            expected.code = "section_unknown";
+                            expected.line = draft.left(draft.lastIndexOf("[FutureDesktop]")).count('\n') + 1;
+                        }
+                        auto *details = modal->findChild<QPlainTextEdit *>("coreProblemDetails");
+                        const QString location = details ? details->toPlainText().section('\n', 0, 0) : QString();
+                        causesMatch &= location == coreProblemDetails(expected);
+                        qInfo().noquote() << "Raw Save stale" << stale << location << text;
                         rejected = true;
                         // Close without the problem dialog's navigation action.
                         static_cast<QDialog *>(modal)->reject();
@@ -4028,7 +4047,7 @@ struct ConnectionManagementTest {
                     buttons->button(QDialogButtonBox::Save)->click();
                 });
                 window.editProfile(0);
-                require(visited && ((action != 1 && action != 3) || rejected), "Raw modal regression completed");
+                require(visited && ((action != 1 && action != 3 && action != 4) || rejected), "Raw modal regression completed");
                 const auto saved = read(first);
                 if (action == 0) {
                     require(saved.contains(ip.toUtf8()) && !saved.contains("missing-old.dat")
@@ -4078,6 +4097,7 @@ struct ConnectionManagementTest {
         require(window.prepareSharedGeoData(first, &error) && read(first) == "[Profile]\nName=No GeoData\n", "unrelated profile does not require document bridge");
         editor.QDialog::reject();
         require(selection->apply(previous, core, {}, &error), "restore shared test settings");
+        require(causesMatch, "Raw Save reports the materialized profile rejection cause");
     }
     static void captureGeoSite(QWidget *parent, const QString &destination) {
         auto settleSearch = [] {
