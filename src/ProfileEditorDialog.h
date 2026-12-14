@@ -172,6 +172,9 @@ private:
     void refreshDohSummary();
     QComboBox *ipv6_ = nullptr;
     QCheckBox *killSwitch_ = nullptr;
+#ifdef Q_OS_WIN
+    QLabel *forwardingNotice_ = nullptr;
+#endif
     QCheckBox *ignoreLocalNetwork_ = nullptr;
     QComboBox *defaultRoute_ = nullptr;
     QTableWidget *rules_ = nullptr;

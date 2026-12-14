@@ -1196,6 +1196,7 @@
   "Untitled": "Без названия",
   "Block": "Блокировать",
   "Block traffic outside the VPN": "Блокировать трафик вне VPN",
+  "While the VPN is waiting to connect, IPv4/TCP traffic from Hyper-V VMs behind NAT may bypass the VPN. With Internet Connection Sharing (ICS), a client's IPv4/TCP traffic may fail to reach its destination even when the VPN is connected.": "Пока VPN ожидает подключения, трафик IPv4/TCP виртуальных машин Hyper-V за NAT может пройти вне VPN. При общем доступе к Интернету (ICS) трафик IPv4/TCP клиента может не дойти до получателя даже при подключённом VPN.",
   "B": "Б",
   "The GUI and core protocol versions are incompatible": "Версии протокола GUI и core несовместимы",
   "On": "Вкл.",
