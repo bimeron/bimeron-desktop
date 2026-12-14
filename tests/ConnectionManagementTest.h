@@ -6866,7 +6866,7 @@ struct ConnectionManagementTest {
         window.operation_ = "start";
         require(window.core_.request("start", {{"config", window.profiles_[0].path}}, 30), "ambiguous start request");
         require(waitFor([&] { return starts == 2 && !window.helloReady_; }), "ambiguous start timeout");
-        require(window.connectionLabel_->text() == "Could not prepare connection", "IPC loss is not disconnected");
+        require(window.connectionLabel_->text() == "Core did not respond in time", "lost start reply reports the timeout");
         window.retryAt_ = 0;
         window.poll();
         require(waitFor(synchronized), "ambiguous start status reconciliation");
