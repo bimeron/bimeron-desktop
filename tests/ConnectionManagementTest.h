@@ -177,6 +177,46 @@ struct ConnectionManagementTest {
         respond(getPeer, getId, {{"wintun_adapter_state", "absent"}});
         require(waitFor([&] { return window.wintunAdapterState_ == "absent"; })
             && window.wintunResetStatus_->text() == "TUN adapter absent", "success leaves only the current state");
+        // The button uses a two-minute deadline. Exercise the same client and pending UI
+        // with a short deadline so the fixture can actually withhold the reply.
+        snapshot("idle", "timeout-token");
+        window.wintunResetPending_ = true;
+        window.renderWintunReset();
+        bool timedOut = false;
+        int resetReplies = 0;
+        QObject observer;
+        QObject::connect(&window.wintunResetClient_, &CoreClient::failed, &observer,
+            [&](const QString &command, CoreClient::Failure reason, const QString &) {
+                timedOut = command == "reset_wintun_adapter" && reason == CoreClient::Failure::Timeout;
+            });
+        QObject::connect(&window.wintunResetClient_, &CoreClient::replied, &observer,
+            [&](const QString &command, const QJsonObject &) {
+                if (command == "reset_wintun_adapter") ++resetReplies;
+            });
+        require(window.wintunResetClient_.request("reset_wintun_adapter",
+            {{"wintun_adapter_token", "timeout-token"}}, 500), "start short reset request");
+        const auto silent = receive("reset_wintun_adapter", "timeout-token");
+        require(silent.first->state() == QLocalSocket::ConnectedState && !button->isEnabled(),
+                "accepted reset blocks another operation while awaiting its reply");
+        require(waitFor([&] { return timedOut; }) && !window.wintunResetPending_ && !button->isEnabled()
+            && window.wintunResetStatus_->text() == "Could not confirm the TUN adapter reset.",
+            "unanswered reset reports uncertainty and blocks reuse of the old token");
+        window.pollWintunReset(window.pollClock_.elapsed());
+        const auto [pollPeer, pollId] = receive("get_wintun_adapter_status");
+        respond(pollPeer, pollId, {{"wintun_adapter_state", "idle"}, {"wintun_adapter_token", "fresh-token"}});
+        require(waitFor([&] { return button->isEnabled(); }) && resetReplies == 0
+            && window.wintunAdapterState_ == "idle", "fresh idle status enables reset without acknowledging the old request");
+        auto *statusLine = window.wintunResetStatus_;
+        qInfo() << "After timeout and fresh idle poll:" << statusLine->text()
+                << statusLine->toolTip() << statusLine->accessibleName();
+        QTimer::singleShot(0, &window, [&] { clickReset("Reset TUN adapter?", "Reset"); });
+        button->click();
+        const auto [freshPeer, freshId] = receive("reset_wintun_adapter", "fresh-token");
+        require(freshId != silent.second && !button->isEnabled(), "fresh token starts a distinct pending operation");
+        respond(freshPeer, freshId, {});
+        require(waitFor([&] { return resetReplies == 1; }) && !window.wintunResetPending_,
+                "only the new operation receives a reset reply");
+
         snapshot("active", "original");
         require(button->isEnabled() && window.wintunResetStatus_->text() == "TUN adapter active",
                 "refresh enables reset for an active adapter");
