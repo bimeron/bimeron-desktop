@@ -18,6 +18,7 @@ public:
     Q_ENUM(Failure)
     explicit CoreClient(QObject *parent = nullptr);
     bool busy() const { return socket_ != nullptr; }
+    const QString &lastRequestId() const { return requestId_; }
     static QString systemEndpoint();
     void setEndpoint(const QString &endpoint = {}, qint64 expectedProcess = 0);
     void cancel() { setEndpoint(endpoint_, expectedProcess_); }
