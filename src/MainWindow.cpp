@@ -15,6 +15,14 @@
 #include "HiDpiCheckBox.h"
 #include "HiDpiComboBox.h"
 #include "ProfileEditorDialog.h"
+#include "LocalSocksAuthStart.h"
+#ifdef Q_OS_WIN
+#include "WindowsLocalSocksAuthBackend.h"
+using DesktopSocksAuthBackend = WindowsLocalSocksAuthBackend;
+#elif defined(Q_OS_LINUX)
+#include "LinuxLocalSocksAuthBackend.h"
+using DesktopSocksAuthBackend = LinuxLocalSocksAuthBackend;
+#endif
 #include "ProfileTextEdit.h"
 #include "WireGuardCore.h"
 #include "GeoDataSelection.h"
@@ -839,7 +847,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
         pollTimer->start();
         QTimer::singleShot(0, this, &MainWindow::poll);
     } else if (QCoreApplication::arguments().contains("--dns-preview-profile")) {
-        QTimer::singleShot(0, this, [this] { core_.request("hello"); });
+        QTimer::singleShot(0, this, [this] { requestHello(); });
     }
     connect(development_, &DevelopmentCore::changed, this, &MainWindow::updateDevelopment);
     connect(development_, &DevelopmentCore::forcedExitReady, this, [] { QApplication::quit(); });
@@ -2127,6 +2135,18 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
+#if defined(BIMERON_CORECLIENT_SOCKS_AUTH_START_V1) && BIMERON_CORECLIENT_SOCKS_AUTH_START_V1 == 1
+static constexpr bool secureSocksStart = true;
+#else
+static constexpr bool secureSocksStart = false;
+#endif
+
+static LocalSocksAuthBinding profileAuthBinding(const QString &profileId, LocalSocksAuthBackend &backend) {
+    const auto dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const auto uuid = QUuid::fromRfc4122(QByteArray::fromHex(profileId.toLatin1()).first(16));
+    return {QDir(dir), uuid, backend};
+}
+
 void MainWindow::editProfile(int row) {
     if (row >= profiles_.size()) {
         editSubscription(row - profiles_.size());
@@ -2184,8 +2204,14 @@ void MainWindow::editProfile(int row) {
         return;
     }
     const QString profileDirectory = QFileInfo(profiles_[row].path).absolutePath();
+    LocalSocksAuthBinding *editorBinding = nullptr;
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+    DesktopSocksAuthBackend authBackend;
+    auto binding = profileAuthBinding(profiles_[row].id, authBackend);
+    editorBinding = &binding;
+#endif
     ProfileEditorDialog dialog(QString::fromUtf8(originalData), capabilities_, this, validateDraft, validationExecutable_, profiles_[row].path,
-        false, wireGuard ? std::optional<QString>(ProfileStore::keyFileText(wireGuardData)) : std::nullopt);
+        false, wireGuard ? std::optional<QString>(ProfileStore::keyFileText(wireGuardData)) : std::nullopt, editorBinding, secureSocksStart);
     const QString wireGuardReference = ProfileStore::keyFileReference(QString::fromUtf8(originalData));
     if (wireGuard)
         dialog.setPairValidator([this, row, profileDirectory, wireGuardReference](const QString &text, const QString &key, CoreFailure *failure) {
@@ -2199,6 +2225,7 @@ void MainWindow::editProfile(int row) {
         });
     dialog.setDeveloperMode(developerMode_);
     while (dialog.exec() == QDialog::Accepted) {
+        if (dialog.savedCredentialsOnly()) break;
         QString error;
         const QString draft = dialog.savedConfigText();
         const QByteArray keyData = wireGuard ? dialog.wireGuardText().toUtf8() : QByteArray();
@@ -4298,7 +4325,21 @@ void MainWindow::finishWintunReset(const QString &command, const QJsonObject &re
 }
 #endif
 
+void MainWindow::clearStartTimeout() {
+    if (startTimeoutMessage_.isEmpty()) return;
+    startTimeoutMessage_.clear();
+    updateCoreAvailability();
+    if (tray_) tray_->setToolTip(tr("Bimeron — %1").arg(connectionLabel_->text()));
+}
+
+bool MainWindow::requestHello() {
+    if (core_.busy()) return false;
+    clearStartTimeout();
+    return core_.request("hello");
+}
+
 void MainWindow::invalidateConnection(bool preserveServiceProbe) {
+    clearStartTimeout();
     finishGeoDataReconnect(tr("GeoData reconnection interrupted while checking the Core connection"));
     connectionLabel_->setToolTip({});
     networkHintLabel_->hide();
@@ -4396,10 +4437,11 @@ void MainWindow::connectionFailure(const QString &command, CoreClient::Failure r
     }
     static const int delays[]{1000, 2000, 5000, 10000};
     retryAt_ = pollClock_.elapsed() + delays[qMin(retryCount_++, 3)];
+    if (command == "start" && reason == CoreClient::Failure::Timeout) startTimeoutMessage_ = message;
     const QString text = reason == CoreClient::Failure::AccessDenied ? tr("Access to Core was denied")
         : reason == CoreClient::Failure::Incompatible ? tr("The GUI and core protocol versions are incompatible")
         : reason == CoreClient::Failure::Untrusted ? tr("The service needs to be updated or repaired")
-        : tr("Core unavailable");
+        : !startTimeoutMessage_.isEmpty() ? startTimeoutMessage_ : tr("Core unavailable");
     connectionLabel_->setText(text);
     connectionLabel_->setStyleSheet(themedStyle("color: #c62828; font-weight: 500"));
     if (tray_) { tray_->setIcon(trayIcon(false)); tray_->setToolTip(tr("Bimeron — %1").arg(text)); }
@@ -4712,7 +4754,8 @@ void MainWindow::poll() {
     if (availabilityIpcCheckQueued_) {
         availabilityIpcCheckQueued_ = false;
         statusNeeded_ = true;
-        core_.request(helloReady_ ? "status" : "hello");
+        if (helloReady_) core_.request("status");
+        else requestHello();
         return;
     }
     const qint64 now = pollClock_.elapsed();
@@ -4721,7 +4764,7 @@ void MainWindow::poll() {
 #endif
     if (core_.busy()) return;
     if (!helloReady_) {
-        if (now >= retryAt_) core_.request("hello");
+        if (now >= retryAt_) requestHello();
         return;
     }
     if (stopRequested_ && !nativeSession_) {
@@ -4801,9 +4844,26 @@ void MainWindow::poll() {
             if (!QSettings().value("logs/keepPrevious", true).toBool()) log_->clear();
             // With the kill switch, start returns after protection is installed and a
             // handover waits for the previous cleanup; Core recommends 2 minutes.
+            QJsonObject request{{"config", path}};
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+            if (!xray && info.interfaceMode == "proxy") {
+                DesktopSocksAuthBackend backend;
+                auto binding = profileAuthBinding(ProfileStore::identity(path), backend);
+                if (!prepareLocalSocksStart(binding, secureSocksStart && resume.isEmpty()
+                        && !ProfileEditorDialog::hasManualSocksAuth(profileText), request)) {
+                    operation_.clear();
+                    const auto error = tr("Local SOCKS5 authentication is unavailable. Check the profile credentials before reconnecting.");
+                    appendLog(error);
+                    finishGeoDataReconnect(error);
+                    if (!reconnectResultProfileId_.isEmpty()) reportCoreUpdateResult(error);
+                    reconnectResultProfileId_.clear();
+                    updateConnectionButton();
+                    return;
+                }
+            }
+#endif
             if (resume.isEmpty()) {
-                QJsonObject request{{"config", path}};
-                if (xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
+                if (request.contains("socks_auth") || xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
                     request.insert("instance", instance_);
                 core_.request("start", request, 120000);
             } else {
@@ -5019,7 +5079,7 @@ bool MainWindow::pollDiagnostics(qint64 now) {
     if (!diagnosticDialog_) return false;
     if (diagnosticHelloNeeded_) {
         diagnosticHelloNeeded_ = false;
-        return core_.request("hello");
+        return requestHello();
     }
     if (!diagnostics_.available && (diagnosticCommand_ != "diagnostic_report" || diagnostics_.archivedJob.isEmpty())) return false;
     if (!diagnosticSample_.isEmpty()) {
@@ -7162,7 +7222,7 @@ void MainWindow::beginAvailabilityVerification(bool preserveAutoConnect) {
     retryAt_ = 0;
     availabilityVerificationFailed_ = false;
     availabilityVerificationDeadline_ = pollClock_.elapsed() + 30000;
-    core_.request("hello");
+    requestHello();
     updateCoreAvailability();
 }
 
@@ -7198,8 +7258,10 @@ bool MainWindow::retryCoreAvailability() {
         serviceStatusProcess_ = nullptr;
     }
     refreshServiceStatus();
-    if (availabilityIpcCheckPending_ && !availabilityIpcCheckQueued_)
-        core_.request(helloReady_ ? "status" : "hello");
+    if (availabilityIpcCheckPending_ && !availabilityIpcCheckQueued_) {
+        if (helloReady_) core_.request("status");
+        else requestHello();
+    }
     updateCoreAvailability();
     return true;
 }
@@ -7393,7 +7455,7 @@ void MainWindow::updateCoreAvailability() {
         const bool residual = helloReady_ && cleanupBlocked_ && reconnect_.residualProtection;
         connectionLabel_->setText(residual ? ReconnectPolicy::residualProtectionText()
             : startupPreparationPending_ || availabilityVerificationDeadline_
-            ? tr("Preparing connection…") : tr("Could not prepare connection"));
+            ? tr("Preparing connection…") : !startTimeoutMessage_.isEmpty() ? startTimeoutMessage_ : tr("Could not prepare connection"));
         connectionLabel_->setStyleSheet(themedStyle(startupPreparationPending_ || availabilityVerificationDeadline_
             ? "color: #66768a" : "color: #c62828"));
     }
@@ -8468,7 +8530,7 @@ void MainWindow::updateDevelopment() {
     if (!blocked) {
         cleanupBlocked_ = false;
         retryAt_ = 0;
-        core_.request("hello");
+        requestHello();
         probeValidationCli();
         if (system) refreshServiceStatus();
     }

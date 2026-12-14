@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "CoreProblems.h"
+#include "LocalSocksAuthForm.h"
 
 class QCheckBox;
 class QComboBox;
@@ -48,12 +49,15 @@ public:
     explicit ProfileEditorDialog(const QString &text, const QJsonObject &capabilities, QWidget *parent = nullptr,
                                  std::function<bool(const QString &, CoreFailure *)> validateRaw = {},
                                  const QString &coreExecutable = {}, const QString &profilePath = {}, bool create = false,
-                                 const std::optional<QString> &wireGuardText = std::nullopt);
+                                 const std::optional<QString> &wireGuardText = std::nullopt,
+                                 LocalSocksAuthBinding *authBinding = nullptr, bool secureStart = false);
+    static bool hasManualSocksAuth(const QString &text);
     ~ProfileEditorDialog() override;
     QString configText() const;
     // WireGuard/AmneziaWG pairs: the Bimeron profile plus the WG/AWG document
     // referenced by [AccessKey] File. wireGuardText returns the original text
     // when nothing changed; Core edits the document field by field.
+    bool savedCredentialsOnly() const { return credentialsOnly_; }
     bool isWireGuard() const;
     QString wireGuardText() const;
     // Validates the Bimeron draft together with the WG/AWG draft.
@@ -176,6 +180,7 @@ private:
     QComboBox *defaultRoute_ = nullptr;
     QTableWidget *rules_ = nullptr;
     QPlainTextEdit *raw_ = nullptr;
+    bool credentialsOnly_ = false;
     bool creating_ = false;
     bool freshDraft_ = false;
     bool rawDirty_ = false;

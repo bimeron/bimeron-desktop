@@ -1,5 +1,7 @@
 #pragma once
 
+#define BIMERON_CORECLIENT_SOCKS_AUTH_START_V1 1
+
 #include "ControlServerIdentity.h"
 
 #include <QJsonObject>

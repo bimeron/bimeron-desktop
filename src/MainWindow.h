@@ -176,6 +176,8 @@ private:
     bool cleanDisconnected() const;
     bool profileHeldBySession(const QString &profileId) const;
     bool canActivateProfile(int row) const;
+    bool requestHello();
+    void clearStartTimeout();
     void invalidateConnection(bool preserveServiceProbe = false);
     quint64 serviceProbeGeneration_ = 0;
     void resetMeasurements();
@@ -433,6 +435,7 @@ private:
     QString reconnectResultProfileId_;
     QString expectedCoreVersionAfterUpdate_;
     QString lastCoreError_;
+    QString startTimeoutMessage_;
     QString runningCoreVersion_;
     QString pendingStartPath_;
     QString geoDataReconnectProfileId_;
