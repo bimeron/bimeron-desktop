@@ -346,6 +346,7 @@ private:
     QJsonObject endpointPingBinding_;
     QString endpointPingResult_;
     QLabel *reconnectDetailLabel_ = nullptr;
+    QLabel *internetWarningLabel_ = nullptr;
     QLabel *networkHintLabel_ = nullptr;
     QPushButton *retryNowButton_ = nullptr;
     QTimer *reconnectCountdown_ = nullptr;

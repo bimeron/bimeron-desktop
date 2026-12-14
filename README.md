@@ -125,3 +125,7 @@ Packages also contain third-party components under their own licenses:
 
 The packages install the license files of Core, Wintun, Monocypher, miniz and the databases.
 See [third_party](third_party/README.md) for the sources of the vendored components.
+
+### External connectivity checks
+
+On Windows and Linux, packet VPN profiles support automatic checks, disabled checks, or a prioritized list of up to eight HTTPS URLs. Advanced profile settings require a Core build with external probe support.

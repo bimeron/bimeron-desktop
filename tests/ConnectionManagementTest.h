@@ -604,6 +604,81 @@ struct ConnectionManagementTest {
                     == "83dca40e2837bf5494ec438feb66ceb1502dd8c96212d535832fa0e5a363f116", "DNS catalogue revision");
     }
 
+    static void internetReachability() {
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json"), "Russian application catalogue");
+        for (bool russian : {false, true}) {
+            if (russian) QApplication::installTranslator(&translator);
+            MainWindow window;
+            for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+            window.resize(720, 600);
+            window.show();
+            window.autoConnectAttempted_ = true;
+            auto *warning = window.internetWarningLabel_;
+            auto *portal = window.networkHintLabel_;
+            require(warning->isHidden(), "no warning before first status");
+            QJsonObject status{{"State", "connected"}, {"NetworkHint", "captive_portal"},
+                {"Session", QJsonObject{{"mode", "vpn"}, {"active", true}}}};
+            window.handleStatus(status);
+            const auto title = window.connectionLabel_->text();
+            const auto button = window.connectButton_->text();
+            for (const auto &value : QStringList{"confirmed", "disabled", "unknown", "unconfirmed"}) {
+                status.insert("InternetReachability", value);
+                window.handleStatus(status);
+                require(warning->isHidden() == (value != "unconfirmed"), "warning follows Core status");
+            }
+            window.centralWidget()->layout()->activate();
+            QApplication::processEvents();
+            require(warning->isVisible() && portal->isVisible() && window.width() == 720
+                    && !warning->geometry().intersects(portal->geometry())
+                    && warning->height() >= warning->heightForWidth(warning->width())
+                    && portal->height() >= portal->heightForWidth(portal->width()), "both messages fit narrow window");
+            require(warning->text() == (russian ? QString::fromUtf8(u8"Доступ в интернет не подтверждён")
+                                                : QStringLiteral("Internet access is unconfirmed")),
+                    "localized reachability message");
+            require(window.connectionLabel_->text() == title && window.connectButton_->text() == button,
+                    "warning preserves connection controls");
+            status.remove("InternetReachability");
+            window.handleStatus(status);
+            require(warning->isHidden() && portal->isVisible(), "old Core clears only reachability warning");
+            status.insert("InternetReachability", "unconfirmed");
+            for (const auto &state : QStringList{"disconnected", "connecting", "reconnecting", "failed", "stopping"}) {
+                status.insert("State", state);
+                window.handleStatus(status);
+                require(warning->isHidden(), "only connected VPN can warn");
+            }
+            status.insert("State", "connected");
+            status.insert("Session", QJsonObject{{"mode", "proxy"}, {"active", true}});
+            window.handleStatus(status);
+            require(warning->isHidden(), "proxy does not show VPN warning");
+            status.insert("Session", QJsonObject{{"mode", "vpn"}, {"active", true}});
+            window.handleStatus(status);
+            status.insert("InternetReachability", "confirmed");
+            window.handleStatus(status);
+            require(warning->isHidden() && portal->isVisible(), "confirmation preserves portal guidance");
+            status.insert("InternetReachability", "unconfirmed");
+            window.handleStatus(status);
+            QLocalServer server;
+            require(server.listen("bimeron-reachability-" + QUuid::createUuid().toString()), "local fixture");
+            window.core_.setEndpoint(server.serverName());
+            require(window.core_.request("status"), "old status requested");
+            require(waitFor([&] { return server.hasPendingConnections(); }), "fixture accepts request");
+            auto *peer = server.nextPendingConnection();
+            require(waitFor([&] { return peer->canReadLine(); }), "fixture reads request");
+            const auto id = QJsonDocument::fromJson(peer->readLine()).object().value("id");
+            const QJsonObject stale{{"version", 1}, {"instance", "old"}, {"id", id}, {"status", status}};
+            peer->write(QJsonDocument(stale).toJson(QJsonDocument::Compact) + '\n');
+            peer->flush();
+            int replies = 0;
+            QObject::connect(&window.core_, &CoreClient::replied, &window, [&] { ++replies; });
+            window.invalidateConnection();
+            require(warning->isHidden(), "connection reset clears warning immediately");
+            QApplication::processEvents();
+            require(!replies && warning->isHidden(), "pending reply from old request discarded");
+            if (russian) QApplication::removeTranslator(&translator);
+        }
+    }
+
     static void captivePortalHint() {
         const QVariant previousNotifications = QSettings().value("app/notifications");
         QSettings().setValue("app/notifications", false);

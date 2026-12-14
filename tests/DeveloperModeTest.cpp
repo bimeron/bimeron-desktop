@@ -647,6 +647,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--internet-reachability-test")) {
+        require(app.arguments().contains("--visual-check"), "reachability fixture requires visual-check mode");
+        ConnectionManagementTest::internetReachability();
+        return 0;
+    }
     if (app.arguments().contains("--wireguard-runtime-test")) {
         require(app.arguments().contains("--visual-check"), "WireGuard runtime tests require isolated visual-check mode");
         ConnectionManagementTest::wireGuardReservedRuntime();

@@ -1,4 +1,5 @@
 #include "GeoIPLabels.h"
+#include "ExternalProbe.h"
 #include "ProfileEditorDialog.h"
 #include "FormRowVisibility.h"
 #include "GeoSitePicker.h"
@@ -2526,6 +2527,41 @@ static void xraySubscriptionImport() {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && qEnvironmentVariableIsSet("BIMERON_TEST_PROBE_CLI")) {
+        const QByteArray command(argv[1]);
+        if (command == "capabilities") {
+            std::puts(qgetenv("BIMERON_TEST_PROBE_CLI").constData());
+            return 0;
+        }
+        if (command == "document") {
+            QFile input;
+            input.open(stdin, QIODevice::ReadOnly);
+            const auto request = QJsonDocument::fromJson(input.readAll()).object();
+            QString profile = request.value("profile").toString();
+            for (const auto &item : request.value("operations").toArray()) {
+                const auto op = item.toObject();
+                if (op.value("op") != "set_external_probe") return 1;
+                profile.remove(QRegularExpression("(?m)^ExternalProbe = [^\\r\\n]*\\r?\\n"));
+                if (op.contains("value")) {
+                    const auto value = op.value("value").toString();
+                    if (value.contains("http://")) {
+                        const QJsonObject problem{{"code", "external_probe_invalid"}, {"message", "invalid external probe address 2"}};
+                        const QJsonObject reply{{"version", 1}, {"error", "request failed"}, {"problems", QJsonArray{problem}}};
+                        std::puts(QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+                        return 0;
+                    }
+                    const QString eol = profile.contains("\r\n") ? "\r\n" : "\n";
+                    profile.replace("[Interface]" + eol, "[Interface]" + eol + "ExternalProbe = " + value + eol);
+                }
+            }
+            QJsonObject fields;
+            if (ExternalProbe::present(profile)) fields.insert("Interface.ExternalProbe", routingInterfaceValue(profile,"ExternalProbe"));
+            std::puts(QJsonDocument(QJsonObject{{"version",1},{"profile",profile},{"rules",QJsonArray{}},{"fields",fields}})
+                .toJson(QJsonDocument::Compact).constData());
+            return 0;
+        }
+        return 1;
+    }
     require(routingGroupContains({"us", "google"}, " US "));
     require(routingGroupRows({"google", "GOOGLE", "us"}, {" Google ", "US"})
         == QStringList({"google", "us"}));
@@ -2536,6 +2572,106 @@ int main(int argc, char **argv) {
 
     if (!QtPlatformPreflight::requestedPlatformAvailable()) return 1;
     QApplication app(argc, argv);
+    if (app.arguments().size() == 4 && app.arguments().at(1) == "--external-probe-document-test") {
+        const QString cli = app.arguments().at(2);
+        QFile hello(app.arguments().at(3));
+        require(hello.open(QIODevice::ReadOnly));
+        const auto caps = QJsonDocument::fromJson(hello.readAll()).object().value("capabilities").toObject();
+        require(caps.value("vpn").toBool());
+        QString profile = "[Profile]\r\nVersion = 1\r\n# note\r\nName = Test\r\n"
+                          "[AccessKey]\r\nSOCKS5 = socks5://192.0.2.1:1080\r\n[Interface]\r\nMode = vpn\r\n";
+        const QString original = profile;
+        if (qEnvironmentVariableIsSet("N07_EXPECT_OLD")) {
+            require(!ExternalProbe::supported(caps, cli));
+            require(!ExternalProbe::requiresUpgrade(profile, caps, cli));
+            profile += "ExternalProbe = off\r\n";
+            require(ExternalProbe::requiresUpgrade(profile, caps, cli));
+            ProfileEditorDialog editor(profile, caps, nullptr, {}, cli);
+            require(editor.savedConfigText() == profile);
+            qInfo("N07 old Core: auto allowed, explicit off guarded, source preserved");
+            return 0;
+        }
+        const QStringList addresses{"https://a.example/p", "https://b.example/p"};
+        for (const auto &value : QStringList{addresses.join(' '), "off", ""}) {
+            ProfileEditorDialog editor(profile, caps, nullptr, {}, cli);
+            auto *allowed = editor.findChild<QCheckBox *>("externalProbeAllowed");
+            auto *urls = editor.findChild<QPlainTextEdit *>("externalProbeUrls");
+            require(allowed && urls && !allowed->isHidden());
+            allowed->setChecked(value != "off");
+            if (allowed->isChecked()) urls->setPlainText(value.split(' ').join('\n'));
+            profile = editor.savedConfigText();
+            require(routingInterfaceValue(profile, "ExternalProbe") == value);
+            ProfileEditorDialog reopened(profile, caps, nullptr, {}, cli);
+            require(reopened.findChild<QCheckBox *>("externalProbeAllowed")->isChecked() == (value != "off"));
+            require(reopened.findChild<QPlainTextEdit *>("externalProbeUrls")->toPlainText()
+                    == (value == "off" ? QString() : value.split(' ').join('\n')));
+            require(reopened.savedConfigText() == profile);
+        }
+        require(profile == original);
+        qInfo("N07 new Core: custom, off and auto saved and reopened");
+        return 0;
+    }
+    if (app.arguments().contains("--external-probe-test")) {
+        qputenv("BIMERON_TEST_PROBE_CLI", R"({"external_probe_contract":1})");
+        const QString cli = app.applicationFilePath();
+        const QJsonObject caps{{"vpn",true},{"external_probe_contract",1}};
+        require(ExternalProbe::supported(caps, cli));
+        require(!ExternalProbe::supported({}, cli));
+        const QString profile = "[Profile]\r\nVersion = 1\r\n# note\r\nName = Test\r\n[AccessKey]\r\nSOCKS5 = socks5://192.0.2.1:1080\r\n[Interface]\r\nMode = vpn\r\n";
+        ProfileEditorDialog editor(profile, caps, nullptr, [](const QString &, CoreFailure *) { return true; }, cli);
+        auto *allowed = editor.findChild<QCheckBox *>("externalProbeAllowed");
+        auto *urls = editor.findChild<QPlainTextEdit *>("externalProbeUrls");
+        require(allowed && urls && allowed->isChecked());
+        require(editor.savedConfigText() == profile);
+        urls->setPlainText("https://a.example/p\nhttps://b.example/p");
+        require(routingInterfaceValue(editor.configText(),"ExternalProbe") == "https://a.example/p https://b.example/p");
+        allowed->setChecked(false);
+        require(!urls->isEnabled() && routingInterfaceValue(editor.configText(),"ExternalProbe") == "off");
+        QString offExpected = profile;
+        offExpected.replace("[Interface]\r\n", "[Interface]\r\nExternalProbe = off\r\n");
+        require(editor.savedConfigText() == offExpected);
+        ProfileEditorDialog reopened(editor.configText(), caps, nullptr, {}, cli);
+        require(!reopened.findChild<QCheckBox *>("externalProbeAllowed")->isChecked());
+        require(reopened.findChild<QPlainTextEdit *>("externalProbeUrls")->toPlainText().isEmpty());
+        allowed->setChecked(true);
+        require(urls->isEnabled() && urls->toPlainText().contains("b.example"));
+        urls->clear();
+        require(editor.configText() == profile);
+        auto *tabs = editor.findChild<QTabWidget *>();
+        auto *raw = editor.findChild<QPlainTextEdit *>("rawConfig");
+        tabs->setCurrentIndex(tabs->count() - 1);
+        raw->setPlainText(raw->toPlainText().replace("Mode = vpn", "Mode = vpn\nExternalProbe = off"));
+        tabs->setCurrentIndex(0);
+        require(!allowed->isChecked() && !urls->isEnabled());
+        allowed->setChecked(true);
+        require(!ExternalProbe::present(editor.configText()));
+        urls->setPlainText("https://a.example\n\nhttp://b.example");
+        bool reportedLine = false;
+        QTimer::singleShot(0, [&reportedLine] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                reportedLine = box->text().contains("line 3");
+                box->accept();
+            }
+        });
+        tabs->setCurrentIndex(tabs->count() - 1);
+        require(reportedLine && tabs->currentIndex() == 0 && urls->toPlainText().endsWith("http://b.example"));
+        qputenv("BIMERON_TEST_PROBE_CLI", R"({"external_probe_contract":"1"})");
+        require(!ExternalProbe::supported(caps, cli));
+        qputenv("BIMERON_TEST_PROBE_CLI", "{}");
+        require(!ExternalProbe::supported(caps, cli));
+        const QString off = profile + "ExternalProbe = off\r\n";
+        require(ExternalProbe::requiresUpgrade(off, caps, cli));
+        require(!ExternalProbe::requiresUpgrade(profile, {}, cli));
+        ProfileEditorDialog legacy(off, caps, nullptr, {}, cli);
+        require(legacy.savedConfigText() == off);
+        require(legacy.findChild<QCheckBox *>("externalProbeAllowed")->isHidden());
+        qputenv("BIMERON_TEST_PROBE_CLI", R"({"external_probe_contract":1})");
+        require(ExternalProbe::requiresUpgrade(off, {}, cli));
+        require(!ExternalProbe::requiresUpgrade(off, caps, cli));
+        ProfileEditorDialog fresh({}, caps, nullptr, {}, cli, {}, true);
+        require(!ExternalProbe::present(fresh.configText()));
+        return 0;
+    }
     {
         DnsAddressEdit ordinary(true), bootstrap(false);
         const auto paste = [](QLineEdit &edit) {
