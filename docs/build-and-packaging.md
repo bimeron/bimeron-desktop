@@ -1988,3 +1988,25 @@ A mismatch fails packaging. SOURCE must separately authenticate the signed
 parent and exact MSI, verify machine registration and the actual installed
 closure, restrict dynamic loading to approved roots and retain it through launch.
 Windows diagnostics use the Windows SDK DNS and WMI libraries. The Desktop and its integration test embed the same versioned DNS catalogue as a Qt resource. The catalogue is part of the executable on all targets.
+
+## Verify finished release packages offline
+
+From the matching release checkout, place the four final packages and their
+trusted `SHA256SUMS` in one directory. Run on Windows with PowerShell 7, Python 3 and Windows `tar.exe`.
+
+```powershell
+pwsh -NoProfile -File ./scripts/verify-release-packages.ps1 ./dist
+```
+
+A successful run prints the container, Core and repair SHA-256 values for each
+target. A missing, duplicated or mismatched input stops the command with a
+nonzero exit. The verifier reads the MSI database and its embedded cabinet and
+streams the DEB data archive. It checks both executables against the target pin
+in `cmake/core-release.cmake`. This is a static pre-publication check.
+
+With Python 3 on the Windows host, run the positive control and seven rejection
+cases on temporary copies of the packages and manifest:
+
+```powershell
+python ./tests/test-release-packages.py ./dist
+```
