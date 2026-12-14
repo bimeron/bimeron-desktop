@@ -178,7 +178,11 @@ inline QJsonArray readFile(const QString &path, QByteArray *payload = nullptr, b
 
 inline bool validUrl(const QUrl &url) {
     return url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
-        && url.userInfo().isEmpty() && !url.hasFragment();
+        && !url.authority(QUrl::FullyEncoded).contains('@') && !url.hasFragment();
+}
+
+inline bool sameHttpsOrigin(const QUrl &left, const QUrl &right) {
+    return left.host() == right.host() && left.port(443) == right.port(443);
 }
 
 inline QString entryName(const QJsonValue &entry, int row) {

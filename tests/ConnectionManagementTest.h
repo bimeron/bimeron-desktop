@@ -1674,6 +1674,204 @@ struct ConnectionManagementTest {
         QCoreApplication::removeTranslator(&translator);
     }
 
+    static void xrayHttpsRedirects() {
+        require(XraySubscription::sameHttpsOrigin(QUrl("https://EXAMPLE.invalid/a"),
+            QUrl("https://example.invalid:443/b")), "default port and host case normalize");
+        const QDir fixture(qEnvironmentVariable("BIMERON_REDIRECT_FIXTURE"));
+        const auto origins = qEnvironmentVariable("BIMERON_REDIRECT_ORIGINS").split(' ');
+        require(origins.size() == 3, "start through xray_redirect_fixture.py");
+        const auto read = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const auto hits = [&] { return read(fixture.filePath("hits")); };
+        const auto count = [&](int origin) {
+            return hits().count(QByteArray::number(QUrl(origins[origin]).port()) + " /");
+        };
+        const QJsonObject first{{"remarks", "First"}, {"outbounds", QJsonArray{fixtureVlessOutbound()}}};
+        auto second = first;
+        auto changedOutbound = QJsonDocument(fixtureVlessOutbound()).toJson();
+        changedOutbound.replace("192.0.2.1", "192.0.2.27");
+        second["outbounds"] = QJsonArray{QJsonDocument::fromJson(changedOutbound).object()};
+        auto body = [&](const QJsonObject &object) {
+            require(ProfileStore::writeConfig(fixture.filePath("body"), QJsonDocument(object).toJson()), "write test body");
+        };
+        QTemporaryDir root;
+        MainWindow window;
+        window.store_ = ProfileStore(root.filePath("profiles"));
+        window.subscriptions_.clear();
+        window.show();
+        const auto source = origins[0] + "/relative?secret=MARKER";
+        body(first);
+        QString error;
+        require(window.importSubscription(source, true, "Redirects", {}, &error), "import via relative redirect");
+        body(second);
+        bool done = false, cancelled = false;
+        auto start = [&](QString url, QWidget *owner) {
+            done = cancelled = false;
+            error.clear();
+            require(window.startSubscriptionUpdate(0, url, owner,
+                [&](const QString &failure, bool, bool, bool stopped) { done = true; error = failure; cancelled = stopped; })
+                == MainWindow::SubscriptionUpdateStart::Started, "start redirect update");
+        };
+        auto finish = [&] { require(waitFor([&] { return done; }, 24000), "download completed"); };
+        const auto original = window.subscriptions_[0];
+        window.xrayStartIdentity_ = {"active-record", "test-instance", original.runtimeId, original.payload, first, 0};
+        start(source, nullptr);
+        finish();
+        require(error.isEmpty() && !cancelled && window.store_.loadSubscriptions()[0].entries.first() == second
+            && window.subscriptions_[0].location == source, "automatic upstream replacement preserves source");
+        require(window.xrayStartIdentity_.payload == original.payload && window.xrayStartIdentity_.entry == first,
+            "background replacement preserves active record");
+        body(first);
+        start(source, &window);
+        finish();
+        require(!cancelled && error.isEmpty() && window.store_.loadSubscriptions()[0].entries.first() == first
+            && window.xrayStartIdentity_.payload == original.payload, "manual same-origin update needs no trust prompt");
+        auto sources = window.subscriptions_;
+        const auto cross = origins[0] + "/cross?secret=MARKER";
+        sources[0].location = cross;
+        sources[0].refresh.setInterval(1, QDateTime::currentDateTimeUtc());
+        sources[0].refresh.nextDue = QDateTime::currentDateTimeUtc().addSecs(-5);
+        require(window.saveSubscriptions(sources), "schedule cross-origin source");
+        const auto index = root.filePath("subscriptions.json");
+        const auto before = read(index);
+        require(!before.isEmpty(), "read protected index");
+        require(waitFor([&] { return window.pendingSubscriptionConsent_.contains(sources[0].runtimeId); }),
+            "background waits for manual consent");
+        const auto originalCount = count(0);
+        window.runScheduledSubscriptionRefresh();
+        require(!window.subscriptionUpdate_ && count(0) == originalCount && count(1) == 0
+            && read(index) == before, "background leaves recipient, snapshot and schedule untouched");
+        auto answer = [&](int from, int to, QMessageBox::StandardButton choice) {
+            QMessageBox *box = nullptr;
+            require(waitFor([&] {
+                box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                return box && box->isVisible() && (box->text().contains(origins[to]) || box->text().contains(
+                        QString(origins[to]).replace("localhost", "127.0.0.1")));
+            }), "expected origin prompt");
+            require(box->text().contains(origins[from]) && !box->text().contains("MARKER")
+                && !box->text().contains("/body") && !box->text().contains("/next"), "origin-only prompt");
+            box->button(choice)->click();
+        };
+        start(cross, &window);
+        answer(0, 1, QMessageBox::No);
+        finish();
+        require(cancelled && count(1) == 0 && read(index) == before, "decline before request or write");
+        for (bool closeWindow : {false, true}) {
+            start(cross, &window);
+            QMessageBox *box = nullptr;
+            require(waitFor([&] {
+                box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                return box && box->isVisible();
+            }), "wait for cancellable prompt");
+            if (closeWindow) box->close();
+            else {
+                QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(box, &escape);
+            }
+            finish();
+            require(cancelled && count(1) == 0 && before == read(index), "window close and Escape retain state");
+        }
+        start(cross, &window);
+        answer(0, 1, QMessageBox::Yes);
+        answer(1, 2, QMessageBox::No);
+        finish();
+        require(cancelled && count(1) == 1 && count(2) == 0 && read(index) == before, "each hop needs consent");
+        body(first);
+        start(cross, &window);
+        answer(0, 1, QMessageBox::Yes);
+        answer(1, 2, QMessageBox::Yes);
+        finish();
+        const auto saved = window.store_.loadSubscriptions().first();
+        require(!cancelled && error.isEmpty() && saved.entries.first() == first && saved.location == cross
+            && saved.refresh.nextDue > QDateTime::currentDateTimeUtc() && count(2) == 1, "commit validated snapshot");
+        const auto after = read(index);
+        for (const auto path : {"/loop", "/downgrade", "/userinfo", "/fragment"}) {
+            const int initial = count(0);
+            start(origins[0] + path, &window);
+            finish();
+            require(!error.isEmpty() && !error.contains("MARKER") && read(index) == after &&
+                count(0) - initial == (QString(path) == "/loop" ? 6 : 1), "reject unsafe or excessive redirects");
+        }
+        start(origins[0] + "/badcert", &window);
+        answer(0, 1, QMessageBox::Yes);
+        finish();
+        require(!error.isEmpty() && count(1) == 2 && read(index) == after,
+            "TLS hostname failure prevents an HTTP request");
+        body(QJsonObject{});
+        start(cross, &window);
+        answer(0, 1, QMessageBox::Yes);
+        answer(1, 2, QMessageBox::Yes);
+        finish();
+        require(!error.isEmpty() && read(index) == after, "invalid body after approval leaves index intact");
+        QLockFile lock(root.filePath("subscriptions.json.lock"));
+        require(lock.tryLock(0), "lock index for write failure");
+        body(second);
+        start(cross, &window);
+        answer(0, 1, QMessageBox::Yes);
+        answer(1, 2, QMessageBox::Yes);
+        finish();
+        lock.unlock();
+        require(!error.isEmpty() && read(index) == after && window.subscriptions_[0].entries.first() == first,
+            "failed atomic write retains snapshot");
+        body(second);
+        start(cross, &window);
+        require(waitFor([&] { return qobject_cast<QMessageBox *>(QApplication::activeModalWidget()); }),
+            "wait for consent before changing the source");
+        const int beforeStale = count(1);
+        sources = window.subscriptions_;
+        sources[0].location = source;
+        require(window.saveSubscriptions(sources), "save competing source edit");
+        const auto winning = read(index);
+        answer(0, 1, QMessageBox::Yes);
+        finish();
+        require(cancelled && count(1) == beforeStale && winning == read(index), "stale approval makes no request");
+        start(origins[0] + "/slow1", &window);
+        finish();
+        require(error.contains("timed out") && winning == read(index), "deadline covers both slow hops");
+        require(ProfileStore::writeConfig(fixture.filePath("body"), QByteArray(XraySubscription::MaxBytes + 1, 'x')),
+            "prepare oversized fixture");
+        start(source, &window);
+        finish();
+        require(error.contains("4 MiB") && winning == read(index), "redirect preserves size limit");
+        body(second);
+        sources = window.subscriptions_;
+        sources[0].location = cross;
+        sources[0].refresh.nextDue = QDateTime::currentDateTimeUtc().addSecs(-10);
+        auto other = sources[0];
+        other.runtimeId = QUuid::createUuid();
+        other.name = "Other";
+        other.location = source;
+        other.refresh.nextDue = QDateTime::currentDateTimeUtc().addSecs(-5);
+        sources.append(other);
+        require(window.saveSubscriptions(sources), "schedule two independent sources");
+        window.rebuildSubscriptionRows();
+        require(waitFor([&] { return window.subscriptions_[1].entries.first() == second; }, 26000),
+            "second subscription refreshes while first waits");
+        require(window.subscriptions_[0].refresh == sources[0].refresh &&
+            window.subscriptions_[0].entries == sources[0].entries, "waiting subscription remains unchanged");
+        auto group = window.subscriptions_[0];
+        group.location = source;
+        group.refresh = {};
+        group.single = false;
+        group.entries = QJsonArray{first, second};
+        group.selected = 0;
+        group.payload = QJsonDocument(group.entries).toJson();
+        group.diagnostics = {QString{}, QString{}};
+        for (const auto &entries : {QJsonArray{second, first}, QJsonArray{second}, QJsonArray{first, first}}) {
+            require(window.saveSubscriptions({group}), "seed selected array");
+            window.rebuildSubscriptionRows();
+            require(ProfileStore::writeConfig(fixture.filePath("body"), QJsonDocument(entries).toJson()), "serve array");
+            start(source, nullptr);
+            finish();
+            const auto updated = window.store_.loadSubscriptions().first();
+            require(error.isEmpty() && updated.entries == entries && updated.selected ==
+                (entries.size() == 2 && entries.first() == second ? 1 : -1), "array requires a unique usable match");
+        }
+        require(!hits().contains("True"), "all requests omit Referer");
+    }
+
     static void xrayManagedHttps() {
         const QString url = qEnvironmentVariable("BIMERON_XRAY_HTTPS_FIXTURE_URL");
         if (url.isEmpty()) return;
@@ -5528,6 +5726,106 @@ struct ConnectionManagementTest {
             window.development_->restoreService_ = false;
         }
     }
+    static void ssconfConsent() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("profile.conf");
+        const QByteArray bytes = "[Profile]\nVersion=1\nName=Demo\n[AccessKey]\nSSConf=ssconf://example.invalid\n[Interface]\nMode=proxy\n";
+        require(ProfileStore::writeConfig(path, bytes), "SSConf fixture profile");
+        QLocalServer server;
+        require(server.listen("ssconf-" + QUuid::createUuid().toString()), "SSConf local endpoint");
+        MainWindow window;
+        window.core_.cancel();
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        window.core_.setEndpoint(server.serverName());
+        window.validationExecutable_ = QCoreApplication::applicationFilePath();
+        window.startupPreparationPending_ = false;
+        window.autoConnectAttempted_ = true;
+        window.store_ = ProfileStore(dir.path());
+        window.profiles_ = {{"demo", "Demo", path}, {"other", "Other", dir.filePath("other.conf")}};
+        window.profileList_->clear();
+        window.profileList_->addItems({"Demo", "Other"});
+        window.profileList_->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+        QList<QJsonObject> starts;
+        QString owner;
+        bool supported = true;
+        QJsonObject failed{{"State", "failed"}, {"LastError", "ssconf_redirect_consent_required"},
+            {"SSConfConsent", QJsonObject{{"id", "first"}, {"from", "https://a.invalid"}, {"to", "https://b.invalid"}}}};
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&, socket] {
+                if (!socket->canReadLine()) return;
+                const auto req = QJsonDocument::fromJson(socket->readLine()).object();
+                const auto cmd = req.value("command").toString();
+                QJsonObject reply{{"version", 1}, {"id", req.value("id")}, {"instance", "fixture"},
+                    {"status", QJsonObject{{"State", "disconnected"}}}};
+                if (cmd == "hello") {
+                    QJsonObject caps{{"proxy", true}, {"ipv6", true}};
+                    if (supported) caps.insert("ssconfRedirectConsent", 1);
+                    reply.insert("capabilities", caps);
+                } else if (cmd == "start") {
+                    starts.append(req);
+                    owner = req.value("ssconf_operation").toString();
+                } else if (cmd == "status") {
+                    require(!req.contains("instance"), "status has no instance field");
+                    if (!owner.isEmpty()) {
+                        require(req.value("ssconf_operation") == owner, "owner status carries operation");
+                        reply.insert("status", failed);
+                    }
+                }
+                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+                socket->flush();
+            });
+        });
+        for (const QString action : {"accept", "decline", "close", "switch", "background", "legacy"}) {
+            owner.clear();
+            starts.clear();
+            supported = action != "legacy";
+            window.invalidateConnection();
+            window.autoConnectAttempted_ = true;
+            window.profileList_->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+            require(window.core_.request("hello") && waitFor([&] { return window.helloReady_ && !window.statusNeeded_ && !window.core_.busy(); }),
+                    "SSConf hello synchronized");
+            if (action == "background") require(window.startProfile(0), "background validation");
+            else window.toggleConnection();
+            require(waitFor([&] { return starts.size() == 1 && !window.statusNeeded_ && !window.core_.busy() && window.operation_.isEmpty(); }),
+                    "initial start and status");
+            const auto first = starts.first();
+            require(first.value("config") == path && !first.contains("ssconf_consent_id"), "initial config");
+            if (!supported || action == "background") {
+                require(!first.contains("ssconf_operation") && !first.contains("instance") && !window.ssconfDialog_, "ordinary start");
+                continue;
+            }
+            require(QRegularExpression("^[0-9a-f]{64}$").match(owner).hasMatch() && first.value("instance") == "fixture", "manual operation");
+            auto *box = window.ssconfDialog_.data();
+            require(box && box->text().contains("https://b.invalid"), "origin confirmation");
+            window.requestStatus();
+            require(waitFor([&] { return !window.core_.busy(); }) && window.ssconfDialog_ == box, "duplicate status reuses prompt");
+            if (action == "accept") {
+                box->button(QMessageBox::Yes)->click();
+                require(waitFor([&] { return starts.size() == 2 && !window.core_.busy() && !window.statusNeeded_ && window.operation_.isEmpty(); }), "retry");
+                const auto retry = starts.last();
+                require(retry.value("config") == path && retry.value("ssconf_operation") == first.value("ssconf_operation")
+                    && retry.value("ssconf_consent_id") == "first" && retry.value("instance") == "fixture" && !window.ssconfDialog_, "guarded single retry");
+                failed.insert("SSConfConsent", QJsonObject{{"id", "second"}, {"from", "https://b.invalid"}, {"to", "https://c.invalid"}});
+                window.requestStatus();
+                require(waitFor([&] { return window.ssconfDialog_ && !window.core_.busy(); })
+                    && window.ssconfDialog_->text().contains("https://c.invalid"), "next transition prompts separately");
+                window.ssconfDialog_->reject();
+                failed.insert("SSConfConsent", QJsonObject{{"id", "first"}, {"from", "https://a.invalid"}, {"to", "https://b.invalid"}});
+            } else {
+                if (action == "switch") window.profileList_->setCurrentRow(1);
+                else if (action == "close") box->close();
+                else box->button(QMessageBox::No)->click();
+                require(window.ssconfOperation_.isEmpty() && !window.ssconfDialog_ && !window.validationProcess_
+                    && starts.size() == 1, "dismissed attempt cannot restart");
+            }
+        }
+        QFile profile(path);
+        require(profile.open(QIODevice::ReadOnly) && profile.readAll() == bytes && window.profileList_->currentRow() == 0,
+                "profile and selected row survive the consent flow");
+    }
+
     static void wireGuardReservedRuntime() {
         QTemporaryDir directory;
         require(directory.isValid(), "Reserved test directory");
