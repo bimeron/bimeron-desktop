@@ -665,6 +665,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::xrayManagedHttps();
         return 0;
     }
+    if (app.arguments().contains("--shared-only")) {
+        require(app.arguments().contains("--visual-check"), "shared GeoData tests require isolated visual-check mode");
+        ConnectionManagementTest::sharedGeoDataPreparation();
+        return 0;
+    }
     if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
         require(app.arguments().contains("--visual-check"), "packaged import requires isolated visual-check mode");
         ConnectionManagementTest::xrayPackagedImport(packagedImport);
