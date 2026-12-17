@@ -75,6 +75,14 @@ inline QString text(const char *source) {
     return QCoreApplication::translate("ReconnectPolicy", source);
 }
 
+inline QString startFailureReason(const QJsonObject &reply) {
+    if (reply.value("error") != QJsonValue("session_start_failed")) return {};
+    const QString reason = reply.value("start_failure_reason").toString();
+    if (reason == "kill_switch_inspect_failed" || reason == "kill_switch_arm_failed_run_recover"
+        || reason == "kill_switch_pending_run_recover" || reason == "cleanup_failed_run_recover") return reason;
+    return {};
+}
+
 // A positive integer no larger than INT_MAX; 0 for anything else.
 inline int positiveInteger(const QJsonValue &value) {
     if (!value.isDouble()) return 0;
