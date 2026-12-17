@@ -634,6 +634,11 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    if (app.arguments().contains("--ssh-operation-check")) {
+        require(app.arguments().contains("--visual-check"), "SSH fixture requires isolated visual-check mode");
+        ConnectionManagementTest::sshAuthentication();
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--dns-recovery-hint-test")) {
         require(app.arguments().contains("--visual-check"), "DNS recovery hint requires isolated settings");
@@ -668,6 +673,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::connectedProfileSelection();
         ConnectionManagementTest::xraySubscriptionEdit();
         ConnectionManagementTest::xrayManagedHttps();
+        return 0;
+    }
+    if (app.arguments().contains("--shared-only")) {
+        require(app.arguments().contains("--visual-check"), "shared GeoData tests require isolated visual-check mode");
+        ConnectionManagementTest::sharedGeoDataPreparation();
         return 0;
     }
     if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
