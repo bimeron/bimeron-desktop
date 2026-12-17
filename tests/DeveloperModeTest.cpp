@@ -647,6 +647,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #ifdef Q_OS_WIN
+    if (app.arguments().contains("--dns-recovery-hint-test")) {
+        require(app.arguments().contains("--visual-check"), "DNS recovery hint requires isolated settings");
+        ConnectionManagementTest::captivePortalHint();
+        return 0;
+    }
     if (app.arguments().contains("--wintun-reset-check")) {
         require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
         ConnectionManagementTest::wintunReset();
