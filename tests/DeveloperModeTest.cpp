@@ -664,6 +664,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--ipc-error-privacy-test")) {
+        require(app.arguments().contains("--visual-check"), "IPC error tests require isolated visual-check mode");
+        ConnectionManagementTest::ipcErrorPrivacy();
+        return 0;
+    }
     if (app.arguments().contains("--internet-reachability-test")) {
         require(app.arguments().contains("--visual-check"), "reachability fixture requires visual-check mode");
         ConnectionManagementTest::internetReachability();
@@ -930,6 +935,7 @@ int main(int argc, char **argv) {
     ConnectionManagementTest::geoDataRoutingNotice();
     ConnectionManagementTest::sharedGeoDataPreparation();
     ConnectionManagementTest::settingsGeoDataChecking();
+    ConnectionManagementTest::ipcErrorPrivacy();
     ConnectionManagementTest::reconnectProgress();
     ConnectionManagementTest::captivePortalHint();
     ConnectionManagementTest::wireGuardReservedRuntime();
@@ -965,17 +971,18 @@ int main(int argc, char **argv) {
     client->setEndpoint(isolatedEndpoint);
     client->replied("status", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}, {"LastError", "{\"answers\":[\"SENTINEL\"]}"}}}});
     client->setEndpoint(isolatedEndpoint);
+    const QString fallback = QCoreApplication::translate("MainWindow", "The requested action could not be completed.");
     bool diagnosticShown = false;
     QTimer::singleShot(0, [&] {
         auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
         require(box, "Core error dialog");
-        diagnosticShown = box->text().contains("SENTINEL") && box->textFormat() == Qt::PlainText;
+        diagnosticShown = box->text() == fallback && box->detailedText().isEmpty() && box->textFormat() == Qt::PlainText;
         box->accept();
     });
-    client->replied("start", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}}}, {"error", "SENTINEL"}});
-    require(diagnosticShown, "unknown IPC diagnostic is shown as plain text");
+    client->replied("start", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}}}, {"error", "UNKNOWN_IPC_MARKER"}});
+    require(diagnosticShown, "unknown IPC error uses the plain-text fallback");
     const auto *log = window.findChild<QTextEdit *>("journalLog");
-    require(log && log->toPlainText().contains("SENTINEL"), "IPC diagnostic details remain in Journal and its export text");
+    require(log && log->toPlainText().contains(fallback) && !log->toPlainText().contains("UNKNOWN_IPC_MARKER"), "Journal records the fallback and omits the unknown IPC error");
     client->setEndpoint(isolatedEndpoint);
 #ifdef Q_OS_WIN
     window.setProperty("developmentRestartWithoutElevation", true);
