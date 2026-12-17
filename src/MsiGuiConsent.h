@@ -76,16 +76,9 @@ inline bool restartOrigin(const QString &operation, const QString &instance, boo
     return MsiOriginExit::send(socket, ack);
 }
 
-inline QString history(const QString &operation, const QString &instance) {
-    using namespace ControlServerIdentity;
+inline QString formatHistoryReply(const QJsonObject &reply, const QString &id,
+                                  const QString &operation, const QString &instance) {
     const auto unknown = QObject::tr("Core update outcome unknown");
-    if (!lowerHex(operation, 32) || !lowerHex(instance, 32)) return unknown;
-    QLocalSocket socket;
-    if (!connectSource(socket)) return unknown;
-    const QString id = QUuid::createUuid().toString(QUuid::Id128);
-    const QJsonObject request{{"contract", 1}, {"command", "query_msi_core_update_history"},
-        {"id", id}, {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
-    const auto reply = exchange(socket, QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     if (reply.size() != 6 || reply.value("contract") != QJsonValue(1) || reply.value("id") != id ||
         reply.value("operation_id") != operation || reply.value("source_instance") != instance) return unknown;
     const QString outcome = reply.value("msi_outcome").toString(), phase = reply.value("core_phase").toString();
@@ -96,11 +89,32 @@ inline QString history(const QString &operation, const QString &instance) {
     return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
 }
 
+inline QString history(const QString &operation, const QString &instance) {
+    using namespace ControlServerIdentity;
+    const auto unknown = QObject::tr("Core update outcome unknown");
+    if (!lowerHex(operation, 32) || !lowerHex(instance, 32)) return unknown;
+    QLocalSocket socket;
+    if (!connectSource(socket)) return unknown;
+    const QString id = QUuid::createUuid().toString(QUuid::Id128);
+    const QJsonObject request{{"contract", 1}, {"command", "query_msi_core_update_history"},
+        {"id", id}, {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
+    const auto reply = exchange(socket, QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    return formatHistoryReply(reply, id, operation, instance);
+}
+
+#ifdef BIMERON_MSI_CONSENT_TEST
+quint32 connectTestSource(QLocalSocket &socket);
+#endif
+
 inline QString prompt(QWidget *parent, const QString &operation, const QString &instance) {
     using namespace ControlServerIdentity;
     const auto unknown = QObject::tr("Core update outcome unknown");
     QLocalSocket socket;
+#ifdef BIMERON_MSI_CONSENT_TEST
+    const auto server = connectTestSource(socket);
+#else
     const auto server = connectSource(socket);
+#endif
     if (!server) return unknown;
     const auto queryId = QUuid::createUuid().toString(QUuid::Id128);
     const auto query = exchange(socket, MsiUpdateWire::guiFrame(MsiUpdateWire::GuiRequest::Query, queryId, operation, instance, false));
