@@ -958,7 +958,7 @@ QWidget *MainWindow::profilesPage() {
     reconnectDetailLabel_->setWordWrap(true);
     reconnectDetailLabel_->hide();
     layout->addWidget(reconnectDetailLabel_);
-    networkHintLabel_ = new QLabel(tr("Disconnect the VPN, sign in to Wi-Fi in your browser, then connect the VPN again."));
+    networkHintLabel_ = new QLabel;
     networkHintLabel_->setTextFormat(Qt::PlainText);
     networkHintLabel_->setWordWrap(true);
     networkHintLabel_->hide();
@@ -5549,7 +5549,18 @@ void MainWindow::completeSynchronization() {
 
 void MainWindow::handleStatus(const QJsonObject &status) {
     if (nativeOwnerBlocked_) return;
-    networkHintLabel_->setVisible(status.value("NetworkHint").toString() == "captive_portal");
+    QString dnsWarning;
+    QStringList networkHints;
+    if (status.value("NetworkHint").toString() == "captive_portal")
+        networkHints << tr("Disconnect the VPN, sign in to Wi-Fi in your browser, then connect the VPN again.");
+    if (status.value("LastError").toString() == "dns_restore_unconfirmed") {
+        dnsWarning = coreCodeText(errorCatalog(), QStringLiteral("dns_restore_unconfirmed"));
+        if (dnsWarning.isEmpty())
+            dnsWarning = tr("Bimeron could not verify the previous DNS change. Automatic recovery left the current settings in place. Check the tunnel adapter’s DNS settings before reconnecting.");
+        networkHints << dnsWarning;
+    }
+    networkHintLabel_->setText(networkHints.join(QLatin1Char('\n')));
+    networkHintLabel_->setVisible(!networkHints.isEmpty());
     const QString previousState = state_;
     const QString previousProfileId = activeProfileId_;
     lastProxyMode_ = activeProxyMode();
@@ -5686,7 +5697,7 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         lastCoreError_ = lastError;
         if (!lastError.isEmpty()) {
             // Connection failures are catalog codes; show the human text and keep the code.
-            const QString text = coreCodeText(errorCatalog(), lastError);
+            const QString text = dnsWarning.isEmpty() ? coreCodeText(errorCatalog(), lastError) : dnsWarning;
             appendLog(text.isEmpty() ? tr("Core: %1").arg(safeCoreDiagnostic(lastError.toUtf8()))
                                      : tr("Core: %1 (%2)").arg(text, lastError));
         }

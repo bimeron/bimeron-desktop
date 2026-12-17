@@ -415,3 +415,5 @@ This does not change the bundled Core or establish runtime interoperability.
 GeoIP/GeoSite routing and the Core document CLI boundary are described in
 [GeoData routing](../geodata-routing.md). The running endpoint capabilities and
 selected validator identity remain separate; no bundle pin changes are implied.
+
+When Windows Core reports `LastError: dns_restore_unconfirmed`, Desktop shows the localized DNS recovery guidance alongside any captive portal hint. A subsequent status without that error clears the DNS guidance.

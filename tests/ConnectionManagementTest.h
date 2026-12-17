@@ -619,6 +619,13 @@ struct ConnectionManagementTest {
         };
 
         require(window.networkHintLabel_->isHidden(), "portal guidance starts hidden");
+        reply("status", {{"State", "failed"}, {"LastError", "dns_restore_unconfirmed"}, {"NetworkHint", "captive_portal"}});
+        require(!window.networkHintLabel_->isHidden()
+                && window.networkHintLabel_->text().contains("Wi-Fi")
+                && window.networkHintLabel_->text().contains("DNS settings before reconnecting"),
+                "DNS recovery guidance and captive portal guidance are both visible");
+        reply("status", {{"State", "disconnected"}});
+        require(window.networkHintLabel_->isHidden(), "a fresh status clears DNS recovery guidance");
         for (const auto &state : QStringList{"disconnected", "connecting", "reconnecting", "failed", "stopping", "connected"}) {
             reply("status", {{"State", state}});
             const QString title = window.connectionLabel_->text();
