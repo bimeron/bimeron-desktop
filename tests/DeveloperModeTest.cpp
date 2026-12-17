@@ -634,6 +634,11 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    if (app.arguments().contains("--ssh-operation-check")) {
+        require(app.arguments().contains("--visual-check"), "SSH fixture requires isolated visual-check mode");
+        ConnectionManagementTest::sshAuthentication();
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--wintun-reset-check")) {
         require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
@@ -668,6 +673,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::connectedProfileSelection();
         ConnectionManagementTest::xraySubscriptionEdit();
         ConnectionManagementTest::xrayManagedHttps();
+        return 0;
+    }
+    if (app.arguments().contains("--shared-only")) {
+        require(app.arguments().contains("--visual-check"), "shared GeoData tests require isolated visual-check mode");
+        ConnectionManagementTest::sharedGeoDataPreparation();
         return 0;
     }
     if (packagedImport || app.arguments().contains("--xray-packaged-file")) {
@@ -935,17 +945,18 @@ int main(int argc, char **argv) {
     client->setEndpoint(isolatedEndpoint);
     client->replied("status", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}, {"LastError", "{\"answers\":[\"SENTINEL\"]}"}}}});
     client->setEndpoint(isolatedEndpoint);
+    const QString fallback = QCoreApplication::translate("MainWindow", "The requested action could not be completed.");
     bool diagnosticShown = false;
     QTimer::singleShot(0, [&] {
         auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
         require(box, "Core error dialog");
-        diagnosticShown = box->text().contains("SENTINEL") && box->textFormat() == Qt::PlainText;
+        diagnosticShown = box->text() == fallback && box->detailedText().isEmpty() && box->textFormat() == Qt::PlainText;
         box->accept();
     });
-    client->replied("start", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}}}, {"error", "SENTINEL"}});
-    require(diagnosticShown, "unknown IPC diagnostic is shown as plain text");
+    client->replied("start", QJsonObject{{"instance", "redaction"}, {"status", QJsonObject{{"State", "failed"}}}, {"error", "UNKNOWN_IPC_MARKER"}});
+    require(diagnosticShown, "unknown IPC error uses the plain-text fallback");
     const auto *log = window.findChild<QTextEdit *>("journalLog");
-    require(log && log->toPlainText().contains("SENTINEL"), "IPC diagnostic details remain in Journal and its export text");
+    require(log && log->toPlainText().contains(fallback) && !log->toPlainText().contains("UNKNOWN_IPC_MARKER"), "Journal records the fallback and omits the unknown IPC error");
     client->setEndpoint(isolatedEndpoint);
 #ifdef Q_OS_WIN
     window.setProperty("developmentRestartWithoutElevation", true);
