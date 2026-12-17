@@ -969,7 +969,7 @@ QWidget *MainWindow::profilesPage() {
     reconnectDetailLabel_->setWordWrap(true);
     reconnectDetailLabel_->hide();
     layout->addWidget(reconnectDetailLabel_);
-    networkHintLabel_ = new QLabel(tr("Disconnect the VPN, sign in to Wi-Fi in your browser, then connect the VPN again."));
+    networkHintLabel_ = new QLabel;
     networkHintLabel_->setTextFormat(Qt::PlainText);
     networkHintLabel_->setWordWrap(true);
     networkHintLabel_->hide();
@@ -5542,10 +5542,32 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         diagnosticReply(command, response);
         return;
     }
+    const bool rejectedStart = (command == "start" || command == "resume_update")
+        && (error == "session_start_failed" || error == "kill_switch_held");
+    QStringList startDetails;
+    bool recoveryRequired = (command == "stop" && !error.isEmpty()) || (command == "start" && error.endsWith("_run_recover"));
+    if (rejectedStart) {
+        const QString reason = ReconnectPolicy::startFailureReason(response);
+        if (!reason.isEmpty()) {
+            const QString cause = coreCodeText(errorCatalog(), reason);
+            startDetails << (cause.isEmpty() ? reason : cause);
+        }
+        const QString protection = status.value(ReconnectPolicy::Ipc::killSwitch).toString();
+        if (protection == ReconnectPolicy::Ipc::holding) startDetails << tr("Protection is held by the current VPN session");
+        else if (protection == ReconnectPolicy::Ipc::active) startDetails << tr("VPN protection is active");
+        else if (protection == ReconnectPolicy::Ipc::residual) startDetails << ReconnectPolicy::residualProtectionText();
+        recoveryRequired = reason.endsWith("_run_recover") || protection == ReconnectPolicy::Ipc::residual;
+    }
     if (command == "resume_update") {
         operation_.clear();
         statusNeeded_ = true;
+        if (recoveryRequired) {
+            cleanupBlocked_ = true;
+            autoConnectAttempted_ = true;
+            if (serviceRecoveryButton_) serviceRecoveryButton_->show();
+        }
         if (!error.isEmpty()) appendLog(tr("Core did not accept the protected VPN resume. Checking service state."));
+        if (!startDetails.isEmpty()) appendLog(startDetails.join('\n'));
         updateConnectionButton();
         QTimer::singleShot(0, this, &MainWindow::poll);
         return;
@@ -5600,7 +5622,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 return;
             }
         }
-        if (command == "stop" || (command == "start" && error.endsWith("_run_recover"))) {
+        if (recoveryRequired) {
             cleanupBlocked_ = true;
             autoConnectAttempted_ = true;
             if (serviceRecoveryButton_) serviceRecoveryButton_->show();
@@ -5617,7 +5639,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 // A repeated start of the running profile: Core keeps that session; reread status.
                 const QString text = coreCodeText(errorCatalog(), error);
                 appendLog(tr("Core: %1 (%2)").arg(text.isEmpty() ? tr("A session is already running") : text, error));
-            } else if (command == "start" || command == "stop" || command == "shutdown") showCoreError(response);
+            } else if (command == "start" || command == "stop" || command == "shutdown") showCoreError(response, startDetails);
             else if (command == ReconnectPolicy::Ipc::reconnectNowCommand) {
                 // reconnect_not_pending: an attempt already started; the status refresh shows it.
                 const QString text = coreCodeText(errorCatalog(), error);
@@ -5811,7 +5833,18 @@ void MainWindow::completeSynchronization() {
 
 void MainWindow::handleStatus(const QJsonObject &status) {
     if (nativeOwnerBlocked_) return;
-    networkHintLabel_->setVisible(status.value("NetworkHint").toString() == "captive_portal");
+    QString dnsWarning;
+    QStringList networkHints;
+    if (status.value("NetworkHint").toString() == "captive_portal")
+        networkHints << tr("Disconnect the VPN, sign in to Wi-Fi in your browser, then connect the VPN again.");
+    if (status.value("LastError").toString() == "dns_restore_unconfirmed") {
+        dnsWarning = coreCodeText(errorCatalog(), QStringLiteral("dns_restore_unconfirmed"));
+        if (dnsWarning.isEmpty())
+            dnsWarning = tr("Bimeron could not verify the previous DNS change. Automatic recovery left the current settings in place. Check the tunnel adapter’s DNS settings before reconnecting.");
+        networkHints << dnsWarning;
+    }
+    networkHintLabel_->setText(networkHints.join(QLatin1Char('\n')));
+    networkHintLabel_->setVisible(!networkHints.isEmpty());
     const QString previousState = state_;
     const QString previousProfileId = activeProfileId_;
     lastProxyMode_ = activeProxyMode();
@@ -5953,7 +5986,7 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         lastCoreError_ = lastError;
         if (!lastError.isEmpty()) {
             // Connection failures are catalog codes; show the human text and keep the code.
-            const QString text = lastError == "ssh_client_update_required"
+            const QString text = !dnsWarning.isEmpty() ? dnsWarning : lastError == "ssh_client_update_required"
                 ? tr("Update Bimeron Desktop to use interactive SSH authentication.") : coreCodeText(errorCatalog(), lastError);
             appendLog(text.isEmpty() ? tr("Core: %1").arg(safeCoreDiagnostic(lastError.toUtf8()))
                                      : tr("Core: %1 (%2)").arg(text, lastError));
@@ -6117,13 +6150,14 @@ void MainWindow::updateProfileAppearance() {
     }
 }
 
-void MainWindow::showCoreError(const QJsonObject &response) {
+void MainWindow::showCoreError(const QJsonObject &response, const QStringList &startDetails) {
     const QString code = response.value("error").toString();
     const QHash<QString, QString> messages{{"unsupported_protocol", tr("The GUI and core protocol versions are incompatible")}, {"absolute_config_path_required", tr("Core requires an absolute profile path")}, {"invalid_configuration", tr("The profile configuration is invalid")}, {"session_already_running", tr("A session is already running")}, {"session_start_failed", tr("Failed to start the session")}, {"session_stop_failed", tr("Failed to fully clean up network settings")}, {"daemon_shutting_down", tr("Core is shutting down")}};
     const CoreErrorCatalog catalog = errorCatalog();
     const QString catalogText = coreCodeText(catalog, code);
     QString message = !catalogText.isEmpty() ? catalogText : messages.value(code, tr("Core error: %1").arg(code.left(16384)));
     QString details = safeCoreDiagnostic(response.value("detail").toString().toUtf8());
+    if (!startDetails.isEmpty()) message += "\n\n" + startDetails.join("\n\n");
     // A rejected start explains the configuration problem; see Core docs/ERRORS.MD.
     const QList<CoreProblem> problems = parseCoreProblems(response.value("problems"));
     QStringList problemDetails;

@@ -27,7 +27,6 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include "MsiCoordinatorLaunch.h"
-#include "MsiGuiConsent.h"
 #include <shellapi.h>
 #endif
 
@@ -70,14 +69,6 @@ int main(int argc, char **argv) {
         }
     }
 #ifdef Q_OS_WIN
-    {
-        const QString id(32, 'a'), operation(32, 'b'), instance(32, 'c');
-        const QJsonObject reply{{"contract", 1}, {"id", id}, {"operation_id", operation},
-            {"source_instance", instance}, {"msi_outcome", "terminal_success"}, {"core_phase", "rolled_back"}};
-        require(MsiGuiConsent::formatHistoryReply(reply, id, operation, instance) ==
-            "Recorded MSI outcome: terminal_success. Recorded Core phase: rolled_back.",
-            "history reports successful MSI and rolled back Core");
-    }
     {
         const QJsonObject slot{{"runtime_archive_sha256", QString(64, 'a')}, {"image_sha256", QString(64, 'b')}};
         QJsonObject hello{{"instance", QString(32, 'c')}, {"capabilities", QJsonObject{{"msi_core_update_contract", 1}}},

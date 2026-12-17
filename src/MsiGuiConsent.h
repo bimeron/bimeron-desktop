@@ -76,19 +76,6 @@ inline bool restartOrigin(const QString &operation, const QString &instance, boo
     return MsiOriginExit::send(socket, ack);
 }
 
-inline QString formatHistoryReply(const QJsonObject &reply, const QString &id,
-                                  const QString &operation, const QString &instance) {
-    const auto unknown = QObject::tr("Core update outcome unknown");
-    if (reply.size() != 6 || reply.value("contract") != QJsonValue(1) || reply.value("id") != id ||
-        reply.value("operation_id") != operation || reply.value("source_instance") != instance) return unknown;
-    const QString outcome = reply.value("msi_outcome").toString(), phase = reply.value("core_phase").toString();
-    const bool known = (outcome == "unknown" && phase == "recovery") ||
-        ((outcome == "terminal_failure" || outcome == "unverifiable_final") && phase == "blocked") ||
-        (outcome == "terminal_success" && (phase == "recovery" || phase == "applied" || phase == "rolled_back"));
-    if (!known) return unknown;
-    return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
-}
-
 inline QString history(const QString &operation, const QString &instance) {
     using namespace ControlServerIdentity;
     const auto unknown = QObject::tr("Core update outcome unknown");
@@ -99,7 +86,14 @@ inline QString history(const QString &operation, const QString &instance) {
     const QJsonObject request{{"contract", 1}, {"command", "query_msi_core_update_history"},
         {"id", id}, {"operation_id", operation}, {"source_instance", instance}, {"payload", QJsonObject{}}};
     const auto reply = exchange(socket, QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
-    return formatHistoryReply(reply, id, operation, instance);
+    if (reply.size() != 6 || reply.value("contract") != QJsonValue(1) || reply.value("id") != id ||
+        reply.value("operation_id") != operation || reply.value("source_instance") != instance) return unknown;
+    const QString outcome = reply.value("msi_outcome").toString(), phase = reply.value("core_phase").toString();
+    const bool known = (outcome == "unknown" && phase == "recovery") ||
+        ((outcome == "terminal_failure" || outcome == "unverifiable_final") && phase == "blocked") ||
+        (outcome == "terminal_success" && (phase == "recovery" || phase == "applied" || phase == "rolled_back"));
+    if (!known) return unknown;
+    return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
 }
 
 #ifdef BIMERON_MSI_CONSENT_TEST

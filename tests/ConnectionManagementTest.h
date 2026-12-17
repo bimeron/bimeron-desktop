@@ -750,6 +750,13 @@ struct ConnectionManagementTest {
         };
 
         require(window.networkHintLabel_->isHidden(), "portal guidance starts hidden");
+        reply("status", {{"State", "failed"}, {"LastError", "dns_restore_unconfirmed"}, {"NetworkHint", "captive_portal"}});
+        require(!window.networkHintLabel_->isHidden()
+                && window.networkHintLabel_->text().contains("Wi-Fi")
+                && window.networkHintLabel_->text().contains("DNS settings before reconnecting"),
+                "DNS recovery guidance and captive portal guidance are both visible");
+        reply("status", {{"State", "disconnected"}});
+        require(window.networkHintLabel_->isHidden(), "a fresh status clears DNS recovery guidance");
         for (const auto &state : QStringList{"disconnected", "connecting", "reconnecting", "failed", "stopping", "connected"}) {
             reply("status", {{"State", state}});
             const QString title = window.connectionLabel_->text();
@@ -3314,6 +3321,33 @@ struct ConnectionManagementTest {
         rejectStart = false;
         require(!dialogShown && window.log_->toPlainText().contains("session_already_running")
                 && window.state_ == "connected" && window.operation_.isEmpty(), "session_already_running is quiet");
+
+        // The last poll reported active protection. The rejection carries its own snapshot.
+        QString rejectionText;
+        bool recoveryAtRejection = false;
+        QTimer rejectionWatch;
+        QObject::connect(&rejectionWatch, &QTimer::timeout, &window, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                rejectionText = box->text();
+                recoveryAtRejection = window.cleanupBlocked_;
+                box->accept();
+            }
+        });
+        rejectionWatch.start(10);
+        window.handleReply("start", {{"instance", instance}, {"version", 1}, {"error", "session_start_failed"},
+            {"start_failure_reason", "kill_switch_arm_failed_run_recover"},
+            {"status", QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"}}}});
+        rejectionWatch.stop();
+        const QString reasonCode = "kill_switch_arm_failed_run_recover";
+        const QString reasonText = coreCodeText(window.errorCatalog(), reasonCode);
+        require(rejectionText.contains(reasonText.isEmpty() ? reasonCode : reasonText)
+                && rejectionText.contains(ReconnectPolicy::residualProtectionText()) && recoveryAtRejection,
+                "start rejection reports its residual snapshot and enables recovery");
+        window.cleanupBlocked_ = false;
+        window.handleReply("resume_update", {{"instance", instance}, {"version", 1}, {"error", "kill_switch_held"},
+            {"status", QJsonObject{{"State", "failed"}, {"KillSwitch", "holding"}, {"Session", session(true)}}}});
+        require(window.log_->toPlainText().contains("Protection is held by the current VPN session") && !window.cleanupBlocked_,
+                "held resume rejection reports held protection without requiring recovery");
 
         // Desktop 0.3.0 Core (a restarted daemon): no policy fields or capabilities.
         instance = "legacy";
