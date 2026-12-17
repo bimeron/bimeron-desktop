@@ -4881,6 +4881,7 @@ void MainWindow::syncEndpointPing(bool refresh) {
 }
 
 void MainWindow::finishEndpointPing(const QJsonObject &response) {
+    if (response.contains("id") && response.value("id") != endpointPingClient_.lastRequestId()) return;
     auto binding = endpointPingBinding_;
     syncEndpointPing();
     if (binding.isEmpty() || binding != endpointPingBinding_) return;

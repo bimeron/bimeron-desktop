@@ -550,6 +550,10 @@ struct ConnectionManagementTest {
 
         refresh->click();
         const auto [retiredPeer, retiredId] = takePing("session", 1);
+        const QJsonObject retiredReply{
+            {"version", 1}, {"id", retiredId}, {"instance", "fixture"}, {"status", hello.value("status")},
+            {"endpoint_ping", QJsonObject{{"instance", "fixture"}, {"session", "session"}, {"attempt", 1},
+                                          {"outcome", "measured"}, {"elapsed_us", 42000}}}};
         auto status = hello.value("status").toObject();
         auto session = status.value("Session").toObject();
         session.insert("id", "next-session");
@@ -570,6 +574,18 @@ struct ConnectionManagementTest {
         QApplication::processEvents();
         require(refresh->isEnabled() && refresh->text() == QStringLiteral("17 мс"),
                 "late stale_binding from the retired connection preserves the new result");
+        window.finishEndpointPing(retiredReply);
+        require(refresh->isEnabled() && refresh->text() == QStringLiteral("17 мс"),
+                "direct retired measurement preserves the current result and refresh action");
+        refresh->click();
+        const auto [pendingPeer, pendingId] = takePing("next-session", 2);
+        window.finishEndpointPing(retiredReply);
+        require(window.endpointPingClient_.busy() && !refresh->isEnabled()
+                && refresh->text() == QStringLiteral("17 мс"),
+                "direct retired measurement leaves the current probe pending");
+        replyPing(pendingPeer, pendingId, {}, true);
+        require(waitFor([&] { return refresh->isEnabled(); }) && refresh->text() == QStringLiteral("Пинг —"),
+                "the current failure completes the pending probe and clears the result");
         session.insert("mode", "proxy");
         status.insert("Session", session);
         hello.insert("status", status);
