@@ -2826,8 +2826,38 @@ int main(int argc, char **argv) {
     QFile countryTranslations(":/translations/ru.json");
     require(countryTranslations.open(QIODevice::ReadOnly));
     countryTranslator.strings = QJsonDocument::fromJson(countryTranslations.readAll()).object();
+    const auto checkForwardingNotice = [](bool supported) -> QString {
+        ProfileEditorDialog editor({}, QJsonObject{{"vpn", true}, {"kill_switch", supported}}, nullptr, {}, {}, {}, true);
+        auto *notice = editor.findChild<QLabel *>("forwardingNotice");
+#ifdef Q_OS_WIN
+        require(notice && notice->wordWrap());
+        auto *page = notice->parentWidget();
+        auto *tabs = editor.findChild<QTabWidget *>();
+        tabs->setCurrentWidget(page);
+        editor.show();
+        QApplication::processEvents();
+        auto *form = qobject_cast<QFormLayout *>(page->layout());
+        int row = -1;
+        QFormLayout::ItemRole role;
+        form->getWidgetPosition(notice, &row, &role);
+        require(row > 0);
+        auto *control = qobject_cast<QCheckBox *>(form->itemAt(row - 1, QFormLayout::FieldRole)->widget());
+        require(control && notice->isVisible());
+        if (!supported) require(!control->isEnabled());
+        control->setChecked(true);
+        require(notice->isVisible() && page->rect().contains(notice->geometry()));
+        require(notice->height() >= notice->heightForWidth(notice->width()));
+        require(notice->text().contains("Hyper-V") && notice->text().contains("ICS"));
+        return notice->text();
+#else
+        require(!notice);
+        return {};
+#endif
+    };
+    const QString englishNotice = checkForwardingNotice(false);
     require(geoIPLabel("ru", true) == "Russia (RU)");
     app.installTranslator(&countryTranslator);
+    require(checkForwardingNotice(true) == countryTranslator.strings.value(englishNotice).toString());
     require(geoIPLabel("ru", true) == QString::fromUtf8("Россия (RU)"));
     require(geoIPSearchText("ru").contains("Russia"));
     app.removeTranslator(&countryTranslator);

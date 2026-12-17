@@ -904,6 +904,12 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     connect(dns_, &QLineEdit::textChanged, this, &ProfileEditorDialog::refreshDohSummary);
     networkForm->addRow(tr("IPv6"), ipv6_);
     networkForm->addRow(tr("Kill switch"), killSwitch_);
+#ifdef Q_OS_WIN
+    forwardingNotice_ = new QLabel(tr("While the VPN is waiting to connect, IPv4/TCP traffic from Hyper-V VMs behind NAT may bypass the VPN. With Internet Connection Sharing (ICS), a client's IPv4/TCP traffic may fail to reach its destination even when the VPN is connected."));
+    forwardingNotice_->setObjectName("forwardingNotice");
+    forwardingNotice_->setWordWrap(true);
+    networkForm->addRow(forwardingNotice_);
+#endif
     tabs_->addTab(network, tr("Network"));
 
     auto *routing = new QWidget;
@@ -4057,6 +4063,9 @@ void ProfileEditorDialog::refreshWireGuard() {
     }
     for (QWidget *control : QList<QWidget *>{interfaceName_, ipv6_, killSwitch_})
         setFormRowVisible(networkForm, control, !wireGuard || !rawOnly_);
+#ifdef Q_OS_WIN
+    setFormRowVisible(networkForm, forwardingNotice_, !wireGuard || !rawOnly_);
+#endif
     setFormRowVisible(networkForm, mtu_, !wireGuard);
     setFormRowVisible(networkForm, configureDoh_, !rawOnly_ && (!wireGuard || !dohEndpoints_.isEmpty() || capabilities_.value("doh").toBool()));
     if (auto *label = qobject_cast<QLabel *>(networkForm->labelForField(configureDoh_)))
