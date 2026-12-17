@@ -634,6 +634,11 @@ int main(int argc, char **argv) {
     // No network database checks, and no shipped databases unless a fixture provides them.
     qputenv("BIMERON_DISABLE_GEODATA_UPDATES", "1");
     qputenv("BIMERON_BUNDLED_GEODATA", temporary.filePath("no-bundled-geodata").toUtf8());
+    if (app.arguments().contains("--ssh-operation-check")) {
+        require(app.arguments().contains("--visual-check"), "SSH fixture requires isolated visual-check mode");
+        ConnectionManagementTest::sshAuthentication();
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--wintun-reset-check")) {
         require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");

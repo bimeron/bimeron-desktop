@@ -316,7 +316,11 @@ URI `identity`/`known_hosts` are overridden by explicit `IdentityFile`/
 Never auto-trust an unknown or changed host key. A service does not search its
 account's default identity files; agent access must actually be available.
 
-While connecting, poll `auth_pending` on the active protected endpoint. Optional
+A Desktop start or resume with numeric capability `sshOperation: 1` carries a fresh
+128-bit `ssh_operation` in lowercase hex. Polls and replies carry the same value.
+A legacy Core prompt requires a Core update. A new Core signals
+`ssh_client_update_required` when an older client needs interactive authentication.
+While connecting a locally initiated attempt, poll `auth_pending` on the active protected endpoint. Optional
 `auth` contains `id`, `kind`, `prompts`, `echo`; kinds are `key_passphrase`,
 `password`, `keyboard_interactive`. Treat prompts as untrusted plain text and
 honor masking. There are at most eight prompts of 256 bytes each. Send one answer

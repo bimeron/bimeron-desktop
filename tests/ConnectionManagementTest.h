@@ -4825,6 +4825,9 @@ struct ConnectionManagementTest {
             return 0;
         }
         if (app.arguments().contains("--ssh-preview")) {
+            window.capabilities_.insert("sshOperation", 1);
+            QJsonObject start;
+            window.beginSSHOperation(start);
             window.state_ = "connecting";
             window.handleSSHAuthentication({{"id", "preview"}, {"kind", "keyboard_interactive"},
                 {"prompts", QJsonArray{"Account password", "One-time authentication code"}}, {"echo", QJsonArray{false, false}}});
@@ -5217,6 +5220,9 @@ struct ConnectionManagementTest {
     static void sshAuthentication() {
         MainWindow window;
         window.state_ = "connecting";
+        window.capabilities_.insert("sshOperation", 1);
+        QJsonObject initial;
+        window.beginSSHOperation(initial);
         const auto challenge = [](const QString &id, const QString &kind = "keyboard_interactive") {
             return QJsonObject{{"id", id}, {"kind", kind}, {"prompts", QJsonArray{"<b>OTP</b>", "Password"}},
                 {"echo", QJsonArray{true, false}}};
@@ -5248,6 +5254,8 @@ struct ConnectionManagementTest {
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         window.handleSSHAuthentication(challenge("two", "password"));
         require(!window.sshDialog_, "canceled challenge cannot reopen");
+        require(window.sshOperation_.isEmpty(), "dialog cancellation discards operation");
+        window.beginSSHOperation(initial);
         auto bad = challenge("bad");
         bad.insert("echo", QJsonArray{false});
         window.handleSSHAuthentication(bad);
@@ -5277,6 +5285,30 @@ struct ConnectionManagementTest {
         for (auto *input : window.sshDialog_->findChildren<QLineEdit *>()) input->setText(QString(1024, QChar(1)));
         window.sshDialog_->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
         require(!window.sshReplyReady_, "serialized JSON request bound includes escaping");
+        auto fields = window.sshDialog_->findChildren<QLineEdit *>();
+        QJsonArray edgeAnswers;
+        for (int i = 0; i < fields.size(); ++i) edgeAnswers.append("");
+        QJsonObject edge{{"version", 1}, {"id", QString(32, 'x')}, {"command", "auth_reply"},
+            {"challenge_id", "many"}, {"ssh_operation", window.sshOperation_}, {"answers", edgeAnswers}};
+        int remaining = 16384 - 1 - QJsonDocument(edge).toJson(QJsonDocument::Compact).size();
+        for (auto *field : fields) {
+            const int escaped = qMin(1024, remaining / 6);
+            QString value(escaped, QChar(1));
+            remaining -= escaped * 6;
+            const int plain = qMin(1024 - escaped, remaining);
+            value += QString(plain, 'a');
+            remaining -= plain;
+            field->setText(value);
+        }
+        require(remaining == 0, "construct exact SSH frame");
+        fields.last()->setText("x");
+        window.sshDialog_->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        require(!window.sshReplyReady_, "one byte over frame limit is rejected");
+        fields.last()->clear();
+        window.sshDialog_->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        require(window.sshReplyReady_, "exact 16 KiB SSH frame accepted");
+        many.insert("id", "expiry");
+        window.handleSSHAuthentication(many);
         QMetaObject::invokeMethod(window.sshAuthExpiry_, "timeout", Qt::DirectConnection);
         require(!window.sshDialog_ && window.sshAnswers_.isEmpty(), "expiry closes and clears challenge");
         window.handleSSHAuthentication(many);
@@ -5299,6 +5331,9 @@ struct ConnectionManagementTest {
         window.sessionId_ = "ssh-session";
         window.nextStatus_ = window.nextEvents_ = window.nextSSHAuth_ = window.pollClock_.elapsed() + 60000;
         int sent = 0;
+        QLocalSocket *delayedSocket = nullptr;
+        QJsonObject delayedResponse;
+        bool delayPoll = false;
         QString expectedCommand = "auth_reply";
         QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
             auto *socket = server.nextPendingConnection();
@@ -5306,16 +5341,47 @@ struct ConnectionManagementTest {
                 if (!socket->canReadLine()) return;
                 const auto request = QJsonDocument::fromJson(socket->readLine()).object();
                 require(request.value("command") == expectedCommand, "SSH uses existing correlated control transport");
+                require(request.value("ssh_operation") == window.sshOperation_, "poll and reply carry operation");
                 if (expectedCommand == "auth_reply") {
                     require(request.value("challenge_id") == "wire", "SSH replies to current ID");
                     require(request.value("answers").toArray().size() == 2, "SSH one answer per prompt");
                 }
                 ++sent;
+                if (delayPoll) {
+                    delayedSocket = socket;
+                    delayedResponse = {{"version", 1}, {"id", request.value("id")}, {"instance", window.instance_},
+                        {"auth", challenge("obsolete")}, {"status", QJsonObject{{"State", "failed"}}}};
+                    return;
+                }
                 socket->write(QJsonDocument(QJsonObject{{"version", 1}, {"id", request.value("id")},
                     {"instance", "ssh-fixture"}, {"status", QJsonObject{{"State", "connecting"},
                         {"Session", QJsonObject{{"id", "ssh-session"}, {"active", true}}}}}}).toJson(QJsonDocument::Compact) + '\n');
             });
         });
+        QJsonObject start;
+        window.capabilities_.remove("sshOperation");
+        window.beginSSHOperation(start);
+        require(start.isEmpty(), "ordinary legacy start has no extra fields");
+        window.sshRequestGeneration_ = window.sshGeneration_;
+        const QJsonObject pending{{"instance", window.instance_}, {"auth", challenge("wire")},
+            {"status", QJsonObject{{"State", "connecting"}, {"Session", QJsonObject{{"id", window.sessionId_}}}}}};
+        window.handleReply("auth_pending", pending);
+        require(!window.sshDialog_ && !window.sshReplyReady_ && window.log_->toPlainText().contains("Update Bimeron Core"),
+                "legacy challenge requires Core update");
+        window.capabilities_.insert("sshOperation", 1);
+        window.beginSSHOperation(start);
+        const QString first = start.value("ssh_operation").toString();
+        require(QRegularExpression("^[0-9a-f]{32}$").match(first).hasMatch(), "operation format");
+        window.handleSSHAuthentication(challenge("old"));
+        auto *oldButtons = window.sshDialog_->findChild<QDialogButtonBox *>();
+        window.sshRequestGeneration_ = window.sshGeneration_;
+        window.endSSHOperation();
+        window.beginSSHOperation(start);
+        require(first != window.sshOperation_, "retry generates a new operation");
+        window.handleReply("auth_pending", pending);
+        oldButtons->button(QDialogButtonBox::Ok)->click();
+        require(!window.sshDialog_ && !window.sshReplyReady_, "late poll and old dialog ignored");
+        window.nextStatus_ = window.nextEvents_ = window.nextSSHAuth_ = window.pollClock_.elapsed() + 60000;
         window.handleSSHAuthentication(challenge("wire"));
         auto *wireDialog = window.sshDialog_.data();
         for (auto *input : wireDialog->findChildren<QLineEdit *>()) input->setText("WIRE_SENTINEL");
@@ -5331,9 +5397,24 @@ struct ConnectionManagementTest {
         window.poll();
         require(waitFor([&] { return sent == 2 && !window.core_.busy(); }), "overdue status/events cannot starve auth polling");
         window.nextStatus_ = window.nextEvents_ = window.nextSSHAuth_ = window.pollClock_.elapsed() + 60000;
+        delayPoll = true;
+        window.nextSSHAuth_ = -2;
+        window.poll();
+        require(waitFor([&] { return delayedSocket != nullptr; }), "hold old operation poll");
+        window.endSSHOperation();
+        window.beginSSHOperation(start);
+        window.handleSSHAuthentication(challenge("current"));
+        auto currentDialog = window.sshDialog_;
+        delayedSocket->write(QJsonDocument(delayedResponse).toJson(QJsonDocument::Compact) + '\n');
+        require(waitFor([&] { return !window.core_.busy(); }), "release old operation poll");
+        require(currentDialog && window.sshDialog_ == currentDialog && window.state_ == "connecting",
+                "stale transport completion preserves the current prompt and status");
+        window.handleStatus({{"State", "connecting"}, {"Session", QJsonObject{{"id", window.sessionId_}}}});
         window.handleSSHAuthentication(challenge("session-change"));
         window.handleStatus({{"State", "connecting"}, {"Session", QJsonObject{{"id", "different-session"}}}});
         require(!window.sshDialog_, "session change closes old prompt");
+        window.beginSSHOperation(start);
+        window.sshRequestGeneration_ = window.sshGeneration_;
         window.handleSSHAuthentication(challenge("failure"));
         window.handleReply("auth_reply", {{"instance", "ssh-fixture"}, {"error", "invalid_auth_challenge"},
             {"status", QJsonObject{{"State", "connecting"}, {"Session", QJsonObject{{"id", "different-session"}}}}}});
@@ -5341,6 +5422,9 @@ struct ConnectionManagementTest {
         window.handleReply("auth_pending", {{"instance", "ssh-fixture"}, {"error", "unknown_command"},
             {"status", QJsonObject{{"State", "connecting"}, {"Session", QJsonObject{{"id", "ssh-session"}}}}}});
         require(!window.sshAuthSupported_, "old Core disables interactive polling");
+        window.handleStatus({{"State", "failed"}, {"LastError", "ssh_client_update_required"}});
+        require(window.log_->toPlainText().contains("Update Bimeron Desktop"), "new Core reports client update");
+        window.state_ = "connecting";
         window.handleSSHAuthentication(challenge("three", "key_passphrase"));
         window.invalidateConnection();
         require(!window.sshDialog_ && window.sshAnswers_.isEmpty(), "backend invalidation closes SSH prompt");
