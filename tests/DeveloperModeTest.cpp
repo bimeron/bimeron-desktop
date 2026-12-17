@@ -664,6 +664,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--internet-reachability-test")) {
+        require(app.arguments().contains("--visual-check"), "reachability fixture requires visual-check mode");
+        ConnectionManagementTest::internetReachability();
+        return 0;
+    }
     if (app.arguments().contains("--ssconf-consent-test")) {
         require(app.arguments().contains("--visual-check"), "SSConf test requires isolated visual-check mode");
         ConnectionManagementTest::ssconfConsent();

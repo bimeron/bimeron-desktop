@@ -33,6 +33,7 @@ using DesktopSocksAuthBackend = LinuxLocalSocksAuthBackend;
 #include "CoreDiagnostic.h"
 #include "CoreIdentity.h"
 #include "RoutingCompatibility.h"
+#include "ExternalProbe.h"
 #include <QTemporaryDir>
 #include "TrustedCore.h"
 #include "WindowPlacement.h"
@@ -973,6 +974,10 @@ QWidget *MainWindow::profilesPage() {
     networkHintLabel_->setWordWrap(true);
     networkHintLabel_->hide();
     layout->addWidget(networkHintLabel_);
+    internetWarningLabel_ = new QLabel(tr("Internet access is unconfirmed"));
+    internetWarningLabel_->setWordWrap(true);
+    internetWarningLabel_->hide();
+    layout->addWidget(internetWarningLabel_);
     reconnectCountdown_ = new QTimer(this);
     reconnectCountdown_->setInterval(1000);
     connect(reconnectCountdown_, &QTimer::timeout, this, &MainWindow::renderReconnectView);
@@ -4128,6 +4133,7 @@ void MainWindow::showNativeSnapshot(const NativeIKEv2Session::Snapshot &snapshot
     // A snapshot never grants launch approval or absence.
     nativeOwnerBlocked_ = true;
     networkHintLabel_->hide();
+    internetWarningLabel_->hide();
     const auto protection = [this](const QString &value) {
         if (value == "active") return tr("Active");
         if (value == "retained") return tr("Retained");
@@ -4432,6 +4438,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     connectionLabel_->setToolTip({});
     networkHintLabel_->hide();
     endSSHOperation();
+    internetWarningLabel_->hide();
     sshAuthSupported_ = true;
     clearSSConf();
     ++connectionGeneration_;
@@ -4866,6 +4873,8 @@ bool MainWindow::startProfile(int row, QJsonObject resume, bool manual, QString 
             if (!reconnectResultProfileId_.isEmpty())
                 reportCoreUpdateResult(tr("Core was updated, but profile validation failed; reconnection was canceled"));
             reconnectResultProfileId_.clear();
+        } else if (ExternalProbe::requiresUpgrade(QString::fromUtf8(profileBytes), capabilities_, validationExecutable_)) {
+            appendLog(tr("Update Core to use external internet check settings."));
         } else if (unchanged && operation == ssconfOperation_ && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
                    && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_)
                    && (state_ == "disconnected" || state_ == "failed")) {
@@ -5869,6 +5878,8 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         if (serviceRecoveryButton_) serviceRecoveryButton_->show();
     }
     activeProfileId_ = session.value("profile_id").toString();
+    internetWarningLabel_->setVisible(state_ == "connected" && !activeProxyMode()
+        && status.value("InternetReachability").toString() == "unconfirmed");
     updateResidual_ = {};
 #ifdef Q_OS_WIN
     if (helloReady_ && !development_->local())
@@ -6171,6 +6182,10 @@ bool MainWindow::prepareSharedGeoData(const QString &path, QString *error, QStri
     if (!input.open(QIODevice::ReadOnly)) { *error = input.errorString(); return false; }
     const QByteArray original = input.read(64 * 1024 + 1); input.close();
     if (original.size() > 64 * 1024) { *error = tr("The profile exceeds the 64 KiB limit."); return false; }
+    if (ExternalProbe::requiresUpgrade(QString::fromUtf8(original), capabilities_, validationExecutable_)) {
+        *error = tr("Update Core to use external internet check settings.");
+        return false;
+    }
     QByteArray normalized = original;
     if (!ProfileStore::normalizeImport(normalized)) { *error = tr("The profile must be valid UTF-8 and at most 64 KiB."); return false; }
     const QString prepared = GeoDataSelection::materialize(QString::fromUtf8(normalized), path,
@@ -6239,6 +6254,10 @@ bool MainWindow::validateConfig(const QString &path, CoreFailure *failure, bool 
     if (!profile.open(QIODevice::ReadOnly)) { if (error) *error = profile.errorString(); return false; }
     const QByteArray bytes = profile.read(64 * 1024 + 1);
     if (bytes.size() > 64 * 1024) { if (error) *error = tr("The profile exceeds the 64 KiB limit."); return false; }
+    if (hostChecks && ExternalProbe::requiresUpgrade(QString::fromUtf8(bytes), capabilities_, validationExecutable_)) {
+        *error = tr("Update Core to use external internet check settings.");
+        return false;
+    }
     // hostChecks compares the profile with the running service's capabilities;
     // locating a Core problem in a rejected draft does not need it.
     const QString conflict = hostChecks ? routingCompatibilityError(QString::fromUtf8(bytes), capabilities_) : QString();

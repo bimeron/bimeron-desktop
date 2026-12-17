@@ -84,6 +84,7 @@ private:
     struct Rule { QString target; QString action; bool enabled = true; QString matcher = "CIDR"; int index = -1; bool editable = true; QString error; };
     Rule tableRule(int row) const;
     QJsonObject document(const QJsonArray &operations, QString *error) const;
+    QString probeInputError() const;
     QString documentText() const;
     QString routingError() const;
     QString matcherError(const QString &matcher) const;
@@ -171,6 +172,9 @@ private:
     QSpinBox *mtu_ = nullptr;
     QLineEdit *dns_ = nullptr;
     QPushButton *configureDoh_ = nullptr;
+    QCheckBox *probeAllowed_ = nullptr;
+    QPlainTextEdit *probeUrls_ = nullptr;
+    bool probeSupported_ = false;
     QString dohEndpoints_, dohBootstrap_;
     void editDoh();
     void refreshDohSummary();
