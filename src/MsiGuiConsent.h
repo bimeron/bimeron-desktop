@@ -96,11 +96,19 @@ inline QString history(const QString &operation, const QString &instance) {
     return QObject::tr("Recorded MSI outcome: %1. Recorded Core phase: %2.").arg(outcome, phase);
 }
 
+#ifdef BIMERON_MSI_CONSENT_TEST
+quint32 connectTestSource(QLocalSocket &socket);
+#endif
+
 inline QString prompt(QWidget *parent, const QString &operation, const QString &instance) {
     using namespace ControlServerIdentity;
     const auto unknown = QObject::tr("Core update outcome unknown");
     QLocalSocket socket;
+#ifdef BIMERON_MSI_CONSENT_TEST
+    const auto server = connectTestSource(socket);
+#else
     const auto server = connectSource(socket);
+#endif
     if (!server) return unknown;
     const auto queryId = QUuid::createUuid().toString(QUuid::Id128);
     const auto query = exchange(socket, MsiUpdateWire::guiFrame(MsiUpdateWire::GuiRequest::Query, queryId, operation, instance, false));

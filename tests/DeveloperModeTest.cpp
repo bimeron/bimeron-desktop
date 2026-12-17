@@ -641,6 +641,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::reconnectPolicyView();
         return 0;
     }
+    if (app.arguments().contains("--ssh-operation-check")) {
+        require(app.arguments().contains("--visual-check"), "SSH fixture requires isolated visual-check mode");
+        ConnectionManagementTest::sshAuthentication();
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--wintun-reset-check")) {
         require(app.arguments().contains("--visual-check"), "Wintun reset fixture requires visual-check mode");
@@ -670,6 +675,11 @@ int main(int argc, char **argv) {
         ConnectionManagementTest::connectedProfileSelection();
         ConnectionManagementTest::xraySubscriptionEdit();
         ConnectionManagementTest::xrayManagedHttps();
+        return 0;
+    }
+    if (app.arguments().contains("--shared-only")) {
+        require(app.arguments().contains("--visual-check"), "shared GeoData tests require isolated visual-check mode");
+        ConnectionManagementTest::sharedGeoDataPreparation();
         return 0;
     }
     if (packagedImport || app.arguments().contains("--xray-packaged-file")) {

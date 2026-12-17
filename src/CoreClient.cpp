@@ -60,7 +60,7 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
     QJsonObject body{{"version", 1}, {"id", requestId_}, {"command", command}};
     for (auto it = arguments.begin(); it != arguments.end(); ++it)
         body.insert(it.key(), it.value());
-    const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n';
+    QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n';
     if (payload.size() > 16 * 1024) {
         const QString message = tr("The core request exceeds the allowed size");
         emit failed(command, Failure::TooLarge, message);
@@ -68,10 +68,36 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         return false;
     }
 
+    QByteArray pendingStart;
+    QString startId;
+    const QString instance = arguments.value("instance").toString();
+    if (arguments.contains("socks_auth")) {
+        const auto auth = arguments.value("socks_auth").toObject();
+        const auto validCredential = [](const QJsonValue &value) {
+            const QString text = value.toString();
+            return !text.isEmpty() && text.toUtf8().size() <= 255
+                && QString::fromUtf8(text.toUtf8()) == text;
+        };
+        if (command != "start" || instance.isEmpty() || auth.size() != 2
+            || !validCredential(auth.value("username")) || !validCredential(auth.value("password"))
+            || arguments.contains("id") || arguments.contains("command") || arguments.contains("version")) {
+            const QString message = tr("Invalid authenticated Core start request");
+            emit failed(command, Failure::InvalidResponse, message);
+            emit unavailable(message);
+            return false;
+        }
+        pendingStart.swap(payload);
+        startId = requestId_;
+        requestId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).left(32);
+        const QJsonObject hello{{"version", 1}, {"id", requestId_}, {"command", "hello"},
+                                {"socks_auth_start_v1", true}};
+        payload = QJsonDocument(hello).toJson(QJsonDocument::Compact) + '\n';
+    }
+
     socket_ = new QLocalSocket(this);
     auto *current = socket_;
     current->setReadBufferSize(256 * 1024 + 1);
-    connect(current, &QLocalSocket::readyRead, this, [this, current] {
+    connect(current, &QLocalSocket::readyRead, this, [this, current, pendingStart, startId, instance]() mutable {
         if (socket_ != current) return;
         input_ += current->readAll();
         if (input_.size() > 256 * 1024) {
@@ -96,6 +122,26 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
             finishError(tr("Incompatible response from core"), Failure::InvalidResponse);
             return;
         }
+        if (!pendingStart.isEmpty()) {
+            const auto capabilities = response.value("capabilities").toObject();
+            if (response.contains("error") || response.value("instance") != QJsonValue(instance)
+                || capabilities.value("socks_auth_start_v1") != QJsonValue(1)
+                || response.value("socks_auth_start_v1") != QJsonValue(true)
+                || input_.size() != lf + 1 || current->state() != QLocalSocket::ConnectedState) {
+                finishError(tr("Core did not confirm authenticated start"), Failure::Incompatible);
+                return;
+            }
+            input_.clear();
+            requestId_ = startId;
+            QByteArray frame;
+            frame.swap(pendingStart);
+            if (current->write(frame) != frame.size()) {
+                finishError(tr("Core unavailable"));
+                return;
+            }
+            current->flush();
+            return;
+        }
         const QString command = command_;
         socket_->disconnect(this);
         socket_->deleteLater();
@@ -107,9 +153,8 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
             finishError(error == QLocalSocket::SocketAccessError ? tr("Access to Core was denied") : tr("Core unavailable"),
                         error == QLocalSocket::SocketAccessError ? Failure::AccessDenied : Failure::Transport);
     });
-    const QString requestId = requestId_;
-    QTimer::singleShot(timeoutMs, this, [this, current, requestId] {
-        if (socket_ == current && requestId_ == requestId)
+    QTimer::singleShot(timeoutMs, current, [this, current] {
+        if (socket_ == current)
             finishError(tr("Core did not respond in time"), Failure::Timeout);
     });
     connectVerified(current, payload, timeoutMs);
