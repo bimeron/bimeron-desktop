@@ -1638,6 +1638,12 @@ static void geodataBridgeRegressions(const QString &directory) {
     target->actions().first()->trigger();
     require(target->property("groupIds").toString() == "youtube,!unknown,github");
     require(status->text().contains("!unknown"));
+    const QString beforeRename = editor.configText();
+    auto *name = editor.findChild<ProfileNameEdit *>("profileName");
+    require(name);
+    name->setText("Unsaved routing profile");
+    const QString configBeforeCancel = editor.configText();
+    require(configBeforeCancel != beforeRename && configBeforeCancel.contains("Name = Unsaved routing profile"));
     const QString beforeCancel = target->property("groupIds").toString();
     QTimer::singleShot(0, [&] {
         auto *popup = qobject_cast<QDialog *>(QApplication::activeModalWidget()); require(popup);
@@ -1648,6 +1654,7 @@ static void geodataBridgeRegressions(const QString &directory) {
     });
     target->actions().first()->trigger();
     require(target->property("groupIds").toString() == beforeCancel);
+    require(editor.configText() == configBeforeCancel);
 
     auto *geoType = qobject_cast<QComboBox *>(table->cellWidget(0, 1));
     geoType->setCurrentIndex(geoType->findData("GeoIP"));
@@ -2536,6 +2543,12 @@ int main(int argc, char **argv) {
 
     if (!QtPlatformPreflight::requestedPlatformAvailable()) return 1;
     QApplication app(argc, argv);
+    QTemporaryDir temporary;
+    QCoreApplication::setOrganizationName("BimeronTest");
+    require(temporary.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temporary.path());
+    QSettings().setValue("geodata/paths", QVariantMap{{"geoip", "geoip.dat"}, {"geosite", "geosite.dat"}});
     {
         DnsAddressEdit ordinary(true), bootstrap(false);
         const auto paste = [](QLineEdit &edit) {
@@ -2884,7 +2897,6 @@ int main(int argc, char **argv) {
     }
     if (app.arguments().size() == 3 && app.arguments().at(1) == "--permission-fixture")
         return ProfileStore::writeConfig(app.arguments().at(2), "synthetic permission fixture") ? 0 : 1;
-    QTemporaryDir temporary;
 
     {
         ProfileEditorDialog draft({}, {}, nullptr, {}, {}, {}, true);
@@ -2963,10 +2975,6 @@ int main(int argc, char **argv) {
     }
     vmessTransports(temporary.path());
     accessConversion();
-    require(temporary.isValid());
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temporary.path());
-    QSettings().setValue("geodata/paths", QVariantMap{{"geoip", "geoip.dat"}, {"geosite", "geosite.dat"}});
     geodataBridgeRegressions(temporary.path());
     const QJsonObject geoCaps{{"ip_split", true}, {"domain_split", true}, {"geoip_split", true},
         {"geosite_split", true}, {"geodata_schema", "v2ray-protobuf"}};
