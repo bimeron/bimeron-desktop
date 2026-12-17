@@ -1,4 +1,5 @@
 #include "ProfileEditorDialog.h"
+#include "LocalSocksAuthForm.h"
 #include "ProfileTextEdit.h"
 #include "RoutingCompatibility.h"
 #include "ProfileFlag.h"
@@ -502,10 +503,15 @@ void ProfileNameEdit::renderFlags() {
     }
 }
 
+bool ProfileEditorDialog::hasManualSocksAuth(const QString &text) {
+    return !valueFor(text, "Interface", "ListenUsername").isEmpty()
+        || !valueFor(text, "Interface", "ListenPassword").isEmpty();
+}
+
 ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject &capabilities, QWidget *parent,
                                          std::function<bool(const QString &, CoreFailure *)> validateRaw,
                                          const QString &coreExecutable, const QString &profilePath, bool create,
-                                         const std::optional<QString> &wireGuardText)
+                                         const std::optional<QString> &wireGuardText, LocalSocksAuthBinding *authBinding, bool secureStart)
     : QDialog(parent), coreExecutable_(coreExecutable), profilePath_(profilePath), capabilities_(capabilities),
       originalText_(text), validateRaw_(validateRaw) {
     creating_ = freshDraft_ = create;
@@ -787,6 +793,10 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     generalForm->addRow(tr("Plugin options"), ssPluginOpts_);
     generalForm->addRow(tr("Mode"), mode_);
     generalForm->addRow(tr("SOCKS5 address"), listen_);
+    const auto item = authBinding ? authBinding->active() : std::nullopt;
+    auto *localAuth = new LocalSocksAuthForm(hasManualSocksAuth(text), item && !item->isNull(),
+        secureStart && item ? LocalSocksAuthForm::bind(*authBinding, *item) : LocalSocksAuthForm::Store{});
+    generalForm->addRow(localAuth);
     auto *keyLabel = qobject_cast<QLabel *>(generalForm->labelForField(keyRow));
     if (routingHasSection(text, "IKEv2")) {
         auto *nativeGeneralScroll = new QScrollArea;
@@ -1098,7 +1108,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     buttons->button(QDialogButtonBox::Save)->setText(tr("Save"));
     buttons->button(QDialogButtonBox::Save)->setDefault(true);
     buttons->button(QDialogButtonBox::Cancel)->setText(tr("Cancel"));
-    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, localAuth] {
         if (native_ && nativeAuthPreview_) return;
         if (rawOnly_ && !isWireGuard() && tabs_->currentIndex() != tabs_->count() - 1) {
             tabs_->setCurrentIndex(tabs_->count() - 1);
@@ -1135,6 +1145,13 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
                 tr("Initial connection bootstrap is unprotected. Native protection blocks ordinary LAN access. A crash or failed cleanup can retain WFP and DNS protection and leave this computer offline until explicit administrative recovery. Enable it?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
         }
+        if (localAuth->changed() && draft != originalText_) {
+            QMessageBox::warning(this, tr("Error"), tr("Save profile edits and credential changes separately."));
+            return;
+        }
+        const bool credentialsChanged = localAuth->changed();
+        if (!localAuth->save()) return;
+        credentialsOnly_ = credentialsChanged;
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &ProfileEditorDialog::reject);
@@ -1530,7 +1547,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     });
     refreshControls_ = [updateKeyControls, updateSourceLock] { updateKeyControls(); updateSourceLock(); };
     refreshControls_();
-    const auto updateModeControls = [this, killSwitchSupported](bool interactive) {
+    const auto updateModeControls = [this, killSwitchSupported, localAuth](bool interactive) {
         bool vpnMode = mode_->currentData().toString() == "vpn";
         if (interactive && !vpnMode && (ipv6_->currentData().toString() == "disable" || killSwitch_->isChecked())) {
             QStringList changes;
@@ -1548,6 +1565,7 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
             }
         }
         listen_->setEnabled(!vpnMode);
+        localAuth->setVisible(!vpnMode && !wireGuard_);
         ipv6_->setEnabled(vpnMode);
         killSwitch_->setEnabled(vpnMode && killSwitchSupported);
     };
