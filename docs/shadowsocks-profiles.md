@@ -26,3 +26,5 @@ Windows amd64 and Linux amd64 passed all three existing CTest executables. Windo
 EN/RU editor fixture renders at 100% and 150% fit the fields and buttons with credentials masked. Generate a synthetic preview with `profile-vless-test --ss-preview <image.png> en|ru` and `QT_SCALE_FACTOR=1|1.5`. These fixtures do not include application resources/styles and do not replace installed-package appearance checks.
 
 Diff review checked source preservation, unknown-plugin Raw protection, Prefix conflicts, option omission and secret handling. No data-plane or polling change requires a benchmark. Live WS/WSS/obfs connectivity, VPN DNS/UDP policy, native ARM64 tests and release compatibility remain unverified. No package or release was produced.
+
+When Core advertises SSConf redirect consent, a manual connection asks before following a redirect to a different HTTPS origin. Review the source and destination before allowing the request. Declining or closing the prompt ends the attempt. Background connections never open this prompt.
