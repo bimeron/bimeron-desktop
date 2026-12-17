@@ -250,6 +250,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME internet-reachability-test COMMAND developer-mode-test --visual-check --internet-reachability-test)
     set_tests_properties(internet-reachability-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_test(NAME ssconf-consent-test COMMAND developer-mode-test --visual-check --ssconf-consent-test)
+    set_tests_properties(ssconf-consent-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_test(NAME developer-mode-test COMMAND developer-mode-test --visual-check)
     if(WIN32)
         target_compile_definitions(developer-mode-test PRIVATE BIMERON_MSI_CONSENT_TEST)
@@ -358,6 +360,13 @@ if(BUILD_TESTING)
         find_package(Python3 COMPONENTS Interpreter QUIET)
     endif()
     if(Python3_Interpreter_FOUND)
+        find_program(BIMERON_TEST_OPENSSL openssl)
+        if(BIMERON_TEST_OPENSSL)
+            add_test(NAME xray-redirect-test COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/xray_redirect_fixture.py"
+                "$<TARGET_FILE:developer-mode-test>" --openssl "${BIMERON_TEST_OPENSSL}")
+            set_tests_properties(xray-redirect-test PROPERTIES TIMEOUT 270)
+        endif()
         add_test(NAME repair-payload-test COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/RepairPayloadNegativeTest.py")
         add_test(NAME msi-inventory-test
             COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_msi_inventory.py

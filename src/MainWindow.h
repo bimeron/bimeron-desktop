@@ -167,7 +167,14 @@ private:
     void updateConnectionButton();
     void initTray();
     void rebuildTrayMenu();
-    bool startProfile(int row, QJsonObject resume = {});
+    bool startProfile(int row, QJsonObject resume = {}, bool manual = false, QString consent = {});
+    void clearSSConf();
+    void requestStatus();
+    void handleSSConfStatus(const QJsonObject &status);
+    QString ssconfOperation_, ssconfPath_, ssconfInstance_, ssconfReadyConsent_;
+    bool ssconfSent_ = false;
+    QSet<QString> ssconfSeen_;
+    QPointer<QMessageBox> ssconfDialog_;
     // Explains why a profile cannot use its country/site rules now; empty when it can.
     QString geoDataBlocker(int row) const;
     // Validates path, ignoring rules of kinds whose shared database is unavailable.
@@ -337,6 +344,7 @@ private:
     CoreClient endpointPingClient_;
     CoreUpdater updater_{this};
     QList<Subscription> subscriptions_;
+    QHash<QUuid, QString> pendingSubscriptionConsent_;
     QTimer *subscriptionRefreshTimer_ = nullptr;
     int openSubscription_ = -1;
     int subscriptionReturnScroll_ = 0;
