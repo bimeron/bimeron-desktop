@@ -118,6 +118,7 @@ using DesktopSocksAuthBackend = LinuxLocalSocksAuthBackend;
 #include <QTime>
 #include <QTimeZone>
 #include <QToolButton>
+#include <QRandomGenerator>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
@@ -642,7 +643,7 @@ struct SubscriptionUpdateJob : QObject {
     SubscriptionRefresh refresh;
     std::optional<int> intervalHours;
     Subscription candidate;
-    QNetworkReply *reply = nullptr;
+    std::function<void()> stopDownload;
     QProcess *process = nullptr;
     QPointer<QDialog> progress;
 };
@@ -1087,6 +1088,7 @@ QWidget *MainWindow::profilesPage() {
     connect(qApp, &QApplication::focusChanged, profileList_, [this] { updateProfileActions(); });
     connect(profileList_->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::updateProfileActions);
     connect(profileList_, &QListWidget::currentRowChanged, this, [this] {
+        clearSSConf();
         nativeActions_.select({}, {}, {});
         updateProfileActions();
     });
@@ -2301,6 +2303,112 @@ QNetworkRequest subscriptionRequest(const QUrl &url) {
     return request;
 }
 
+// Each hop starts from a fresh request so credentials and Referer cannot be forwarded.
+class SubscriptionDownload : public QObject {
+public:
+    using QObject::QObject;
+    std::function<QDialog *()> progress;
+    std::function<bool()> current;
+    std::function<void()> consentRequired;
+    std::function<void(QByteArray, QString, bool)> finished;
+
+    void start(const QUrl &url) {
+        deadline.start();
+        QTimer::singleShot(20000, Qt::PreciseTimer, this, [this] { timeout(); });
+        request(url);
+    }
+
+    void stop() {
+        active = false;
+        if (question) question->hide();
+        if (reply && !reply->isFinished()) reply->abort();
+    }
+
+private:
+    QNetworkAccessManager network;
+    QPointer<QNetworkReply> reply;
+    QPointer<QMessageBox> question;
+    QElapsedTimer deadline;
+    QByteArray body;
+    int redirects = 0;
+    bool active = true;
+
+    void end(QString error = {}, bool needsConsent = false) {
+        if (!active) return;
+        stop();
+        finished(std::move(body), error, needsConsent);
+    }
+
+    void timeout() { end(tr("Subscription download timed out.")); }
+
+    void read() {
+        body += reply->read(XraySubscription::MaxBytes + 1 - body.size());
+        if (body.size() > XraySubscription::MaxBytes) end(tr("Subscription exceeds 4 MiB."));
+    }
+
+    void request(const QUrl &url) {
+        if (!active) return;
+        if (!current()) { end({}, true); return; }
+        if (deadline.elapsed() >= 20000) { timeout(); return; }
+        body.clear();
+        reply = network.get(subscriptionRequest(url));
+        reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
+        connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
+            if (!active || total <= 0 || !progress()) return;
+            auto *bar = progress()->findChild<QProgressBar *>();
+            bar->setRange(0, 1000);
+            bar->setValue(qRound(1000.0 * received / total));
+        });
+        connect(reply, &QNetworkReply::readyRead, this, [this] { if (active) read(); });
+        connect(reply, &QNetworkReply::finished, this, [this, url] {
+            if (!active) return;
+            if (deadline.elapsed() >= 20000) { timeout(); return; }
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const auto failure = tr("Could not download the subscription over HTTPS.");
+            if (reply->error() != QNetworkReply::NoError) { end(failure); return; }
+            read();
+            if (!active) return;
+            if (status >= 200 && status < 300) {
+                end(body.isEmpty() ? tr("The response must contain an Xray JSON object or nonempty array.") : QString{});
+                return;
+            }
+            const auto location = QUrl::fromEncoded(reply->rawHeader("Location"), QUrl::StrictMode);
+            const auto target = url.resolved(location);
+            if ((status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+                || location.isEmpty() || !location.isValid() || !XraySubscription::validUrl(target)
+                || ++redirects > 5) { end(failure); return; }
+            reply->deleteLater();
+            if (XraySubscription::sameHttpsOrigin(url, target)) {
+                request(target);
+                return;
+            }
+            if (!current()) { end({}, true); return; }
+            if (consentRequired) consentRequired();
+            auto *owner = progress();
+            if (!owner) { end({}, true); return; }
+            const auto origin = [](const QUrl &address) {
+                QUrl display;
+                display.setScheme("https");
+                display.setHost(address.host());
+                display.setPort(address.port(443));
+                return display.toString(QUrl::FullyEncoded);
+            };
+            question = new QMessageBox(QMessageBox::Question, tr("Subscription"),
+                tr("Allow a subscription request from %1 to %2?").arg(origin(url), origin(target)),
+                QMessageBox::Yes | QMessageBox::No, owner);
+            question->setTextFormat(Qt::PlainText);
+            question->setDefaultButton(QMessageBox::No);
+            question->setAttribute(Qt::WA_DeleteOnClose);
+            connect(question, &QDialog::finished, this, [this, target](int answer) {
+                if (!active) return;
+                if (answer == QMessageBox::Yes && progress() && current()) request(target);
+                else end({}, true);
+            });
+            question->open();
+        });
+    }
+};
+
 QByteArray readSubscription(QWidget *parent, const QString &location, bool remote, QString *error) {
     if (!remote) {
         const auto bytes = XraySubscription::readSourceFile(location);
@@ -2314,10 +2422,6 @@ QByteArray readSubscription(QWidget *parent, const QString &location, bool remot
         *error = QObject::tr("Enter an HTTPS URL without embedded credentials or a fragment.");
         return {};
     }
-    QNetworkAccessManager network;
-    const auto request = subscriptionRequest(url);
-    auto *reply = network.get(request);
-    reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
     QDialog progress(parent);
     progress.setWindowTitle(QObject::tr("Downloading subscription…"));
     progress.setWindowModality(Qt::WindowModal);
@@ -2333,43 +2437,20 @@ QByteArray readSubscription(QWidget *parent, const QString &location, bool remot
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &progress, &QDialog::reject);
-    QObject::connect(reply, &QNetworkReply::downloadProgress, &progress, [bar](qint64 received, qint64 total) {
-        if (total <= 0) return;
-        bar->setRange(0, 1000);
-        bar->setValue(qRound(1000.0 * received / total));
-    });
+    SubscriptionDownload download;
     QByteArray data;
-    bool tooLarge = false;
-    bool timedOut = false;
-    const auto read = [&] {
-        data += reply->read(XraySubscription::MaxBytes + 1 - data.size());
-        if (data.size() > XraySubscription::MaxBytes) {
-            tooLarge = true;
-            reply->abort();
-        }
-    };
-    progress.resize(440, progress.sizeHint().height());
-    QObject::connect(reply, &QNetworkReply::readyRead, &progress, read);
-    QObject::connect(reply, &QNetworkReply::finished, &progress, [&] {
-        if (!tooLarge && reply->error() == QNetworkReply::NoError) read();
+    download.progress = [&] { return &progress; };
+    download.current = [&] { return progress.isVisible(); };
+    download.finished = [&](QByteArray bytes, QString failure, bool cancelled) {
+        *error = failure;
+        if (!cancelled && failure.isEmpty()) data = std::move(bytes);
         progress.accept();
-    });
-    QTimer::singleShot(20000, Qt::PreciseTimer, &progress, [&] {
-        timedOut = true;
-        reply->abort();
-    });
-    if (progress.exec() != QDialog::Accepted) {
-        if (!reply->isFinished()) reply->abort();
-        return {};
-    }
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (tooLarge) *error = QObject::tr("Subscription exceeds 4 MiB.");
-    else if (timedOut) *error = QObject::tr("Subscription download timed out.");
-    else if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
-        *error = QObject::tr("Could not download the subscription over HTTPS.");
-    else if (!data.isEmpty()) return data;
-    else *error = QObject::tr("The response must contain an Xray JSON object or nonempty array.");
-    return {};
+    };
+    QTimer::singleShot(0, &progress, [&] { download.start(url); });
+    progress.resize(440, progress.sizeHint().height());
+    progress.exec();
+    download.stop();
+    return data;
 }
 }
 
@@ -2582,6 +2663,10 @@ void MainWindow::renderSubscriptionRow(QListWidgetItem *item, const Subscription
         item->setToolTip(source.location.isEmpty() ? tr("Press Right to open the list.")
             : tr("Press Right to open the list or F5 to refresh."));
     }
+    if (source.remote && pendingSubscriptionConsent_.value(source.runtimeId) == source.location) {
+        const auto hint = tr("Press F5 to review the subscription redirect.");
+        setProfileRowText(item, source.name, hint);
+    }
 }
 
 void MainWindow::openSubscription(int index) {
@@ -2640,6 +2725,11 @@ bool MainWindow::saveSubscriptions(QList<Subscription> sources, QString *feedbac
         else QMessageBox::warning(this, tr("Subscription"), error);
         return false;
     }
+    pendingSubscriptionConsent_.removeIf([&](const std::pair<const QUuid &, QString &> &entry) {
+        return std::none_of(sources.cbegin(), sources.cend(), [&](const Subscription &source) {
+            return source.runtimeId == entry.first && source.location == entry.second;
+        });
+    });
     subscriptions_ = std::move(sources);
     scheduleSubscriptionRefresh();
     return true;
@@ -2660,6 +2750,7 @@ void MainWindow::runScheduledSubscriptionRefresh() {
         if (!source.remote || !SubscriptionRefresh::validInterval(refresh.intervalHours)
             || refresh.intervalHours == 0 || !XraySubscription::validUrl(QUrl(source.location, QUrl::StrictMode)))
             continue;
+        if (pendingSubscriptionConsent_.value(source.runtimeId) == source.location) continue;
         const auto due = refresh.nextDue.isValid() ? refresh.nextDue : now;
         if (next < 0 || due < deadline) {
             next = i;
@@ -2678,6 +2769,10 @@ void MainWindow::runScheduledSubscriptionRefresh() {
     startSubscriptionUpdate(int(next), location, nullptr,
         [this, id = source.runtimeId, location, refresh = source.refresh](
             const QString &error, bool, bool, bool cancelled) {
+            if (pendingSubscriptionConsent_.value(id) == location) {
+                scheduleSubscriptionRefresh();
+                return;
+            }
             if (cancelled) {
                 subscriptionRefreshTimer_->start(1000);
                 return;
@@ -2856,10 +2951,7 @@ void MainWindow::finishSubscriptionUpdate(const QString &error, bool changed, bo
     if (!job) return;
     subscriptionUpdate_ = nullptr;
     const auto observers = std::move(job->observers);
-    if (job->reply) {
-        job->reply->disconnect(job);
-        if (!job->reply->isFinished()) job->reply->abort();
-    }
+    if (job->stopDownload) job->stopDownload();
     if (job->progress) {
         job->progress->hide();
         job->progress->deleteLater();
@@ -2978,7 +3070,8 @@ MainWindow::SubscriptionUpdateStart MainWindow::startSubscriptionUpdate(int inde
                         if (intervalHours) updated.refresh.intervalHours = *intervalHours;
                         updated.refresh.recordSuccess(QDateTime::currentDateTimeUtc());
                     }
-                    if (saveSubscriptions(std::move(sources), &error) && changed) {
+                    if (saveSubscriptions(std::move(sources), &error)
+                        && (pendingSubscriptionConsent_.remove(job->sourceId) || changed)) {
                         renderSubscriptionRow(profileList_->item(profiles_.size() + row), subscriptions_.at(row));
                         if (openSubscription_ == row) renderOpenSubscription();
                         updateConnectionButton();
@@ -3044,41 +3137,35 @@ MainWindow::SubscriptionUpdateStart MainWindow::startSubscriptionUpdate(int inde
         return Start::Started;
     }
 
-    auto *network = new QNetworkAccessManager(job);
-    auto *reply = network->get(subscriptionRequest(url));
-    job->reply = reply;
-    reply->setReadBufferSize(XraySubscription::MaxBytes + 1);
-    connect(reply, &QNetworkReply::downloadProgress, job, [job](qint64 received, qint64 total) {
-        if (total <= 0 || !job->progress) return;
-        auto *bar = job->progress->findChild<QProgressBar *>();
-        bar->setRange(0, 1000);
-        bar->setValue(qRound(1000.0 * received / total));
-    });
-    const auto read = [job, reply] {
-        auto &data = job->candidate.payload;
-        data += reply->read(XraySubscription::MaxBytes + 1 - data.size());
+    auto *download = new SubscriptionDownload(job);
+    job->stopDownload = [download] { download->stop(); };
+    download->progress = [job] { return job->progress.data(); };
+    download->current = [this, job, oldLocation] {
+        return subscriptionUpdate_ == job && std::any_of(subscriptions_.cbegin(), subscriptions_.cend(),
+            [&](const Subscription &saved) { return saved.runtimeId == job->sourceId
+                && saved.location == oldLocation && saved.refresh == job->refresh; });
     };
-    connect(reply, &QNetworkReply::readyRead, job, [this, job, read, complete] {
-        read();
-        if (job->candidate.payload.size() > XraySubscription::MaxBytes)
-            complete(tr("Subscription exceeds 4 MiB."));
-    });
-    connect(reply, &QNetworkReply::finished, job, [this, job, reply, read, validate, complete] {
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
-            complete(tr("Could not download the subscription over HTTPS."));
-            return;
+    download->consentRequired = [this, job, oldLocation] {
+        if (job->location != oldLocation) return;
+        pendingSubscriptionConsent_.insert(job->sourceId, oldLocation);
+        for (int i = 0; i < subscriptions_.size(); ++i) {
+            if (subscriptions_[i].runtimeId != job->sourceId) continue;
+            if (auto *item = profileList_->item(profiles_.size() + i))
+                renderSubscriptionRow(item, subscriptions_[i]);
+            break;
         }
-        read();
-        if (job->candidate.payload.size() > XraySubscription::MaxBytes)
-            complete(tr("Subscription exceeds 4 MiB."));
-        else if (job->candidate.payload.isEmpty())
-            complete(tr("The response must contain an Xray JSON object or nonempty array."));
-        else validate();
-    });
-    QTimer::singleShot(20000, Qt::PreciseTimer, reply, [this, job, reply, complete] {
-        if (subscriptionUpdate_ == job && !reply->isFinished()) complete(tr("Subscription download timed out."));
-    });
+    };
+    download->finished = [this, job, validate, complete](QByteArray bytes, QString error, bool cancelled) {
+        if (subscriptionUpdate_ != job) return;
+        if (cancelled) {
+            finishSubscriptionUpdate();
+        } else if (!error.isEmpty()) complete(error);
+        else {
+            job->candidate.payload = std::move(bytes);
+            validate();
+        }
+    };
+    download->start(url);
     return Start::Started;
 }
 
@@ -4346,6 +4433,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     networkHintLabel_->hide();
     endSSHOperation();
     sshAuthSupported_ = true;
+    clearSSConf();
     ++connectionGeneration_;
     if (validationProcess_) {
         discardProcess(validationProcess_, this);
@@ -4538,6 +4626,7 @@ void MainWindow::toggleConnection() {
     const int row = profileList_->currentItem() && profileList_->currentItem()->isSelected()
         && profileList_->currentRow() < profiles_.size() ? profileList_->currentRow() : -1;
     if (state_ == "unknown" || state_ == "stopping") return;
+    clearSSConf();
     autoConnectAttempted_ = true;
     const bool held = reconnectView_.holdDisconnect;
     const bool active = held || sessionActive_ || state_ == "connected" || state_ == "connecting"
@@ -4554,11 +4643,71 @@ void MainWindow::toggleConnection() {
     } else if (source >= 0) {
         startSubscription(source);
     } else if (row >= 0 && !cleanupBlocked_) {
-        startProfile(row);
+        startProfile(row, {}, true);
     }
 }
 
-bool MainWindow::startProfile(int row, QJsonObject resume) {
+void MainWindow::requestStatus() {
+    core_.request("status", !ssconfSent_ ? QJsonObject{} : QJsonObject{{"ssconf_operation", ssconfOperation_}});
+}
+
+void MainWindow::clearSSConf() {
+    if (!ssconfOperation_.isEmpty() && !startReadyPath_.isEmpty()) {
+        startReadyPath_.clear();
+        operation_.clear();
+    }
+    ssconfSent_ = false;
+    ssconfOperation_.clear();
+    ssconfPath_.clear();
+    ssconfSeen_.clear();
+    ssconfInstance_.clear();
+    ssconfReadyConsent_.clear();
+    if (ssconfDialog_) ssconfDialog_->reject();
+}
+
+void MainWindow::handleSSConfStatus(const QJsonObject &status) {
+    if (!ssconfSent_) return;
+    if (instance_ != ssconfInstance_ || state_ == "disconnected") {
+        clearSSConf();
+        return;
+    }
+    if (state_ != "failed") return;
+    const auto challenge = status.value("SSConfConsent").toObject();
+    const QString id = challenge.value("id").toString();
+    const QString from = challenge.value("from").toString(), to = challenge.value("to").toString();
+    const auto origin = [](const QString &value) {
+        const QUrl url(value, QUrl::StrictMode);
+        return url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
+            && !url.authority().contains('@') && url.path().isEmpty() && !url.hasQuery() && !url.hasFragment();
+    };
+    if (status.value("LastError") != QJsonValue("ssconf_redirect_consent_required")
+        || id.isEmpty() || !origin(from) || !origin(to)) {
+        clearSSConf();
+        return;
+    }
+    if (ssconfSeen_.contains(id)) return;
+    if (ssconfDialog_) { clearSSConf(); return; }
+    ssconfSeen_.insert(id);
+    const auto operation = ssconfOperation_;
+    auto *box = new QMessageBox(QMessageBox::Question, tr("SSConf redirect"),
+        tr("Allow an SSConf request from %1 to %2?").arg(from, to), QMessageBox::Yes | QMessageBox::No, this);
+    ssconfDialog_ = box;
+    box->setTextFormat(Qt::PlainText);
+    box->setDefaultButton(QMessageBox::No);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    connect(box, &QDialog::finished, this, [this, operation, id](int result) {
+        ssconfDialog_.clear();
+        if (ssconfOperation_ != operation) return;
+        const int row = profileList_->currentRow();
+        if (result != QMessageBox::Yes || row < 0 || row >= profiles_.size()
+            || !profileList_->currentItem()->isSelected() || QFileInfo(profiles_[row].path).absoluteFilePath() != ssconfPath_
+            || !startProfile(row, {}, true, id)) clearSSConf();
+    });
+    box->open();
+}
+
+bool MainWindow::startProfile(int row, QJsonObject resume, bool manual, QString consent) {
+    if (consent.isEmpty()) clearSSConf();
     if (controlBlocked() || !helloReady_ || statusNeeded_ || !operation_.isEmpty()
         || (cleanupBlocked_ && (resume.isEmpty() || resume != updateResidual_))
         || nativeSession_ || sessionActive_ || (state_ != "disconnected" && state_ != "failed")) return false;
@@ -4674,6 +4823,15 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
     const QString path = QFileInfo(profiles_[row].path).absoluteFilePath();
     const QString executable = validationExecutable_;
     const quint64 generation = connectionGeneration_;
+    if (manual && consent.isEmpty() && capabilities_.value("ssconfRedirectConsent") == QJsonValue(1)
+        && !instance_.isEmpty()) {
+        quint32 random[8];
+        QRandomGenerator::system()->fillRange(random);
+        ssconfOperation_ = QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(random), sizeof(random)).toHex());
+        ssconfInstance_ = instance_;
+        ssconfPath_ = path;
+    }
+    const QString operation = ssconfOperation_;
     operation_ = "validate";
     updateConnectionButton();
     auto *process = new QProcess(this);
@@ -4691,7 +4849,7 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
     connect(process, &QProcess::readyReadStandardError, this, [process] { process->readAllStandardError(); });
     const auto sharedPaths = GeoDataSelection::instance()->paths();
     const auto finished = [this, process, path, generation, profileBytes, geoValidation, sharedPaths,
-                           wireGuardFile, wireGuardData, keyReference, resume](int code, QProcess::ExitStatus status) {
+                           wireGuardFile, wireGuardData, keyReference, resume, operation, consent](int code, QProcess::ExitStatus status) {
         if (validationProcess_ != process || generation != connectionGeneration_) return;
         validationProcess_ = nullptr;
         process->deleteLater();
@@ -4708,12 +4866,13 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
             if (!reconnectResultProfileId_.isEmpty())
                 reportCoreUpdateResult(tr("Core was updated, but profile validation failed; reconnection was canceled"));
             reconnectResultProfileId_.clear();
-        } else if (unchanged && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
+        } else if (unchanged && operation == ssconfOperation_ && !controlBlocked() && helloReady_ && !statusNeeded_ && !sessionActive_
                    && (resume.isEmpty() ? !cleanupBlocked_ : resume == updateResidual_)
                    && (state_ == "disconnected" || state_ == "failed")) {
             for (const auto &profile : profiles_) {
                 if (QFileInfo(profile.path).absoluteFilePath() == path && QFileInfo::exists(path)) {
                     startReadyPath_ = path;
+                    ssconfReadyConsent_ = consent;
                     startWireGuardData_ = wireGuardFile ? wireGuardData : QByteArray();
                     startReadyResume_ = resume;
                     startReadyXray_ = false;
@@ -4727,8 +4886,10 @@ bool MainWindow::startProfile(int row, QJsonObject resume) {
             reconnectResultProfileId_.clear();
             reportCoreUpdateResult(tr("Core was updated, but reconnection was canceled"));
         }
-        if (startReadyPath_.isEmpty())
+        if (startReadyPath_.isEmpty()) {
+            clearSSConf();
             finishGeoDataReconnect(tr("GeoData reconnection failed during profile validation"));
+        }
         updateConnectionButton();
         poll();
     };
@@ -4756,7 +4917,7 @@ void MainWindow::poll() {
     if (availabilityIpcCheckQueued_) {
         availabilityIpcCheckQueued_ = false;
         statusNeeded_ = true;
-        if (helloReady_) core_.request("status");
+        if (helloReady_) requestStatus();
         else requestHello();
         return;
     }
@@ -4771,7 +4932,7 @@ void MainWindow::poll() {
     }
     if (stopRequested_ && !nativeSession_) {
         if (!geoDataStopSessionId_.isEmpty() && statusNeeded_) {
-            core_.request("status");
+            requestStatus();
             return;
         }
         endSSHOperation();
@@ -4822,7 +4983,7 @@ void MainWindow::poll() {
             return;
         }
     }
-    if (statusNeeded_) { core_.request("status"); return; }
+    if (statusNeeded_) { requestStatus(); return; }
     if (!startReadyPath_.isEmpty()) {
         const QString path = startReadyPath_;
         startReadyPath_.clear();
@@ -4867,6 +5028,13 @@ void MainWindow::poll() {
             if (resume.isEmpty()) {
                 if (request.contains("socks_auth") || xray || (!wireGuardData.isEmpty() && daemonSessionGuards_ && !instance_.isEmpty()))
                     request.insert("instance", instance_);
+                if (!xray && !ssconfOperation_.isEmpty() && ssconfPath_ == path && ssconfInstance_ == instance_) {
+                    request.insert("instance", instance_);
+                    ssconfSent_ = true;
+                    request.insert("ssconf_operation", ssconfOperation_);
+                    if (!ssconfReadyConsent_.isEmpty())
+                        request.insert("ssconf_consent_id", std::exchange(ssconfReadyConsent_, QString()));
+                }
                 beginSSHOperation(request);
                 core_.request("start", request, 120000);
             } else {
@@ -4877,6 +5045,7 @@ void MainWindow::poll() {
             }
         } else {
             operation_.clear();
+            clearSSConf();
             finishGeoDataReconnect(tr("GeoData reconnection canceled before starting the updated profile"));
             if (!reconnectResultProfileId_.isEmpty()) {
                 reconnectResultProfileId_.clear();
@@ -4907,7 +5076,7 @@ void MainWindow::poll() {
     if (pollDiagnostics(now)) return;
     if (now >= nextStatus_) {
         nextStatus_ = now + 2000;
-        core_.request("status");
+        requestStatus();
     } else if (now >= nextEvents_) {
         nextEvents_ = now + 1000;
         core_.request("events", {{"after", static_cast<qint64>(eventCursor_)}});
@@ -5339,6 +5508,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         if (error == "ssh_client_update_required") appendLog(tr("Update Bimeron Desktop to use interactive SSH authentication."));
     }
     handleStatus(status);
+    if (state_ == "connected" || state_ == "reconnecting" || state_ == "stopping") clearSSConf();
     handleDiagnosticGeneration(command, status, response);
 #ifdef Q_OS_WIN
     if (command == "get_wintun_adapter_mode" || command == "set_wintun_adapter_mode") {
@@ -5475,7 +5645,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 if (profiles_[row].path == path && (geoDataReconnectProfileId_.isEmpty()
                     || profiles_[row].id == geoDataReconnectProfileId_)) {
                     profileList_->setCurrentRow(row);
-                    starting = startProfile(row);
+                    starting = startProfile(row, {}, geoDataReconnectProfileId_.isEmpty());
                     break;
                 }
             }
@@ -5545,7 +5715,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
             appendLog(safeCoreEvent(event.value("Code").toString(), event.value("Message").toString()));
         }
     }
-    if (command == "status" && error.isEmpty()) completeSynchronization();
+    if (command == "status" && error.isEmpty()) {
+        if (operation_.isEmpty()) handleSSConfStatus(status);
+        completeSynchronization();
+    }
     updateConnectionButton();
     if (trayMenu_ && wasReady != (helloReady_ && !statusNeeded_ && operation_.isEmpty())) rebuildTrayMenu();
     if (statusNeeded_ || availabilityIpcCheckQueued_ || stopRequested_ || !startReadyPath_.isEmpty())
@@ -7283,7 +7456,7 @@ bool MainWindow::retryCoreAvailability() {
     }
     refreshServiceStatus();
     if (availabilityIpcCheckPending_ && !availabilityIpcCheckQueued_) {
-        if (helloReady_) core_.request("status");
+        if (helloReady_) requestStatus();
         else requestHello();
     }
     updateCoreAvailability();
@@ -8415,6 +8588,7 @@ void MainWindow::hideEvent(QHideEvent *event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    clearSSConf();
     cancelCoreManagementOpen();
     if (tray_ && tray_->isVisible() && !quitRequested_) {
         hide();

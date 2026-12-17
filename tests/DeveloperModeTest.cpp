@@ -652,6 +652,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (app.arguments().contains("--ssconf-consent-test")) {
+        require(app.arguments().contains("--visual-check"), "SSConf test requires isolated visual-check mode");
+        ConnectionManagementTest::ssconfConsent();
+        return 0;
+    }
     if (app.arguments().contains("--wireguard-runtime-test")) {
         require(app.arguments().contains("--visual-check"), "WireGuard runtime tests require isolated visual-check mode");
         ConnectionManagementTest::wireGuardReservedRuntime();
@@ -661,6 +666,10 @@ int main(int argc, char **argv) {
         require(app.arguments().contains("--visual-check"), "service and ping tests require isolated visual-check mode");
         ConnectionManagementTest::endpointPingLayout();
         ConnectionManagementTest::serviceManagementFreshCheck();
+        return 0;
+    }
+    if (app.arguments().contains("--xray-redirect-test")) {
+        ConnectionManagementTest::xrayHttpsRedirects();
         return 0;
     }
     const bool packagedImport = app.arguments().contains("--xray-packaged-import");
