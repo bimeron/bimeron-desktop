@@ -248,6 +248,8 @@ if(BUILD_TESTING)
     if(WIN32)
         target_link_libraries(developer-mode-test PRIVATE advapi32 shell32 ole32 bcrypt uuid)
     endif()
+    add_test(NAME ssconf-consent-test COMMAND developer-mode-test --visual-check --ssconf-consent-test)
+    set_tests_properties(ssconf-consent-test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_test(NAME developer-mode-test COMMAND developer-mode-test --visual-check)
     if(WIN32)
         set_tests_properties(developer-mode-test PROPERTIES TIMEOUT 120)
@@ -357,6 +359,13 @@ if(BUILD_TESTING)
         find_package(Python3 COMPONENTS Interpreter QUIET)
     endif()
     if(Python3_Interpreter_FOUND)
+        find_program(BIMERON_TEST_OPENSSL openssl)
+        if(BIMERON_TEST_OPENSSL)
+            add_test(NAME xray-redirect-test COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/xray_redirect_fixture.py"
+                "$<TARGET_FILE:developer-mode-test>" --openssl "${BIMERON_TEST_OPENSSL}")
+            set_tests_properties(xray-redirect-test PROPERTIES TIMEOUT 270)
+        endif()
         add_test(NAME repair-payload-test COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/RepairPayloadNegativeTest.py")
         add_test(NAME msi-inventory-test
             COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_msi_inventory.py

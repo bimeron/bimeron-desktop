@@ -1,5 +1,9 @@
 {
   "Bimeron could not verify the previous DNS change. Automatic recovery left the current settings in place. Check the tunnel adapter’s DNS settings before reconnecting.": "Bimeron не смог подтвердить предыдущее изменение DNS. При восстановлении текущие настройки сохранились. Перед подключением проверьте настройки DNS туннельного адаптера.",
+  "SSConf redirect": "Перенаправление SSConf",
+  "Allow an SSConf request from %1 to %2?": "Разрешить переход SSConf с %1 на %2?",
+  "Allow a subscription request from %1 to %2?": "Разрешить переход подписки с %1 на %2?",
+  "Press F5 to review the subscription redirect.": "Нажмите F5, чтобы подтвердить перенаправление подписки.",
   "Close this window and open it again to check the current status.": "Закройте окно и откройте его снова, чтобы проверить текущее состояние.",
   "Open this window again after the operation finishes.": "Откройте окно снова после завершения операции.",
   "Check the Windows service status and event log.": "Проверьте состояние службы и журнал событий Windows.",
