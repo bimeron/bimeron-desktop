@@ -43,13 +43,14 @@ jobs:
       - name: Exercise libsecret in a temporary keyring
         if: runner.environment == 'github-hosted' && matrix.arch == 'amd64'
         env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BIMERON_STORE_SMOKE: '1'
         run: |
-          export HOME="$(mktemp -d "$RUNNER_TEMP/keyring.XXXXXXXX")"
-          trap 'rm -rf -- "$HOME"' EXIT
-          export XDG_RUNTIME_DIR="$HOME/run" XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config"
+          keyring_home="$(mktemp -d "$RUNNER_TEMP/keyring.XXXXXXXX")"
+          trap 'rm -rf -- "$keyring_home"' EXIT
+          export XDG_RUNTIME_DIR="$keyring_home/run" XDG_DATA_HOME="$keyring_home/data" XDG_CONFIG_HOME="$keyring_home/config"
           mkdir -m 700 "$XDG_RUNTIME_DIR"
-          timeout 60 dbus-run-session -- bash -ec '
+          HOME="$keyring_home" timeout 60 dbus-run-session -- bash -ec '
             printf %s ci-unlock | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             build/ci/local-socks-store-smoke
           '
@@ -112,5 +113,6 @@ jobs:
       - name: Exercise Windows Credential Manager
         if: runner.environment == 'github-hosted' && matrix.arch == 'x64'
         env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BIMERON_STORE_SMOKE: '1'
         run: ./build/ci/Release/local-socks-store-smoke.exe
