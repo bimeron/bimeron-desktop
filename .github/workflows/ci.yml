@@ -32,13 +32,28 @@ jobs:
       - name: Install Qt and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev qt6-qpa-plugins qt6-translations-l10n
+          sudo apt-get install -y cmake ninja-build g++ qt6-base-dev qt6-base-dev-tools pkg-config libsecret-1-dev gnome-keyring libgl1-mesa-dev qt6-qpa-plugins qt6-translations-l10n
       - name: Configure
         run: cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DBIMERON_REQUIRE_PYTHON_TESTS=ON
       - name: Build
         run: cmake --build build/ci --parallel 2
       - name: Test
         run: ctest --test-dir build/ci --output-on-failure --timeout 60
+
+      - name: Exercise libsecret in a temporary keyring
+        if: runner.environment == 'github-hosted' && matrix.arch == 'amd64'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          BIMERON_STORE_SMOKE: '1'
+        run: |
+          keyring_home="$(mktemp -d "$RUNNER_TEMP/keyring.XXXXXXXX")"
+          trap 'rm -rf -- "$keyring_home"' EXIT
+          export XDG_RUNTIME_DIR="$keyring_home/run" XDG_DATA_HOME="$keyring_home/data" XDG_CONFIG_HOME="$keyring_home/config"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          HOME="$keyring_home" timeout 60 dbus-run-session -- bash -ec '
+            printf %s ci-unlock | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            build/ci/local-socks-store-smoke
+          '
 
   windows:
     name: Windows ${{ matrix.arch }}
@@ -95,3 +110,9 @@ jobs:
       - name: Test
         if: matrix.arch == 'x64'
         run: ctest --test-dir build/ci -C Release --output-on-failure --timeout 60
+      - name: Exercise Windows Credential Manager
+        if: runner.environment == 'github-hosted' && matrix.arch == 'x64'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          BIMERON_STORE_SMOKE: '1'
+        run: ./build/ci/Release/local-socks-store-smoke.exe

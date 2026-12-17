@@ -1,5 +1,6 @@
 #include "GeoDataSelection.h"
 #include "RoutingCompatibility.h"
+#include "CoreProblems.h"
 #include "ProfileTextEdit.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -391,6 +392,12 @@ QStringList GeoDataSelection::inspect(const QString &core, const QString &kind, 
 QString GeoDataSelection::materialize(const QString &text, const QString &profilePath, const QString &core,
                                      const Paths &paths, QString *error, const QString &validationDirectory,
                                      QStringList *skipped, const QString &pairKeyDraft) {
+    return materializeDraft(text, profilePath, core, paths, error, validationDirectory, skipped, pairKeyDraft, nullptr);
+}
+
+QString GeoDataSelection::materializeDraft(const QString &text, const QString &profilePath, const QString &core,
+                                           const Paths &paths, QString *error, const QString &validationDirectory,
+                                           QStringList *skipped, const QString &pairKeyDraft, CoreFailure *failure) {
     QString local;
     if (!error) error = &local;
     error->clear();
@@ -401,37 +408,59 @@ QString GeoDataSelection::materialize(const QString &text, const QString &profil
     if (!QRegularExpression(R"((?m)^\s*Geo(?:IP|Site)\s*=)").match(text).hasMatch()) return text;
     const auto original = document(core, text, {}, error);
     if (!error->isEmpty()) return {};
-    QMap<QString, QStringList> active;
+    struct Reference { QString field, group; int rule; };
+    QList<Reference> active;
+    QStringList activeKinds;
+    int number = 0;
     for (const auto &value : original.value("rules").toArray()) {
         const auto rule = value.toObject();
         const QString matcher = rule.value("matcher").toString();
-        if (!rule.value("enabled").toBool() || (matcher != "GeoIP" && matcher != "GeoSite")) continue;
+        if (!rule.value("enabled").toBool()) continue;
+        ++number;
+        if (matcher != "GeoIP" && matcher != "GeoSite") continue;
         if (!rule.value("error").toString().isEmpty()) { *error = tr("An active GeoData rule is invalid."); return {}; }
-        active[matcher == "GeoIP" ? "geoip" : "geosite"].append(rule.value("value").toString().split(',', Qt::SkipEmptyParts));
+        if (!activeKinds.contains(matcher.toLower())) activeKinds.append(matcher.toLower());
+        for (const auto &group : rule.value("value").toString().split(',', Qt::SkipEmptyParts)) {
+            active.append({matcher, group.trimmed().toLower(), number});
+        }
     }
-    if (active.isEmpty()) return text;
+    if (activeKinds.isEmpty()) return text;
     if (profilePath.isEmpty()) { *error = tr("A final profile path is required for GeoData validation."); return {}; }
     QJsonArray operations;
     QStringList unavailable;
-    for (auto it = active.cbegin(); it != active.cend(); ++it) {
-        const QString selected = paths.value(it.key());
+    QMap<QString, QStringList> catalogs;
+    for (const auto &kind : activeKinds) {
+        const QString selected = paths.value(kind);
         if (selected.isEmpty()) {
             // Saving is allowed without a database; connecting is blocked separately.
-            if (skipped) { unavailable << it.key(); continue; }
-            *error = tr("No shared %1 database is selected.").arg(it.key()); return {};
+            if (skipped) { unavailable << kind; continue; }
+            *error = tr("No shared %1 database is selected.").arg(kind); return {};
         }
         const QString absolute = QDir::isAbsolutePath(selected) ? QFileInfo(selected).absoluteFilePath()
             : QFileInfo(QFileInfo(profilePath).absoluteDir(), selected).absoluteFilePath();
-        const auto groups = inspect(core, it.key(), absolute, error);
+        const auto groups = inspect(core, kind, absolute, error);
         if (!error->isEmpty()) {
-            if (skipped) { error->clear(); unavailable << it.key(); continue; }
+            if (skipped) { error->clear(); unavailable << kind; continue; }
             return {};
         }
-        for (const auto &id : it.value()) if (!groups.contains(id.trimmed().toLower())) {
-            *error = tr("The %1 database does not contain active group %2.").arg(it.key(), id.trimmed()); return {};
-        }
+        catalogs.insert(kind, groups);
         operations.append(QJsonObject{{"op", "set_field"}, {"section", "GeoData"},
-            {"key", it.key() == "geoip" ? "GeoIPFile" : "GeoSiteFile"}, {"value", selected}});
+            {"key", kind == "geoip" ? "GeoIPFile" : "GeoSiteFile"}, {"value", selected}});
+    }
+    for (const auto &ref : active) {
+        const auto catalog = catalogs.constFind(ref.field.toLower());
+        if (catalog == catalogs.cend() || catalog.value().contains(ref.group)) continue;
+        if (failure) {
+            CoreProblem problem;
+            problem.code = "geodata_group_unknown";
+            problem.section = "Rule";
+            problem.field = ref.field;
+            problem.rule = ref.rule;
+            problem.args.insert("group", ref.group);
+            failure->problems = {problem};
+        }
+        *error = tr("The %1 database does not contain active group %2.").arg(ref.field.toLower(), ref.group);
+        return {};
     }
     QString result = text;
     if (!operations.isEmpty()) {
