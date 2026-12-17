@@ -2,6 +2,7 @@
 #include "LocalSocksAuthForm.h"
 #include "ProfileTextEdit.h"
 #include "RoutingCompatibility.h"
+#include "ExternalProbe.h"
 #include "ProfileFlag.h"
 #include <QInputMethodEvent>
 #include <QMimeData>
@@ -911,6 +912,18 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
     networkForm->addRow(tr("MTU"), mtu_);
     dns_->hide();
     networkForm->addRow(tr("DNS"), configureDoh_);
+    probeSupported_ = ExternalProbe::supported(capabilities_, coreExecutable_);
+    probeAllowed_ = new QCheckBox(tr("Allow external internet checks"));
+    probeAllowed_->setObjectName("externalProbeAllowed");
+    probeAllowed_->setChecked(true);
+    probeUrls_ = new QPlainTextEdit;
+    probeUrls_->setObjectName("externalProbeUrls");
+    probeUrls_->setMaximumHeight(90);
+    probeUrls_->setPlaceholderText(tr("One HTTPS address per line. Leave empty for automatic selection."));
+    probeUrls_->setToolTip(tr("Core checks these HTTPS addresses through the VPN when traffic has not confirmed internet access. Each must return HTTP 204 without redirecting. For WireGuard or AmneziaWG, hostnames work when both the DNS server and the destination are reachable through VPN routes allowed by AllowedIPs."));
+    networkForm->addRow(probeAllowed_);
+    networkForm->addRow(tr("HTTPS check addresses"), probeUrls_);
+    connect(probeAllowed_, &QCheckBox::toggled, probeUrls_, &QWidget::setEnabled);
     connect(dns_, &QLineEdit::textChanged, this, &ProfileEditorDialog::refreshDohSummary);
     networkForm->addRow(tr("IPv6"), ipv6_);
     networkForm->addRow(tr("Kill switch"), killSwitch_);
@@ -1125,6 +1138,12 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
         const bool checkParameters = !native_ && !rawOnly_ && !rawDirty_;
         CoreFailure failure;
         failure.text = (rawDirty_ || rawOnly_ || !bridgeReady_) ? QString() : bridgeError_;
+        if (native_ && ExternalProbe::present(draft))
+            failure.text = tr("External internet check settings require a packet VPN profile.");
+        if (checkParameters) {
+            const QString probeError = probeInputError();
+            if (!probeError.isEmpty()) failure.text = probeError;
+        }
         if (failure.text.isEmpty() && checkParameters && !isWireGuard()
             && (freshDraft_ || dns_->text() != visualFields(visualBaseline_).value("Interface/DNS")))
             failure.text = static_cast<DnsAddressEdit *>(dns_)->error(dns_->text());
@@ -1564,6 +1583,10 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
                 vpnMode = true;
             }
         }
+        auto *network = qobject_cast<QFormLayout *>(mtu_->parentWidget()->layout());
+        const bool showProbe = probeSupported_ && !native_ && vpnMode;
+        setFormRowVisible(network, probeAllowed_, showProbe);
+        setFormRowVisible(network, probeUrls_, showProbe);
         listen_->setEnabled(!vpnMode);
         localAuth->setVisible(!vpnMode && !wireGuard_);
         ipv6_->setEnabled(vpnMode);
@@ -1634,7 +1657,18 @@ ProfileEditorDialog::ProfileEditorDialog(const QString &text, const QJsonObject 
             return;
         }
         if (index == rawIndex) {
-            if (!rawDirty_) syncRaw();
+            if (!rawDirty_) {
+                const QString inputError = rawOnly_ ? QString() : probeInputError();
+                if (inputError.isEmpty()) syncRaw();
+                else bridgeError_ = inputError;
+                if (!rawOnly_ && !bridgeError_.isEmpty() && probeSupported_) {
+                    const QSignalBlocker blocker(tabs_);
+                    tabs_->setCurrentIndex(previous);
+                    previousTab_ = previous;
+                    QMessageBox::warning(this, tr("Error"), bridgeError_);
+                    return;
+                }
+            }
         } else if (rawDirty_) {
             if (!applyRaw()) {
                 const QSignalBlocker blocker(tabs_);
@@ -1942,6 +1976,11 @@ void ProfileEditorDialog::loadText(const QString &text) {
     const int mtu = fieldValue("Interface", "MTU").toInt();
     mtu_->setValue(mtu ? mtu : 1420);
     dns_->setText(fieldValue("Interface", "DNS"));
+    const QString probe = documentFields_.value("Interface.ExternalProbe").toString(routingInterfaceValue(text, "ExternalProbe"));
+    probeAllowed_->setChecked(probe != "off");
+    probeUrls_->setEnabled(probeAllowed_->isChecked());
+    if (probe != "off") probeUrls_->setPlainText(probe.split(' ', Qt::SkipEmptyParts).join('\n'));
+    if (ExternalProbe::present(text) && !probeSupported_) rawOnly_ = true;
     dohEndpoints_ = documentFields_.value("Interface.DoH").toString(fieldValue("Interface", "DoH"));
     dohBootstrap_ = documentFields_.value("Interface.DoHBootstrap").toString(fieldValue("Interface", "DoHBootstrap"));
     refreshDohSummary();
@@ -1981,7 +2020,7 @@ void ProfileEditorDialog::loadText(const QString &text) {
         {"Profile", {"Version", "Name"}},
         {"AccessKey", {"SS", "SSConf", "SOCKS5", "VLESS", "Hysteria2", "SSH", "Key", "File", "Type", "Server", "Port", "Method", "Username", "Password", "Prefix", "Plugin", "PluginOpts", "IdentityFile", "KnownHostsFile", "CAFile", "MASQUEPath", "ID", "Encryption", "Flow", "Network", "Security", "ServerName", "PublicKey", "ShortID", "Fingerprint", "SpiderX", "ALPN", "WSPath", "WSHost", "WSEarlyData", "GRPCServiceName", "GRPCAuthority", "GRPCMultiMode", "XHTTPPath", "XHTTPHost", "XHTTPMode", "XHTTPExtra", "VMess", "Trojan", "TUIC", "AnyTLS", "HTTP", "Naive", "MASQUE"}},
         {"ShadowTLS", {"ServerName", "Password"}},
-        {"Interface", {"Mode", "Name", "MTU", "DNS", "DoH", "DoHBootstrap", "IPv6", "KillSwitch", "Listen"}},
+        {"Interface", {"Mode", "Name", "MTU", "DNS", "DoH", "DoHBootstrap", "ExternalProbe", "IPv6", "KillSwitch", "Listen"}},
         {"Routing", {"Default", "AllowedIPsMode"}}, {"Rule", {"CIDR", "Domain", "Action"}}};
     const QHash<QString, QSet<QString>> known = native_
         ? QHash<QString, QSet<QString>>{{"Profile", {"Version", "Name"}},
@@ -2240,6 +2279,7 @@ QString ProfileEditorDialog::buildText() const {
         if (!sshKnownHosts_->text().isEmpty()) accessKey += "\nKnownHostsFile = " + sshKnownHosts_->text();
     }
     accessKey += "\n\n" + ProfileTextEdit::shadowBlock(shadowTls_->isChecked(), shadowName_->text(), shadowPassword_->text(), "\n");
+    const QString probe = probeAllowed_->isChecked() ? probeUrls_->toPlainText().split('\n', Qt::SkipEmptyParts).join(' ') : QStringLiteral("off");
     const auto selectedMode = mode_->currentData().toString();
     QString text = "[Profile]\nVersion = 1\nName = " + name
         + "\n\n[AccessKey]\n" + accessKey
@@ -2247,6 +2287,7 @@ QString ProfileEditorDialog::buildText() const {
         + "\nName = " + interfaceName_->text()
         + "\nMTU = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "MTU") : QString::number(mtu_->value()))
         + "\nDNS = " + (isWireGuard() ? valueFor(loadedText_, "Interface", "DNS") : dns_->text())
+        + (probe.isEmpty() ? QString() : "\nExternalProbe = " + probe)
         + (dohEndpoints_.isEmpty() ? QString() : "\nDoH = " + dohEndpoints_)
         + (dohBootstrap_.isEmpty() ? QString() : "\nDoHBootstrap = " + dohBootstrap_)
         + "\nIPv6 = " + ipv6_->currentData().toString()
@@ -2504,11 +2545,14 @@ void ProfileEditorDialog::highlightJson(QTextDocument *document) {
 }
 
 QString ProfileEditorDialog::savedConfigText() const {
-    return ProfileTextEdit::formatSections(configText());
+    const QString text = configText();
+    if ((probeSupported_ && text == originalText_) || ExternalProbe::present(text) || ExternalProbe::present(originalText_)) return text;
+    return ProfileTextEdit::formatSections(text);
 }
 
 QString ProfileEditorDialog::configText() const {
     const QString draft = draftConfigText();
+    if (draft == originalText_ && (probeSupported_ || ExternalProbe::present(draft))) return draft;
     return isWireGuard() ? ProfileTextEdit::withoutWireGuardNetworkOverrides(
         draft, hasDohFields(draft) || hasDohFields(originalText_)) : draft;
 }
@@ -2635,6 +2679,35 @@ QJsonObject ProfileEditorDialog::document(const QJsonArray &operations, QString 
     return result;
 }
 
+QString ProfileEditorDialog::probeInputError() const {
+    if (!probeSupported_ || !probeAllowed_->isChecked() || probeUrls_->toPlainText().isEmpty()) return {};
+    const auto lines = probeUrls_->toPlainText().split('\n');
+    QStringList urls;
+    QList<int> rows;
+    for (int row = 0; row < lines.size(); ++row) {
+        const QString &line = lines[row];
+        if (line.isEmpty()) continue;
+        if (line == "off" || std::any_of(line.cbegin(), line.cend(), [](QChar ch) { return ch.isSpace(); }))
+            return tr("Invalid HTTPS check address on line %1.").arg(row + 1);
+        urls.append(line);
+        rows.append(row + 1);
+    }
+    if (urls.isEmpty()) return {};
+    // Ask the selected document CLI to validate the list without exposing the profile or URLs in errors.
+    const QJsonObject op{{"op", "set_external_probe"}, {"value", urls.join(' ')}};
+    const QJsonObject request{{"version", 1}, {"profile", "[Interface]\n"}, {"operations", QJsonArray{op}}};
+    QString error;
+    const auto reply = bridgeJson(coreExecutable_, {"document"}, QJsonDocument(request).toJson(QJsonDocument::Compact), &error);
+    for (const auto &item : reply.value("problems").toArray()) {
+        const auto problem = item.toObject();
+        if (problem.value("code") != "external_probe_invalid") continue;
+        const auto number = QRegularExpression("^invalid external probe address ([0-9]+)$")
+            .match(problem.value("message").toString()).captured(1).toInt();
+        if (number > 0 && number <= rows.size()) return tr("Invalid HTTPS check address on line %1.").arg(rows[number - 1]);
+    }
+    return error;
+}
+
 QString ProfileEditorDialog::documentText() const {
     const QString visual = buildText();
     QString cacheKey = visual;
@@ -2652,6 +2725,12 @@ QString ProfileEditorDialog::documentText() const {
     for (auto it = after.cbegin(); it != after.cend(); ++it) {
         if (it.key().startsWith("ShadowTLS/")) continue;
         if (!before.contains(it.key()) || before.value(it.key()) != it.value()) changes.insert(it.key(), it.value());
+    }
+    if (changes.remove("Interface/ExternalProbe")) {
+        QJsonObject operation{{"op", "set_external_probe"}};
+        const QString value = routingInterfaceValue(visual, "ExternalProbe");
+        if (!value.isEmpty()) operation.insert("value", value);
+        operations.append(operation);
     }
     const bool endpointsChanged = changes.remove("Interface/DoH") > 0;
     const bool bootstrapChanged = changes.remove("Interface/DoHBootstrap") > 0;
@@ -3603,6 +3682,7 @@ QWidget *ProfileEditorDialog::problemWidget(const CoreProblem &problem) const {
     add("Interface.Name", interfaceName_);
     add("Interface.MTU", mtu_);
     add("Interface.DNS", dns_);
+    add("Interface.ExternalProbe", probeUrls_);
     add("Interface.DoH", configureDoh_);
     add("Interface.DoHBootstrap", configureDoh_);
     add("Interface.IPv6", ipv6_);
@@ -3890,6 +3970,11 @@ bool ProfileEditorDialog::isWireGuard() const {
 }
 
 bool ProfileEditorDialog::validateDraft(const QString &text, CoreFailure *failure, const QString *wireGuardOverride) {
+    if ((ExternalProbe::present(text) || ExternalProbe::present(originalText_))
+        && !ExternalProbe::supported(capabilities_, coreExecutable_)) {
+        failure->text = tr("Update Core to use external internet check settings.");
+        return false;
+    }
     if (!capabilities_.value("doh").toBool() && (hasDohFields(text) || hasDohFields(originalText_))) {
         failure->text = tr("Select a Core with DNS-over-HTTPS support to save this profile.");
         return false;
