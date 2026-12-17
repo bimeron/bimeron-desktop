@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QStringList>
 
+struct CoreFailure;
 class QProcess;
 class QFileSystemWatcher;
 
@@ -98,6 +99,10 @@ signals:
     void catalogResult(QString key, QStringList groups, QString error, GeoDataSelection::CatalogFailure failure);
     void catalogInvalidated(QString key);
 private:
+    friend class MainWindow;
+    static QString materializeDraft(const QString &text, const QString &profilePath, const QString &core,
+                                    const Paths &paths, QString *error, const QString &validationDirectory,
+                                    QStringList *skipped, const QString &pairKeyDraft, CoreFailure *failure);
     explicit GeoDataSelection(QObject *parent);
     bool persist(const Selection &selection, QString *error);
     Paths paths_;

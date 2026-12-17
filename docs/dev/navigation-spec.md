@@ -31,3 +31,9 @@ followed by a single Auto-connect selector (see
 Save log and Clear are disabled while the log is empty. Tray profile entries
 follow the same availability gates as the connection button; Open Bimeron and
 Quit remain available. Closing to tray does not disconnect.
+
+On Windows, the Network tab shows a wrapping note below the Core kill switch
+whenever that control is shown, including when unchecked or disabled by an
+older Core. In English and Russian it describes the IPv4/TCP limitations for
+Hyper-V NAT while waiting for the VPN and for ICS clients after connection.
+Other platforms omit this Windows-specific note.

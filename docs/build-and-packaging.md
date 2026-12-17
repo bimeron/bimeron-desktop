@@ -131,7 +131,7 @@ Linux release DEBs use Ubuntu 22.04 with system Qt 6.2 and GCC 11 as the runtime
 ```bash
 sudo apt update
 sudo apt install cmake ninja-build g++ qt6-base-dev qt6-base-dev-tools \
-  qt6-translations-l10n qt6-qpa-plugins libgl1-mesa-dev dpkg-dev fakeroot
+  qt6-translations-l10n qt6-qpa-plugins libgl1-mesa-dev pkg-config libsecret-1-dev dpkg-dev fakeroot
 ```
 
 For ARM64 cross-compilation you additionally need:
@@ -140,7 +140,7 @@ For ARM64 cross-compilation you additionally need:
 sudo dpkg --add-architecture arm64
 sudo apt update
 sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-  qt6-base-dev:arm64
+  qt6-base-dev:arm64 libsecret-1-dev:arm64
 ```
 
 The specific set of Qt multiarch packages may differ between Debian/Ubuntu versions. The main requirement of the preset: the ARM64 CMake configuration of Qt must be located through `/usr/lib/aarch64-linux-gnu/cmake`, and the `aarch64-linux-gnu-gcc` and `aarch64-linux-gnu-g++` compilers must be available in `PATH`.
@@ -1988,3 +1988,7 @@ A mismatch fails packaging. SOURCE must separately authenticate the signed
 parent and exact MSI, verify machine registration and the actual installed
 closure, restrict dynamic loading to approved roots and retain it through launch.
 Windows diagnostics use the Windows SDK DNS and WMI libraries. The Desktop and its integration test embed the same versioned DNS catalogue as a Qt resource. The catalogue is part of the executable on all targets.
+
+## Local SOCKS proxy credentials
+
+Desktop stores per-profile listener credentials in Windows Credential Manager or Linux Secret Service. The private binding file contains item identifiers. The editor preserves manually configured listener credentials. Starting a profile with a bound item requires an available credential store and a Core daemon supporting authenticated start.
