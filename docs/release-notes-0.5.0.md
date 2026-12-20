@@ -1,5 +1,7 @@
 # Bimeron Desktop 0.5.0
 
+Desktop 0.5.0 bundles Bimeron Core `v0.6.0`.
+
 ## Changes since 0.4.1
 
 - Import Xray JSON profiles and edit subscription URLs. Desktop coordinates refreshes and asks for consent before following subscription redirects.
