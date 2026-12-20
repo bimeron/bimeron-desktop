@@ -671,6 +671,7 @@ if(WIN32)
         USE_SOURCE_PERMISSIONS
         PATTERN "bimeron-msi-coordinator.exe" EXCLUDE
         PATTERN "local-socks-store-smoke.exe" EXCLUDE
+        PATTERN "retained-image-*" EXCLUDE
         PATTERN "bimeron-installer-preflight.exp" EXCLUDE
         PATTERN "bimeron-installer-preflight.lib" EXCLUDE
         PATTERN "bimeron-xray-worker.exe" EXCLUDE
