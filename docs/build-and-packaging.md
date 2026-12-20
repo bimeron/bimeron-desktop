@@ -244,6 +244,11 @@ The manual Linux `cpack` commands create packages in `/tmp/bimeron-desktop-packa
 
 ## Windows MSI content
 
+The CI-only `local-socks-store-smoke.exe` shares the GUI output directory but
+must stay out of both MSI packages. The install rule excludes it explicitly.
+The Windows packaging script rejects it anywhere in the staged payload before
+CPack runs. Keep the smoke target available to CI on Windows and Linux.
+
 The `stage/windows-amd64` or `stage/windows-arm64` tree is the source of the MSI content. Next to `bimeron-desktop.exe` are installed:
 
 - `bimeron-core.exe` of the same architecture;
