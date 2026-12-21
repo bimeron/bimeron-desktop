@@ -107,14 +107,22 @@ jobs:
           host: windows_arm64
           arch: win64_msvc2022_arm64
           dir: ${{ runner.temp }}/qt-target
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: packaging-python
+        with:
+          python-version: '3.13.14'
+          architecture: x64
       - name: Build and test Desktop 0.5.0
         shell: pwsh
         run: |
+          $python = '${{ steps.packaging-python.outputs.python-path }}'.Replace('\', '/')
+          & $python -c "import pathlib, sys; print(sys.executable, sys.version); assert sys.version_info[:3] == (3, 13, 14) and pathlib.PureWindowsPath('CON').is_reserved() and not pathlib.PureWindowsPath('desktop.exe').is_reserved()"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $qt = "$env:RUNNER_TEMP/qt-target/Qt/6.8.3/msvc2022_arm64"
           $env:PATH = "$qt/bin;$env:PATH"
           $env:QT_QPA_PLATFORM_PLUGIN_PATH = "$qt/plugins/platforms"
           # Let CMake select the installed Visual Studio version on the ARM runner.
-          cmake -S . -B build/native -A ARM64 "-DCMAKE_PREFIX_PATH=$qt" "-DQT_HOST_PATH=$env:RUNNER_TEMP/qt-host/Qt/6.8.3/msvc2022_64" -DBIMERON_DEPLOY_QT=OFF -DBIMERON_REQUIRE_PYTHON_TESTS=ON
+          cmake -S . -B build/native -A ARM64 "-DPython3_EXECUTABLE:FILEPATH=$python" "-DCMAKE_PREFIX_PATH=$qt" "-DQT_HOST_PATH=$env:RUNNER_TEMP/qt-host/Qt/6.8.3/msvc2022_64" -DBIMERON_DEPLOY_QT=OFF -DBIMERON_REQUIRE_PYTHON_TESTS=ON
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/native --config Release --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -138,6 +146,10 @@ jobs:
             "-DBIMERON_REPAIR_BROKER_SHA256=$core" "-DCMAKE_INSTALL_PREFIX=$PWD/stage/windows-arm64"
           cmake --build build/native --config Release --parallel 2
           cmake --install build/native --config Release
+          $python = '${{ steps.packaging-python.outputs.python-path }}'.Replace('\', '/')
+          if (!(Select-String -Path build/native/CMakeCache.txt -SimpleMatch "Python3_EXECUTABLE:FILEPATH=$python")) { throw 'Unexpected CMake Python' }
+          $inventory = Get-Content build/native/msi-gui-inventory.cmake -Raw
+          if (!$inventory.StartsWith('execute_process(COMMAND "' + $python + '"', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected CPack Python' }
           cpack --config build/native/CPackConfig.cmake -C Release
           $pkg = 'dist/bimeron-desktop-0.5.0-windows-arm64.msi'
           $digest = (Get-FileHash $pkg).Hash
