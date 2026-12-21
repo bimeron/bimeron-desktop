@@ -1,0 +1,177 @@
+name: Desktop 0.5.0 native ARM64 acceptance
+
+on:
+  push:
+    branches: [release/desktop-0.5.0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-050-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jammy:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install public Desktop 0.4.1 and check native binaries
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(dpkg --print-architecture)" = arm64
+          pkg=bimeron-desktop-0.4.1-linux-arm64.deb
+          curl --fail --location --proto '=https' -o "$pkg" "https://github.com/bimeron/bimeron-desktop/releases/download/v0.4.1/$pkg"
+          echo "7b70e177deba9706a57dcdd091dd42f0cd30a299c653ebeed9f8eeb6f15e2949  $pkg" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y "./$pkg" ninja-build g++ qt6-base-dev qt6-base-dev-tools pkg-config libsecret-1-dev libgl1-mesa-dev
+          echo '44a95e421a7f0a8fb4abdcd8356f6a64c9f4092c8bba1fe6c81e5a0f6f3006bf  /usr/bin/bimeron-desktop' | sha256sum -c -
+          echo '5460c694947979523d51649aa505c516f4fae33c7e6757e25f459d30b19332a5  /usr/bin/bimeron-core' | sha256sum -c -
+          readelf -h /usr/bin/bimeron-desktop | grep 'Machine:.*AArch64'
+          readelf -h /usr/bin/bimeron-core | grep 'Machine:.*AArch64'
+          /usr/bin/bimeron-core version
+          QT_QPA_PLATFORM=offscreen timeout 5 /usr/bin/bimeron-desktop --visual-check && exit 1 || test "$?" = 124
+      - name: Build and test Desktop 0.5.0
+        run: |
+          cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DBIMERON_REQUIRE_PYTHON_TESTS=ON
+          cmake --build build/native --parallel 2
+          readelf -h build/native/bimeron-desktop | grep 'Machine:.*AArch64'
+          ctest --test-dir build/native --no-tests=error --output-on-failure --timeout 90
+      - name: Rebuild and upgrade only with the exact ARM64 DEB
+        run: |
+          set -euo pipefail
+          cmake -P scripts/fetch-core.cmake
+          cmake -P scripts/fetch-geodata.cmake
+          core=0140119d042757b44c0e92d2ff20e513408e98dcafc9952f87ee5c30dbf02873
+          cmake -S . -B build/native -DBIMERON_PACKAGE_ARCH=arm64 \
+            -DBIMERON_REQUIRE_CORE=ON -DBIMERON_REQUIRE_GEODATA=ON \
+            -DBIMERON_REPAIR_BROKER="$PWD/.tools/core/linux-arm64/bimeron" \
+            -DBIMERON_REPAIR_BROKER_SHA256="$core" -DCMAKE_INSTALL_PREFIX="$PWD/stage/linux-arm64"
+          cmake --build build/native --parallel 2
+          cmake --install build/native
+          cpack --config build/native/CPackConfig.cmake
+          pkg=/tmp/bimeron-desktop-packages/bimeron-desktop-0.5.0-linux-arm64.deb
+          sha256sum "$pkg"
+          echo "1d9ed2b213fa4de4df994c82db4b1a9e4eb93b0756035f955a2355e478656659  $pkg" | sha256sum -c -
+          sudo dpkg -i "$pkg"
+          echo "$core  /usr/bin/bimeron-core" | sha256sum -c -
+          cmp stage/linux-arm64/bin/bimeron-desktop /usr/bin/bimeron-desktop
+          /usr/bin/bimeron-core version
+          QT_QPA_PLATFORM=offscreen timeout 5 /usr/bin/bimeron-desktop --visual-check && exit 1 || test "$?" = 124
+
+  windows:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install public Desktop 0.4.1 and check native binaries
+        shell: pwsh
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') { throw 'Expected ARM64 OS' }
+          $pkg = 'bimeron-desktop-0.4.1-windows-arm64.msi'
+          Invoke-WebRequest "https://github.com/bimeron/bimeron-desktop/releases/download/v0.4.1/$pkg" -OutFile $pkg
+          if ((Get-FileHash $pkg).Hash -ne '5aa1d2ea7651cf852cae77f584b543163eb892997cec85e9ede4a244877436db') { throw 'MSI digest' }
+          $install = Start-Process msiexec.exe -ArgumentList "/i $pkg /qn /norestart" -Wait -PassThru
+          if ($install.ExitCode) { throw "MSI exit $($install.ExitCode)" }
+          $gui = "$env:ProgramFiles\Bimeron\bimeron-desktop.exe"
+          $cli = "$env:ProgramFiles\Bimeron\bimeron-core.exe"
+          if ((Get-FileHash $gui).Hash -ne '556a58431f76960610f28fa0517052d56503c08e95d5ef9f2f8efeff19a67619') { throw 'GUI digest' }
+          if ((Get-FileHash $cli).Hash -ne '166b436d878f7051c6f6a5d78739ac460fa61d48055996404fac04eab3fe51ae') { throw 'CLI digest' }
+          foreach ($file in $gui, $cli) {
+            $bytes = [IO.File]::ReadAllBytes($file)
+            if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4) -ne 0xaa64) { throw 'Expected ARM64 PE' }
+          }
+          & $cli version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $app = Start-Process $gui -ArgumentList '--visual-check' -PassThru
+          try {
+            if ($app.WaitForExit(5000)) { throw "GUI exited early: $($app.ExitCode)" }
+          } finally {
+            if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          host: windows
+          arch: win64_msvc2022_64
+          dir: ${{ runner.temp }}/qt-host
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          host: windows_arm64
+          arch: win64_msvc2022_arm64
+          dir: ${{ runner.temp }}/qt-target
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: packaging-python
+        with:
+          python-version: '3.13.14'
+          architecture: x64
+      - name: Build and test Desktop 0.5.0
+        shell: pwsh
+        run: |
+          $python = '${{ steps.packaging-python.outputs.python-path }}'.Replace('\', '/')
+          & $python -c "import pathlib, sys; print(sys.executable, sys.version); assert sys.version_info[:3] == (3, 13, 14) and pathlib.PureWindowsPath('CON').is_reserved() and not pathlib.PureWindowsPath('desktop.exe').is_reserved()"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $qt = "$env:RUNNER_TEMP/qt-target/Qt/6.8.3/msvc2022_arm64"
+          $env:PATH = "$qt/bin;$env:PATH"
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = "$qt/plugins/platforms"
+          # Let CMake select the installed Visual Studio version on the ARM runner.
+          cmake -S . -B build/native -A ARM64 "-DPython3_EXECUTABLE:FILEPATH=$python" "-DCMAKE_PREFIX_PATH=$qt" "-DQT_HOST_PATH=$env:RUNNER_TEMP/qt-host/Qt/6.8.3/msvc2022_64" -DBIMERON_DEPLOY_QT=OFF -DBIMERON_REQUIRE_PYTHON_TESTS=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/native --config Release --parallel 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path build/native/Release/bimeron-desktop.exe).Path)
+          if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4) -ne 0xaa64) { throw 'Expected ARM64 PE' }
+          ctest --test-dir build/native -C Release --no-tests=error --output-on-failure --timeout 90
+      - name: Rebuild and upgrade only with the exact ARM64 MSI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Invoke-WebRequest 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile wix.zip
+          if ((Get-FileHash wix.zip).Hash -ne '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31') { throw 'WiX digest' }
+          Expand-Archive wix.zip .tools/wix
+          $env:PATH = "$PWD/.tools/wix;$env:PATH"
+          cmake -P scripts/fetch-core.cmake
+          cmake -P scripts/fetch-geodata.cmake
+          $core = 'c9114db5171d06fecc1f726a081b4ec27b73d56d9c8ee8fece804d3b0e99b12b'
+          cmake -S . -B build/native -DBIMERON_PACKAGE_ARCH=arm64 -DBIMERON_DEPLOY_QT=ON `
+            -DBIMERON_REQUIRE_CORE=ON -DBIMERON_REQUIRE_GEODATA=ON `
+            "-DBIMERON_REPAIR_BROKER=$PWD/.tools/core/windows-arm64/bimeron.exe" `
+            "-DBIMERON_REPAIR_BROKER_SHA256=$core" "-DCMAKE_INSTALL_PREFIX=$PWD/stage/windows-arm64"
+          cmake --build build/native --config Release --parallel 2
+          cmake --install build/native --config Release
+          $python = '${{ steps.packaging-python.outputs.python-path }}'.Replace('\', '/')
+          if (!(Select-String -Path build/native/CMakeCache.txt -SimpleMatch "Python3_EXECUTABLE:FILEPATH=$python")) { throw 'Unexpected CMake Python' }
+          $inventory = Get-Content build/native/msi-gui-inventory.cmake -Raw
+          if (!$inventory.StartsWith('execute_process(COMMAND "' + $python + '"', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected CPack Python' }
+          cpack --config build/native/CPackConfig.cmake -C Release
+          $pkg = 'dist/bimeron-desktop-0.5.0-windows-arm64.msi'
+          $digest = (Get-FileHash $pkg).Hash
+          Write-Host "MSI SHA256 $digest"
+          if ($digest -ne '002ce50099293a096a1d1a99b18451d5ef7b70332d42d19bf700b51995cb643f') { throw 'MSI digest mismatch before upgrade' }
+          $root = "$env:ProgramFiles\Bimeron"
+          $cli = "$root\bimeron-core.exe"
+          $service = Get-Service BimeronCore -ErrorAction SilentlyContinue
+          if ($service) {
+            Start-Service BimeronCore
+            & $cli service update -source "$PWD\.tools\core\windows-arm64\bimeron.exe" -version 0.6.0 -sha256 $core
+            if ((Get-FileHash "$env:ProgramFiles\Bimeron Core\bimeron.exe").Hash -ne $core) { throw 'Service digest' }
+          }
+          $install = Start-Process msiexec.exe -ArgumentList "/i $pkg /qn /norestart" -Wait -PassThru
+          if ($install.ExitCode) { throw "MSI exit $($install.ExitCode)" }
+          if ((Get-FileHash $cli).Hash -ne $core) { throw 'CLI digest' }
+          $gui = "$root\bimeron-desktop.exe"
+          if ((Get-FileHash $gui).Hash -ne (Get-FileHash stage/windows-arm64/bimeron-desktop.exe).Hash) { throw 'GUI digest' }
+          & $cli version
+          $app = Start-Process $gui -ArgumentList '--visual-check' -PassThru
+          try {
+            if ($app.WaitForExit(5000)) { throw "GUI exited early: $($app.ExitCode)" }
+          } finally {
+            if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }

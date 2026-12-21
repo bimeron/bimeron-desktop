@@ -65,6 +65,10 @@ foreach ($preset in @("windows-amd64-release", "windows-arm64-release")) {
     if ($LASTEXITCODE -ne 0) { throw "Install failed: $preset" }
     $expectedMachine = if ($preset -eq "windows-arm64-release") { 0xAA64 } else { 0x8664 }
     foreach ($file in (Get-ChildItem -LiteralPath $stagePath -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })) {
+        if ($file.Extension -eq '.exe' -and
+            $file.FullName.Substring($stagePath.Length + 1) -notin 'bimeron-desktop.exe', 'bimeron-core.exe', 'repair\bimeron-repair.exe') {
+            throw "Unexpected executable in install payload: $($file.FullName)"
+        }
         $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
         if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) {
             throw "Invalid PE file: $($file.FullName)"

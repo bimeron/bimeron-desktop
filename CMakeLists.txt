@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 set(BIMERON_MSI_HANDOFF_LAB_VERSION "" CACHE STRING "Version for an isolated MSI handoff fixture")
-set(desktop_version 0.4.1)
+set(desktop_version 0.5.0)
 if(BIMERON_MSI_HANDOFF_LAB_VERSION)
     if(NOT BIMERON_LOCAL_UPDATE_TESTING OR NOT BIMERON_MSI_HANDOFF_LAB_EXECUTION
        OR NOT BIMERON_MSI_HANDOFF_LAB_VERSION MATCHES "^0[.]4[.][01]$")
@@ -670,6 +670,8 @@ if(WIN32)
         DESTINATION .
         USE_SOURCE_PERMISSIONS
         PATTERN "bimeron-msi-coordinator.exe" EXCLUDE
+        PATTERN "local-socks-store-smoke.exe" EXCLUDE
+        PATTERN "retained-image-*" EXCLUDE
         PATTERN "bimeron-installer-preflight.exp" EXCLUDE
         PATTERN "bimeron-installer-preflight.lib" EXCLUDE
         PATTERN "bimeron-xray-worker.exe" EXCLUDE
