@@ -5433,6 +5433,8 @@ struct ConnectionManagementTest {
                 && !MainWindow::plainServiceStart({"service", "stop"})
                 && !MainWindow::plainServiceStart({"repair-session", "nonce", "123"}),
                 "only exact service start uses the ordinary Windows token");
+        require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                "the successful start probe finishes before testing legacy migration");
         const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
         window.setProperty("emergencyFixtureStopped", true);
@@ -5451,7 +5453,8 @@ struct ConnectionManagementTest {
         window.finishServiceCommand(78);
         window.updateCoreAvailability();
         require(starts == QStringList{"service start", "service start"} && !window.repairSession_
-                && window.settingsRetry_->text() == MainWindow::tr("Restore service")
+                && window.serviceStartGrantRequired_, "exit 78 records a grant request without elevation");
+        require(window.settingsRetry_->text() == MainWindow::tr("Restore service")
                 && window.settingsRetry_->isEnabled(), "legacy owner grant requires an explicit repair click");
         window.settingsRetry_->click();
         require(starts.size() == 3 && starts.last().startsWith("repair-session ") && window.repairSession_,
