@@ -5427,6 +5427,40 @@ struct ConnectionManagementTest {
             {"status", QJsonObject{{"State", "disconnected"}}}});
         require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
                 "fresh status completes start and hides the action");
+
+        require(MainWindow::plainServiceStart({"service", "start"})
+                && !MainWindow::plainServiceStart({"service", "start", "-automatic"})
+                && !MainWindow::plainServiceStart({"service", "stop"})
+                && !MainWindow::plainServiceStart({"repair-session", "nonce", "123"}),
+                "only exact service start uses the ordinary Windows token");
+        const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        window.setProperty("emergencyFixtureStopped", true);
+        window.probeTestMode_.clear();
+        window.coreManagementResult_ = MainWindow::ServiceWindowResult::Current;
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        window.helloReady_ = false;
+        window.statusNeeded_ = true;
+        starts.clear();
+        window.requestServiceStart();
+        window.finishServiceCommand(5);
+        window.updateCoreAvailability();
+        require(window.settingsRetry_->property("plainServiceStart").toBool(),
+                "generic access denial never selects migration");
+        window.requestServiceStart();
+        window.finishServiceCommand(78);
+        window.updateCoreAvailability();
+        require(starts == QStringList{"service start", "service start"} && !window.repairSession_
+                && window.settingsRetry_->text() == MainWindow::tr("Restore service")
+                && window.settingsRetry_->isEnabled(), "legacy owner grant requires an explicit repair click");
+        window.settingsRetry_->click();
+        require(starts.size() == 3 && starts.last().startsWith("repair-session ") && window.repairSession_,
+                "migration uses the authenticated repair session");
+        window.finishServiceCommand(126);
+        window.updateCoreAvailability();
+        require(starts.size() == 3 && !window.repairSession_, "cancellation cannot prompt again automatically");
+        if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
 #endif
     }
 

@@ -224,6 +224,10 @@ private:
     void finishServiceCommand(int exitCode, const QString &details = {});
     void refreshServiceStatus();
 #ifdef Q_OS_WIN
+    static bool plainServiceStart(const QStringList &arguments) {
+        return arguments == QStringList{"service", "start"};
+    }
+    bool serviceStartGrantRequired_ = false;
     bool installedStoppedService() const;
     bool serviceStartLocationTrusted() const;
 #endif
