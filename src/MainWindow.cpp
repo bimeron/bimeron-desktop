@@ -6929,6 +6929,10 @@ bool MainWindow::requestRepairConsent(const QString &kind) {
         || repairConsentRequests_.contains(kind) || !repairSocket_
         || !repairSocket_->property("authenticated").toBool()) return false;
     repairConsentRequests_.insert(kind);
+#ifdef Q_OS_WIN
+    // Some leftovers first become visible after the broker stops or registers the service.
+    if (kind == "network-recovery") cleanupBlocked_ = true;
+#endif
     auto *prompt = new QMessageBox(QMessageBox::Warning, tr("Restore service"),
         kind == "network-recovery"
             ? tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Continue?")
@@ -6990,6 +6994,11 @@ void MainWindow::readRepairSession() {
                     {"operation-failed", tr("The service operation failed")}};
                 const QString code = event.value("code").toString();
                 if (!errors.contains(code)) { invalid = true; break; }
+#ifdef Q_OS_WIN
+                // Older brokers can report failed cleanup without ever requesting network consent.
+                if (code == "cleanup-unconfirmed" && event.size() == 4 && stages.contains(event.value("stage").toString()))
+                    cleanupBlocked_ = true;
+#endif
                 repairFailure_ = tr("%1: %2").arg(serviceCommandDescription_, errors.value(code));
             }
         } else if (event.contains("consent")) {
@@ -7383,7 +7392,7 @@ bool MainWindow::serviceStartLocationTrusted() const {
 bool MainWindow::canStartStoppedService() const {
     return !nativeSession_ && !nativeOwnerBlocked_ && !development_->local() && !development_->interruptedRecovery()
         && !cleanupBlocked_ && updateResidual_.isEmpty() && !repairStopFailed_ && !serviceStartFailed_
-        && !availabilityVerificationDeadline_
+        && !availabilityVerificationDeadline_ && !awaitingRepairStatus_
         && serviceStartBlock_ == DevelopmentCore::StartBlock::None && installedStoppedService() && serviceStartLocationTrusted();
 }
 #endif
@@ -7767,7 +7776,14 @@ void MainWindow::updateCoreAvailability() {
         title = tr("Service operation is still running");
         message = repairFailure_;
     }
-    if (!busy && !ready && !repairFailure_.isEmpty()) {
+    bool showFailure = !busy && !ready && !repairFailure_.isEmpty();
+#ifdef Q_OS_WIN
+    const bool failedStart = serviceStartFailed_ && repairCommand_ == QStringList{"service", "start"};
+    // A fresh residual diagnosis explains a start timeout. Keep the timeout in Details.
+    if (failedStart && repairDiagnosis_.cause == Cause::Cleanup && helloReady_ && !statusNeeded_
+        && reconnect_.residualProtection) showFailure = false;
+#endif
+    if (showFailure) {
         title = tr("Service repair failed");
         message = repairFailure_;
     }
@@ -7797,8 +7813,7 @@ void MainWindow::updateCoreAvailability() {
             message = tr("The trusted repair component is unavailable. Ask an administrator to install the official Bimeron package with the repair component.");
         } else {
             action = tr("Restore service");
-            const bool failedStart = serviceStartFailed_ && repairCommand_ == QStringList{"service", "start"};
-            if (failedStart) title = tr("Could not start Bimeron Core");
+            if (failedStart && showFailure) title = tr("Could not start Bimeron Core");
             if (repairDiagnosis_.cause == Cause::Stopped && (repairFailure_.isEmpty() || failedStart))
                 message = tr("Restore checks trusted components and repairs the service while preserving profiles and settings.");
         }

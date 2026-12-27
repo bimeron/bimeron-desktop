@@ -5638,10 +5638,74 @@ struct ConnectionManagementTest {
                 "fresh healthy status clears a previous repair timeout");
         window.invalidateConnection();
         require(action(true), "late verified readiness clears the previous start timeout");
+
+        QLocalServer broker;
+        require(broker.listen("repair-discovery-" + QUuid::createUuid().toString()), "private inspection endpoint");
+        for (const bool terminal : {false, true}) {
+            window.serviceObservation_ = MainWindow::ServiceObservation::Missing;
+            window.setProperty("emergencyFixtureStopped", false);
+            window.updateCoreAvailability();
+            window.settingsRetry_->click();
+            require(window.repairSession_ && !window.cleanupBlocked_, "inspection starts without known leftovers");
+            window.repairSocket_ = new QLocalSocket(&window);
+            window.repairSocket_->connectToServer(broker.serverName());
+            require(waitFor([&] { return broker.hasPendingConnections(); }), "inspection socket connects");
+            auto *peer = broker.nextPendingConnection();
+            peer->write(terminal
+                ? "{\"done\":true,\"ok\":false,\"stage\":\"stop\",\"code\":\"cleanup-unconfirmed\"}\n"
+                : "{\"consent\":\"network-recovery\"}\n");
+            peer->flush();
+            require(waitFor([&] { return window.repairSocket_->canReadLine(); }), "inspection finding arrives");
+            window.readRepairSession();
+            require(!window.cleanupBlocked_ && !window.repairConsentDialog_, "unverified messages have no effect");
+            window.repairSocket_->setProperty("authenticated", true);
+            window.readRepairSession();
+            require(terminal ? window.repairSessionDone_ : bool(window.repairConsentDialog_), "broker finding accepted");
+            window.finishServiceCommand(1);
+            window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+            window.setProperty("emergencyFixtureStopped", true);
+            const int beforeRetry = starts.size();
+            require(action(false) && window.cleanupBlocked_, "broker finding leaves Restore on a valid stopped service");
+            if (terminal) require(window.coreManagementTitle_->text() == MainWindow::tr("Service repair failed")
+                    && window.settingsAvailability_->text().contains("Network cleanup could not be confirmed"),
+                    "the broker's actual failure stays visible");
+            window.settingsRetry_->click();
+            require(starts.size() == beforeRetry + 1 && window.repairSession_ && !window.repairNetworkRecovery_,
+                    "retry asks the broker to inspect again without preapproving cleanup");
+            window.repairSessionDone_ = window.repairSessionOK_ = true;
+            window.finishServiceCommand(0);
+            window.core_.cancel();
+            window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+            require(action(false), "an unverified repair retry cannot switch back to ordinary start");
+            window.handleReply("hello", healthy);
+            window.handleReply("status", healthy);
+            window.updateCoreAvailability();
+            window.invalidateConnection();
+            require(action(true) && !window.cleanupBlocked_, "verified retry restores ordinary start on a later clean stop");
+        }
         window.settingsRetry_->click();
         const int beforeMigration = starts.size();
         window.finishServiceCommand(78);
         require(starts.size() == beforeMigration && !window.repairSession_, "migration never auto-dispatches repair");
+        require(action(true), "migration does not report unconfirmed cleanup");
+        window.settingsRetry_->click();
+        window.finishServiceCommand(0);
+        window.core_.cancel();
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+        window.updateCoreAvailability();
+        const auto startTimeout = window.repairFailure_;
+        require(!startTimeout.isEmpty(), "ordinary start timed out before the fresh check");
+        auto residual = healthy;
+        residual["status"] = QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"},
+                                          {"LastError", "cleanup_failed_run_recover"}};
+        window.handleReply("hello", residual);
+        window.handleReply("status", residual);
+        window.updateCoreAvailability();
+        require(window.coreManagementTitle_->text() == MainWindow::tr("Network recovery required")
+                && window.settingsAvailability_->text().contains("network cleanup")
+                && window.coreManagementDetails_->text().contains(startTimeout) && window.settingsRetry_->isEnabled(),
+                "fresh residual status supersedes an ordinary start timeout while retaining its details and retry");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
 #endif
@@ -6859,7 +6923,7 @@ struct ConnectionManagementTest {
                 "elevation failure retains diagnostics without claiming broker success");
             window.startRepairSession();
             window.finishServiceCommand(126);
-            require(window.servicePermissionCanceled_ && !window.repairSession_ && !window.helloReady_,
+            require(window.servicePermissionCanceled_ && !window.repairSession_ && !window.helloReady_ && !window.cleanupBlocked_,
                 "canceled authorization is terminal and retryable");
             window.startRepairSession();
             const int consentLaunches = launches;
@@ -6888,6 +6952,10 @@ struct ConnectionManagementTest {
                     "fresh consent stays inside the original elevated session");
                 require(!window.requestRepairConsent(kind), "duplicate or overlapping challenge rejected");
                 const bool approve = kind == "disruption";
+#ifdef Q_OS_WIN
+                require(window.cleanupBlocked_ == (kind == "network-recovery"),
+                        "only authenticated network consent signals unconfirmed cleanup");
+#endif
                 window.repairConsentDialog_->button(approve ? QMessageBox::Yes : QMessageBox::No)->click();
                 require(waitFor([&] { return consentPeer->canReadLine(); }), "consent reply arrives");
                 const auto reply = QJsonDocument::fromJson(consentPeer->readLine()).object();
@@ -6901,6 +6969,7 @@ struct ConnectionManagementTest {
             window.coreManagement_->hide();
             require(launches == consentLaunches && !window.repairSession_, "denial terminates without relaunch");
 #ifdef Q_OS_WIN
+            require(window.cleanupBlocked_, "denial preserves the broker's cleanup finding");
             window.startRepairSession();
             QLocalServer impostor;
             require(impostor.listen("Bimeron.Repair." + window.repairNonce_), "private impostor endpoint");

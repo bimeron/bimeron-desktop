@@ -84,6 +84,21 @@ service** when a trusted broker is available. Emergency network recovery links
 back to that dialog for a new check. Opening either dialog never starts repair.
 Canceling permission is not evidence that the service needs repair.
 
+An authenticated request for network recovery means cleanup is unconfirmed,
+even when the broker first discovers leftovers after stopping or registering
+the service. If the user declines or the session ends, keep **Restore service**
+available on the next check, including when the stopped service now has a
+valid image. The same applies to a verified broker's terminal
+`cleanup-unconfirmed` failure without a network prompt. Neither canceling
+elevation before inspection nor a disruption prompt alone establishes a
+cleanup requirement. After a retry, verify service readiness before offering
+ordinary start again.
+
+After an ordinary start times out, a fresh service status reporting residual
+protection must show **Network recovery required**. The timeout remains in
+the diagnostic details. If the protected broker actually failed, show the
+repair failure and its cause, and keep the explicit retry available.
+
 Acceptance requires one explicit action per attempt, no fallback to a writable
 executable and no automatic retry. A network change needs its own informed
 consent. A running service or a successful helper exit alone cannot establish
