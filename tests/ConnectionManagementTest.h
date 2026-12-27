@@ -5585,6 +5585,14 @@ struct ConnectionManagementTest {
         window.core_.cancel();
         window.handleReply("hello", healthy);
         auto unready = healthy;
+        auto residual = healthy;
+        residual["status"] = QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"},
+                                          {"LastError", "cleanup_failed_run_recover"}};
+        const auto repairDeadline = window.availabilityVerificationDeadline_;
+        window.handleReply("status", residual);
+        require(window.repairVerificationPending_ && window.availabilityVerificationDeadline_ == repairDeadline
+                && window.cleanupBlocked_, "residual cannot end a broker's post-repair check early");
+        window.cleanupBlocked_ = false;
         const auto verifiedMessage = MainWindow::tr("Service repair completed: ready to connect.");
         for (const auto state : {"stopping", "failed"}) {
             unready["status"] = QJsonObject{{"State", state}};
@@ -5688,6 +5696,68 @@ struct ConnectionManagementTest {
         window.finishServiceCommand(78);
         require(starts.size() == beforeMigration && !window.repairSession_, "migration never auto-dispatches repair");
         require(action(true), "migration does not report unconfirmed cleanup");
+        for (bool timedOut : {false, true}) {
+            window.coreManagement_->reject();
+            window.repairFailure_.clear();
+            window.startupPreparationPending_ = window.startupServiceCommand_ = true;
+            require(window.runServiceCommand({"service", "start"}, "Starting service", true), "isolated ordinary startup");
+            const int commands = starts.size();
+            window.finishServiceCommand(0);
+            window.core_.cancel();
+            window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+            window.openCoreManagement();
+            window.core_.cancel();
+            const auto deadline = window.availabilityVerificationDeadline_;
+            require(window.coreManagementOpenTimer_->isActive() && deadline > window.pollClock_.elapsed() + 12000,
+                    "the service window can time out before ordinary startup verification");
+            window.handleReply("hello", residual);
+            window.handleReply("events", residual);
+            require(window.availabilityVerificationDeadline_ == deadline && window.coreManagementOpenTimer_->isActive(),
+                    "hello and events cannot settle ordinary startup");
+            if (timedOut) {
+                QMetaObject::invokeMethod(window.coreManagementOpenTimer_, "timeout");
+                require(window.coreManagement_->isVisible() && window.settingsRetry_->isHidden()
+                        && window.coreManagementTitle_->text() == MainWindow::tr("Service check timed out"),
+                        "without a confirmed status the service check still times out");
+                window.availabilityIpcCheckQueued_ = true;
+                window.handleReply("status", residual);
+                window.availabilityIpcCheckQueued_ = false;
+                require(window.availabilityVerificationDeadline_ == deadline && window.settingsRetry_->isHidden(),
+                        "a reply predating the requested check cannot replace its timeout");
+                window.capabilities_ = {{"kill_switch_update_hold", true}, {"kill_switch_update_resume", true}};
+                auto hold = residual;
+                auto status = hold.value("status").toObject();
+                status["ResidualReason"] = "update";
+                status["ResidualProfile"] = QString(64, 'a');
+                status["ResidualGeneration"] = QString(64, 'b');
+                hold["status"] = status;
+                window.handleReply("status", hold);
+                require(!window.updateResidual_.isEmpty() && window.availabilityVerificationDeadline_ == deadline
+                        && window.settingsRetry_->isHidden(), "an update hold takes precedence over ordinary repair");
+            }
+            window.handleReply("status", residual);
+            window.updateCoreAvailability();
+            require(!window.availabilityVerificationDeadline_ && !window.coreManagementOpenTimer_->isActive()
+                    && window.coreManagement_->isVisible() && window.settingsRetry_->isVisible() && window.settingsRetry_->isEnabled()
+                    && window.recoveryAction_ == MainWindow::RecoveryAction::Restore
+                    && !window.settingsRetry_->property("plainServiceStart").toBool()
+                    && window.coreManagementTitle_->text() == MainWindow::tr("Network recovery required"),
+                    timedOut ? "confirmed residual refreshes the already timed-out service window"
+                             : "confirmed residual opens repair before the service window times out");
+            QMetaObject::invokeMethod(window.coreManagementOpenTimer_, "timeout");
+            require(window.settingsRetry_->isEnabled() && !window.repairSnapshot_.ready && !window.connectButton_->isEnabled()
+                    && !window.repairSession_ && starts.size() == commands && window.repairFailure_.isEmpty(),
+                    "a retired timer cannot hide repair or dispatch a command");
+            window.manualStartInspection_ = true;
+            window.updateCoreAvailability();
+            require(!window.settingsRetry_->isEnabled(), "the repair action stays blocked during another inspection");
+            window.manualStartInspection_ = false;
+            window.cleanupBlocked_ = false;
+            window.handleReply("status", healthy);
+            window.invalidateConnection();
+            window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+            require(action(true), "new clean fixture can start normally");
+        }
         window.settingsRetry_->click();
         window.finishServiceCommand(0);
         window.core_.cancel();
@@ -5696,9 +5766,6 @@ struct ConnectionManagementTest {
         window.updateCoreAvailability();
         const auto startTimeout = window.repairFailure_;
         require(!startTimeout.isEmpty(), "ordinary start timed out before the fresh check");
-        auto residual = healthy;
-        residual["status"] = QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"},
-                                          {"LastError", "cleanup_failed_run_recover"}};
         const auto responding = [&] {
             window.updateCoreAvailability();
             return window.repairFindings_->text().contains(MainWindow::tr("Responding"));

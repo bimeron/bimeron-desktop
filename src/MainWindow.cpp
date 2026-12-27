@@ -733,6 +733,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     pages_->addWidget(settingsPage());
     coreManagementOpenTimer_ = new QTimer(this);
     connect(coreManagementOpenTimer_, &QTimer::timeout, this, [this] {
+#ifdef Q_OS_WIN
+        if (!coreManagementOpenTimer_->isActive()) return;
+#endif
         finishCoreManagementOpen(ServiceWindowResult::Timeout);
     });
     connect(pages_, &QStackedWidget::currentChanged, this, &MainWindow::cancelCoreManagementOpen);
@@ -5611,6 +5614,14 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     if (command == "status") {
         availabilityIpcCheckPending_ = availabilityIpcCheckQueued_;
 #ifdef Q_OS_WIN
+        // A confirmed residual ends an ordinary start as unavailable, even if the shorter dialog check timed out.
+        if (verifyingServiceStart_ && availabilityVerificationDeadline_ > pollClock_.elapsed()
+            && !availabilityIpcCheckQueued_ && cleanupBlocked_ && reconnect_.residualProtection && updateResidual_.isEmpty()) {
+            availabilityVerificationDeadline_ = 0;
+            availabilityVerificationFailed_ = true;
+            if (coreManagementResult_ == ServiceWindowResult::Timeout && coreManagement_->isVisible())
+                coreManagementResult_ = ServiceWindowResult::Current;
+        }
         // A timeout ends the progress indicator. Only a fresh status can clear the failure.
         if (awaitingRepairStatus_ && !cleanupBlocked_ && serviceReadyState(state_)) awaitingRepairStatus_ = false;
 #endif
@@ -7526,9 +7537,12 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
     else development_->inspectSystemStart(inspected);
 }
 
-void MainWindow::beginAvailabilityVerification(bool preserveAutoConnect) {
+void MainWindow::beginAvailabilityVerification(bool startup) {
     invalidateConnection(true);
-    if (!preserveAutoConnect) autoConnectAttempted_ = true;
+#ifdef Q_OS_WIN
+    verifyingServiceStart_ = (startup || manualServiceStartPending_) && repairCommand_ == QStringList{"service", "start"};
+#endif
+    if (!startup) autoConnectAttempted_ = true;
     retryAt_ = 0;
     availabilityVerificationFailed_ = false;
     availabilityVerificationDeadline_ = pollClock_.elapsed() + 30000;

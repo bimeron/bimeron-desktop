@@ -106,6 +106,15 @@ connection must not retain the old confirmation. Use the same distinction
 in English and Russian. If the protected broker actually failed, show the
 repair failure and its cause, and keep the explicit retry available.
 
+Opening service management during ordinary Windows startup must also work
+on the first attempt. A fresh, successful status from the current instance
+confirming residual protection ends the ordinary start check as unavailable.
+Show the cleanup finding and the explicit repair action in that same window,
+even if its shorter check already timed out. A retired timer must not replace
+the finding. Keep the existing timeout when there is no confirmation. Events,
+queued stale replies and a broker's post-repair verification do not qualify.
+Update protection and operations in progress still take precedence.
+
 Acceptance requires one explicit action per attempt, no fallback to a writable
 executable and no automatic retry. A network change needs its own informed
 consent. A running service or a successful helper exit alone cannot establish

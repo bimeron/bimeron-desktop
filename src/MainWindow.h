@@ -299,7 +299,7 @@ private:
     QDialog *coreManagement_ = nullptr;
     QPushButton *coreManagementClose_ = nullptr;
     bool retryCoreAvailability();
-    void beginAvailabilityVerification(bool preserveAutoConnect = false);
+    void beginAvailabilityVerification(bool startup = false);
     void advanceStartupPreparation(std::function<void()> start = {});
     void finishStartupPreparation(bool success, const QString &diagnostic = {});
     bool startupPreparationPending_ = false;
@@ -311,6 +311,9 @@ private:
     qint64 startupDeadline_ = 0;
     QString startupDiagnostic_;
     qint64 availabilityVerificationDeadline_ = 0;
+#ifdef Q_OS_WIN
+    bool verifyingServiceStart_ = false;
+#endif
     bool availabilityVerificationFailed_ = false;
     bool verifyServiceCommand_ = false;
     bool verifyInterruptedRecovery_ = false;
