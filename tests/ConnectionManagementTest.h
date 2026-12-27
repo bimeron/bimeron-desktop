@@ -5699,13 +5699,70 @@ struct ConnectionManagementTest {
         auto residual = healthy;
         residual["status"] = QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"},
                                           {"LastError", "cleanup_failed_run_recover"}};
+        const auto responding = [&] {
+            window.updateCoreAvailability();
+            return window.repairFindings_->text().contains(MainWindow::tr("Responding"));
+        };
         window.handleReply("hello", residual);
+        window.handleReply("events", residual);
+        require(!responding(), "hello and events cannot confirm two-way status communication");
         window.handleReply("status", residual);
         window.updateCoreAvailability();
         require(window.coreManagementTitle_->text() == MainWindow::tr("Network recovery required")
                 && window.settingsAvailability_->text().contains("network cleanup")
                 && window.coreManagementDetails_->text().contains(startTimeout) && window.settingsRetry_->isEnabled(),
                 "fresh residual status supersedes an ordinary start timeout while retaining its details and retry");
+        require(responding() && !window.repairSnapshot_.ready && window.cleanupBlocked_ && !window.connectButton_->isEnabled(),
+                "a service that reports residual protection is responding but cannot connect");
+        require(window.settingsAvailability_->text().contains("service is running")
+                && !window.settingsAvailability_->text().contains("before starting")
+                && window.coreManagementDetails_->text().contains("Previous start attempt"),
+                "the running service and the previous timeout are distinct findings");
+        window.residualResponseUntil_ = window.pollClock_.elapsed();
+        window.handleReply("events", residual);
+        require(!responding(), "events cannot renew an expired status");
+        window.handleReply("status", residual);
+        window.coreManagementResult_ = MainWindow::ServiceWindowResult::Timeout;
+        require(!responding(), "a timed-out service check cannot display an earlier response");
+        window.coreManagementResult_ = MainWindow::ServiceWindowResult::Current;
+        window.handleReply("events", healthy);
+        window.handleReply("events", residual);
+        require(!responding(), "an event cannot re-establish a superseded residual status");
+        window.handleReply("status", residual);
+        require(responding(), "a new residual status confirms the service is responding again");
+        window.availabilityIpcCheckPending_ = true;
+        window.statusNeeded_ = true;
+        window.handleReply("events", residual);
+        require(!responding(), "a pending recheck cannot reuse the previous response");
+        window.handleReply("status", residual);
+        require(responding(), "the current check completed");
+        window.handleReply("status", rejected);
+        require(!responding(), "a rejected status cannot confirm a response");
+        window.handleReply("status", residual);
+        require(responding(), "a successful status replaces a rejected one");
+        auto otherInstance = residual;
+        otherInstance["instance"] = "another-service";
+        window.handleReply("status", otherInstance);
+        require(!responding(), "a changed instance must complete its own handshake");
+        window.core_.cancel();
+        window.handleReply("hello", otherInstance);
+        window.handleReply("status", otherInstance);
+        require(responding(), "the new instance confirms its own status");
+        JsonTranslator translator;
+        require(translator.load(":/translations/ru.json") && QApplication::installTranslator(&translator),
+                "Russian service diagnostics catalogue");
+        window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+        require(!responding(), "a verification timeout expires the previous service response");
+        window.handleReply("status", otherInstance);
+        require(responding() && window.repairFindings_->text().contains(QStringLiteral("Служба отвечает"))
+                && window.settingsAvailability_->text().contains(QStringLiteral("Служба работает"))
+                && window.coreManagementDetails_->text().contains(QStringLiteral("Предыдущая попытка запуска"))
+                && window.coreManagementTitle_->text() == QStringLiteral("Требуется восстановление сети")
+                && !window.repairSnapshot_.ready && window.cleanupBlocked_ && window.settingsRetry_->isEnabled(),
+                "Russian findings distinguish a responding service from a usable connection");
+        QApplication::removeTranslator(&translator);
+        window.connectionFailure("status", CoreClient::Failure::Timeout, "fixture timeout");
+        require(!responding(), "a transport timeout invalidates the response");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
 #endif

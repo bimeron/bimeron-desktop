@@ -285,6 +285,7 @@ private:
     bool repairVerificationPending_ = false;
 #ifdef Q_OS_WIN
     bool awaitingRepairStatus_ = false;
+    qint64 residualResponseUntil_ = 0;
 #endif
     qint64 probeObservedAt_ = 0;
     qint64 probeDurationMs_ = 0;

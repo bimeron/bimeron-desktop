@@ -96,7 +96,14 @@ ordinary start again.
 
 After an ordinary start times out, a fresh service status reporting residual
 protection must show **Network recovery required**. The timeout remains in
-the diagnostic details. If the protected broker actually failed, show the
+the diagnostic details as a previous start attempt. A running service must
+not be described as waiting to start. When the current instance answers
+hello and a successful status confirms residual protection, Details shows
+**Responding**. This describes communication only. Cleanup remains required
+and Connect stays blocked. Events cannot establish or refresh this evidence.
+A new check, an expired response, a timeout, a changed instance or a lost
+connection must not retain the old confirmation. Use the same distinction
+in English and Russian. If the protected broker actually failed, show the
 repair failure and its cause, and keep the explicit retry available.
 
 Acceptance requires one explicit action per attempt, no fallback to a writable

@@ -4480,6 +4480,7 @@ void MainWindow::invalidateConnection(bool preserveServiceProbe) {
     statusNeeded_ = true;
     capabilities_ = {};
 #ifdef Q_OS_WIN
+    residualResponseUntil_ = 0;
     wintunModeSaveFailed_ |= !pendingWintunMode_.isEmpty();
     pendingWintunMode_.clear();
     wintunMode_.clear();
@@ -5527,6 +5528,12 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         if (error == "ssh_client_update_required") appendLog(tr("Update Bimeron Desktop to use interactive SSH authentication."));
     }
     handleStatus(status);
+#ifdef Q_OS_WIN
+    // Events also carry state. Only a successful status renews this evidence for one IPC timeout.
+    if (command == "hello" || !reconnect_.residualProtection) residualResponseUntil_ = 0;
+    else if (command == "status")
+        residualResponseUntil_ = error.isEmpty() && !availabilityIpcCheckQueued_ ? pollClock_.elapsed() + 5000 : 0;
+#endif
     if (state_ == "connected" || state_ == "reconnecting" || state_ == "stopping") clearSSConf();
     handleDiagnosticGeneration(command, status, response);
 #ifdef Q_OS_WIN
@@ -7645,6 +7652,7 @@ void MainWindow::updateCoreAvailability() {
             availabilityVerificationDeadline_ = 0;
             availabilityVerificationFailed_ = true;
 #ifdef Q_OS_WIN
+            residualResponseUntil_ = 0;
             if (repairCommand_ == QStringList{"service", "start"}) serviceStartFailed_ = true;
 #endif
             repairFailure_ = tr("Failed step: waiting for service response (timeout)");
@@ -7699,6 +7707,12 @@ void MainWindow::updateCoreAvailability() {
         message = tr("Restore checks trusted components and repairs the service while preserving profiles and settings."); break;
     case Cause::Cleanup:
         title = tr("Network recovery required");
+#ifdef Q_OS_WIN
+        if (serviceObservation_ == ServiceObservation::Running) {
+            message = tr("The service is running, but network cleanup from the previous session is unconfirmed.");
+            break;
+        }
+#endif
         message = tr("The previous Core exited without confirmed network cleanup. Restore the network before starting the service."); break;
     case Cause::Interrupted:
         title = tr("Interrupted developer session");
@@ -7751,10 +7765,16 @@ void MainWindow::updateCoreAvailability() {
     }
     const bool helperAvailable = repairSnapshot_.helperAvailable;
     action = repairSnapshot_.executing ? tr("Restoring") : tr("Restore");
+    bool responding = ready;
+#ifdef Q_OS_WIN
+    if (repairDiagnosis_.cause == Cause::Cleanup && serviceObservation_ == ServiceObservation::Running
+        && coreManagementResult_ == ServiceWindowResult::Current && !busy && helloReady_ && !statusNeeded_
+        && pollClock_.elapsed() < residualResponseUntil_) responding = true;
+#endif
     if (repairFindings_) repairFindings_->setText(tr("Application components: %1\nSystem service: %2\nConnection to service: %3")
         .arg(helperAvailable ? (repairSnapshot_.helperTrusted ? tr("Available") : tr("Untrusted location")) : tr("Missing"),
              serviceObservation_ == ServiceObservation::Running ? tr("Running") : serviceObservation_ == ServiceObservation::Stopped ? tr("Stopped") : serviceObservation_ == ServiceObservation::Missing ? tr("Not installed") : tr("Not established"),
-             ready ? tr("Responding") : tr("Not established")));
+             responding ? tr("Responding") : tr("Not established")));
     if (repairRefresh_) repairRefresh_->setEnabled(!busy);
     // A native owner snapshot is the authoritative connection presentation.
     // A pending status refresh blocks controls, but does not invalidate the
@@ -7776,12 +7796,16 @@ void MainWindow::updateCoreAvailability() {
         title = tr("Service operation is still running");
         message = repairFailure_;
     }
+    QString failureDetail = repairFailure_;
     bool showFailure = !busy && !ready && !repairFailure_.isEmpty();
 #ifdef Q_OS_WIN
     const bool failedStart = serviceStartFailed_ && repairCommand_ == QStringList{"service", "start"};
     // A fresh residual diagnosis explains a start timeout. Keep the timeout in Details.
     if (failedStart && repairDiagnosis_.cause == Cause::Cleanup && helloReady_ && !statusNeeded_
-        && reconnect_.residualProtection) showFailure = false;
+        && reconnect_.residualProtection) {
+        showFailure = false;
+        if (!failureDetail.isEmpty()) failureDetail.prepend(tr("Previous start attempt") + '\n');
+    }
 #endif
     if (showFailure) {
         title = tr("Service repair failed");
@@ -7839,7 +7863,7 @@ void MainWindow::updateCoreAvailability() {
     }.filter(QRegularExpression(".+")).join("\n");
     if (coreManagementDetails_) {
         // The report retains full diagnostics; keep this non-scrolling dialog bounded.
-        QString summary = QStringList{repairFailure_, startupDiagnostic_, development_->failed() ? development_->status() : QString{}, lastCoreError_}.filter(QRegularExpression(".+")).join("\n");
+        QString summary = QStringList{failureDetail, startupDiagnostic_, development_->failed() ? development_->status() : QString{}, lastCoreError_}.filter(QRegularExpression(".+")).join("\n");
         summary = QStringList{probeDiagnostic, summary}.filter(QRegularExpression(".+")).join("\n");
         coreManagementDetails_->setText(summary.left(420) + (summary.size() > 420 ? QStringLiteral("…") : QString{}));
         coreManagementDetails_->setVisible(!summary.isEmpty());
