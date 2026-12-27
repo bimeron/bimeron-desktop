@@ -599,6 +599,12 @@ QString coreExecutablePath() {
 #endif
 }
 
+#ifdef Q_OS_WIN
+bool serviceReadyState(const QString &state) {
+    return state == "disconnected" || state == "connected";
+}
+#endif
+
 QPushButton *navButton(const QString &text) {
     auto *button = new QPushButton(text);
     button->setCheckable(true);
@@ -5443,7 +5449,11 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
         connectionFailure(command, CoreClient::Failure::Incompatible, tr("The GUI and core protocol versions are incompatible"));
         return;
     }
-    if (availabilityIpcCheckPending_ && !error.isEmpty() && (command == "hello" || command == "status")) {
+    bool checkingService = availabilityIpcCheckPending_;
+#ifdef Q_OS_WIN
+    checkingService = checkingService || availabilityVerificationDeadline_ || awaitingRepairStatus_;
+#endif
+    if (checkingService && !error.isEmpty() && (command == "hello" || command == "status")) {
         connectionFailure(command, CoreClient::Failure::InvalidResponse, tr("Incompatible response from core"));
         return;
     }
@@ -5593,6 +5603,10 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
     }
     if (command == "status") {
         availabilityIpcCheckPending_ = availabilityIpcCheckQueued_;
+#ifdef Q_OS_WIN
+        // A timeout ends the progress indicator. Only a fresh status can clear the failure.
+        if (awaitingRepairStatus_ && !cleanupBlocked_ && serviceReadyState(state_)) awaitingRepairStatus_ = false;
+#endif
         statusNeeded_ = false;
         nextStatus_ = pollClock_.elapsed() + 2000;
     }
@@ -6803,7 +6817,13 @@ void MainWindow::startRepairSession() {
     if (QCoreApplication::arguments().contains("--visual-check") && !repairCommandTest_) return;
     updateCoreAvailability();
     if (!settingsRetry_->isEnabled() || repairSession_) return;
+#ifdef Q_OS_WIN
+    if (settingsRetry_->property("plainServiceStart").toBool()) return;
+    // Let the broker request separate consent only after finding owned leftovers.
+    repairNetworkRecovery_ = false;
+#else
     repairNetworkRecovery_ = repairSnapshot_.cleanup;
+#endif
     repairDisruption_ = repairNetworkRecovery_ || repairSnapshot_.interrupted || repairSnapshot_.localFailed
         || repairSnapshot_.service == ServiceObservation::Running;
     if (repairDisruption_ && QMessageBox::warning(coreManagement_, tr("Restore service"),
@@ -6811,6 +6831,10 @@ void MainWindow::startRepairSession() {
             ? tr("Recovery removes leftover routes, DNS settings, and the kill switch. Direct network access may be restored. Continue?")
             : tr("Repair may stop the owned service and interrupt VPN or proxy traffic. Continue?"),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+#ifdef Q_OS_WIN
+    // A fresh status can report an update hold while the modal prompt is open.
+    if (!updateResidual_.isEmpty()) return;
+#endif
     repairSession_ = true;
     repairVerificationPending_ = false;
     repairSessionDone_ = repairSessionOK_ = false;
@@ -7197,6 +7221,9 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
             serviceStartBlock_ = DevelopmentCore::StartBlock::None;
             repairStopFailed_ = false;
             repairVerificationPending_ = true;
+#ifdef Q_OS_WIN
+            awaitingRepairStatus_ = true;
+#endif
             appendLog(tr("Repair steps completed; verifying service readiness."));
             beginAvailabilityVerification();
         } else {
@@ -7216,6 +7243,10 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
     repairCommandStarted_ = -1;
     repairWatchdogExpired_ = false;
     if (repairCommand_ == QStringList{"service", "stop"}) repairStopFailed_ = exitCode != 0;
+#ifdef Q_OS_WIN
+    // Core reports command failure as 1. Permission and migration outcomes are separate.
+    if (repairCommand_ == QStringList{"service", "start"}) serviceStartFailed_ = exitCode == 1;
+#endif
     if (exitCode != 0) repairFailure_ = tr("Failed step: %1 (code %2)").arg(serviceCommandDescription_).arg(exitCode);
     if (exitCode != 0) {
         repairHistory_.append(repairFailure_);
@@ -7348,11 +7379,18 @@ bool MainWindow::serviceStartLocationTrusted() const {
     return developerMode_ || (TrustedCore::protectedExecutable(coreExecutablePath())
         && TrustedCore::protectedExecutable(QCoreApplication::applicationFilePath()));
 }
+
+bool MainWindow::canStartStoppedService() const {
+    return !nativeSession_ && !nativeOwnerBlocked_ && !development_->local() && !development_->interruptedRecovery()
+        && !cleanupBlocked_ && updateResidual_.isEmpty() && !repairStopFailed_ && !serviceStartFailed_
+        && !availabilityVerificationDeadline_
+        && serviceStartBlock_ == DevelopmentCore::StartBlock::None && installedStoppedService() && serviceStartLocationTrusted();
+}
 #endif
 
 void MainWindow::requestServiceStart() {
 #ifdef Q_OS_WIN
-    if (!repairCommandTest_ && (!installedStoppedService() || !serviceStartLocationTrusted())) return;
+    if (!repairCommandTest_ && !canStartStoppedService()) return;
 #endif
     if (manualServiceStartPending_ || manualStartInspection_ || controlBlocked()
         || development_->local() || repairStopFailed_ || repairCommandPending_) return;
@@ -7390,7 +7428,7 @@ void MainWindow::requestServiceStart() {
             return;
         }
 #ifdef Q_OS_WIN
-        if (!repairCommandTest_ && (!installedStoppedService() || !serviceStartLocationTrusted())) {
+        if (!repairCommandTest_ && !canStartStoppedService()) {
             manualServiceStartPending_ = false;
             updateCoreAvailability();
             return;
@@ -7441,9 +7479,8 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
     }
     if (serviceObservation_ != ServiceObservation::Stopped || startupStartAttempted_) return;
     startupStartAttempted_ = true;
-    if (start) { start(); return; } // Isolated tests replace the complete mutation boundary.
     const quint64 generation = serviceProbeGeneration_;
-    development_->inspectSystemStart([this, generation](DevelopmentCore::StartInspection inspection) {
+    const auto inspected = [this, generation, start](DevelopmentCore::StartInspection inspection) {
         const bool allowed = inspection.allowed();
         const QString diagnostic = inspection.diagnostic;
         if (!startupPreparationPending_ || generation != serviceProbeGeneration_) return;
@@ -7453,6 +7490,13 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
             finishStartupPreparation(false);
             return;
         }
+#ifdef Q_OS_WIN
+        if (!canStartStoppedService()) {
+            finishStartupPreparation(false, tr("Safe startup could not be verified."));
+            return;
+        }
+#endif
+        if (start) { start(); return; }
         if (!QFileInfo::exists(coreExecutablePath())) {
             finishStartupPreparation(false, tr("The core CLI was not found next to the application."));
             return;
@@ -7461,7 +7505,9 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
             startupServiceCommand_ = false;
             finishStartupPreparation(false, tr("Service launch permission was canceled or the service could not be started."));
         }
-    });
+    };
+    if (start) inspected({}); // Isolated tests replace preflight and dispatch, but still check the registered image.
+    else development_->inspectSystemStart(inspected);
 }
 
 void MainWindow::beginAvailabilityVerification(bool preserveAutoConnect) {
@@ -7573,8 +7619,12 @@ void MainWindow::updateCoreAvailability() {
         repairHistory_.append(repairFailure_);
     }
     if (!connectionLabel_) return;
-    const bool ready = !repairSession_ && helloReady_ && !statusNeeded_ && !cleanupBlocked_ && !availabilityIpcCheckPending_
+    bool ready = !repairSession_ && helloReady_ && !statusNeeded_ && !cleanupBlocked_ && !availabilityIpcCheckPending_
         && !development_->failed() && !development_->busy();
+#ifdef Q_OS_WIN
+    if (awaitingRepairStatus_) ready = false;
+    if (ready) serviceStartFailed_ = false;
+#endif
     if (ready) { serviceStartBlock_ = DevelopmentCore::StartBlock::None; repairStopFailed_ = false; }
     const bool busy = development_->busy() || serviceCommandProcess_ || linuxServiceProcess_
         || coreUpdateCommand_ || coreUpdateAwaitingResult_ || quitRequested_ || startupPreparationPending_ || manualStartInspection_ || serviceStatusProcess_ || repairCommandPending_ || repairSession_
@@ -7585,6 +7635,9 @@ void MainWindow::updateCoreAvailability() {
         else if (pollClock_.elapsed() >= availabilityVerificationDeadline_) {
             availabilityVerificationDeadline_ = 0;
             availabilityVerificationFailed_ = true;
+#ifdef Q_OS_WIN
+            if (repairCommand_ == QStringList{"service", "start"}) serviceStartFailed_ = true;
+#endif
             repairFailure_ = tr("Failed step: waiting for service response (timeout)");
             repairHistory_.append(repairFailure_);
         }
@@ -7727,17 +7780,27 @@ void MainWindow::updateCoreAvailability() {
     }
 #ifdef Q_OS_WIN
     const bool stoppedService = serviceObservation_ == ServiceObservation::Stopped;
-    const bool canStartService = stoppedService && !busy && !controlBlocked() && installedStoppedService()
-        && serviceStartLocationTrusted() && !cleanupBlocked_ && !nativeSession_
-        && !development_->interruptedRecovery() && serviceStartBlock_ == DevelopmentCore::StartBlock::None;
-    if (stoppedService && coreManagementResult_ == ServiceWindowResult::Current && !busy) {
-        title = tr("Connection service is stopped");
-        if (!serviceStartLocationTrusted()) message = tr("Starting the service requires a protected installation of Bimeron.");
-        else if (!canStartService) message = startupDiagnostic_.isEmpty()
-            ? tr("Safe startup could not be verified.") : startupDiagnostic_;
+    const bool canStartService = stoppedService && !busy && !controlBlocked() && canStartStoppedService();
+    if (!updateResidual_.isEmpty()) {
+        recoveryAction_ = RecoveryAction::None;
+        if (coreManagementResult_ == ServiceWindowResult::Current && !busy) {
+            title = tr("Protection after an update is active");
+            message = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
+        }
+    } else if (stoppedService && coreManagementResult_ == ServiceWindowResult::Current && !busy
+               && recoveryAction_ == RecoveryAction::Restore) {
         if (canStartService) {
+            title = servicePermissionCanceled_ ? tr("Permission was not granted") : tr("Connection service is stopped");
             action = tr("Start service");
             message = tr("Start Core and confirm the Windows prompt.");
+        } else if (!repairBrokerAvailable) {
+            message = tr("The trusted repair component is unavailable. Ask an administrator to install the official Bimeron package with the repair component.");
+        } else {
+            action = tr("Restore service");
+            const bool failedStart = serviceStartFailed_ && repairCommand_ == QStringList{"service", "start"};
+            if (failedStart) title = tr("Could not start Bimeron Core");
+            if (repairDiagnosis_.cause == Cause::Stopped && (repairFailure_.isEmpty() || failedStart))
+                message = tr("Restore checks trusted components and repairs the service while preserving profiles and settings.");
         }
     }
 #endif
@@ -7769,11 +7832,11 @@ void MainWindow::updateCoreAvailability() {
     if (settingsRetry_) {
         settingsRetry_->setText(action);
         const bool canRestore = coreManagementResult_ == ServiceWindowResult::Current
-            && repairDiagnosis_.action == ConnectionRepair::Action::Restore;
-        #ifdef Q_OS_WIN
-        const bool available = stoppedService ? canStartService && coreManagementResult_ == ServiceWindowResult::Current
-            : canRestore && repairBrokerAvailable;
-        settingsRetry_->setProperty("plainServiceStart", stoppedService || manualServiceStartPending_);
+            && recoveryAction_ == RecoveryAction::Restore;
+#ifdef Q_OS_WIN
+        const bool available = canRestore && !nativeSession_ && !nativeOwnerBlocked_
+            && (canStartService || repairBrokerAvailable);
+        settingsRetry_->setProperty("plainServiceStart", canStartService || manualServiceStartPending_);
         if (!stoppedService && available && !repairCommandTest_)
             settingsRetry_->setText(tr("Restore service"));
 #else
@@ -8097,6 +8160,8 @@ void MainWindow::recoverNetwork() {
     const auto timeoutTitle = tr("Network check timed out");
     const auto timeoutText = tr("Bimeron Core did not finish the check in time.");
     const auto runningTimeoutText = tr("Open the Bimeron service window to check why Core is not responding.");
+    const auto recoveryTitle = tr("Network recovery required");
+    const auto serviceRepairText = tr("Service repair checks ownership and asks for consent before stopping or changing the service.");
     const auto retryFailedText = tr("Check the connection status before trying again.");
     const auto incompleteText = tr("The available checks do not establish whether internet access works.");
     const auto retryText = tr("You can retry the current VPN session.");
@@ -8122,12 +8187,11 @@ void MainWindow::recoverNetwork() {
     auto verifyStartUntil = std::make_shared<qint64>(0);
     const QList<QPair<QLabel *, QStringList>> samples{
         {title, {checkingTitle, retryingTitle, timeoutTitle, startedTitle, startCanceled, startFailed, startTimedOut, runningWaiting, runningNoReply, stoppedTitle, tr("Network state is incomplete"),
-                 tr("VPN lost its connection"), tr("Protection after an update is active"),
+                 tr("VPN lost its connection"), tr("Protection after an update is active"), recoveryTitle,
                  tr("A tunnel DNS rule was detected"), tr("Possible leftover VPN routes detected"), detected, holding,
                  tr("No leftover Bimeron settings detected"), tr("Could not determine network state"),
                  tr("Bimeron Core service is not responding"), tr("VPN reconnected"), tr("VPN reconnection failed")}},
-        {summary, {tr("Starting the service requires a protected installation of Bimeron."),
-                   tr("Safe startup could not be verified."), startTroubleshooting, stoppedText, waitingText, timeoutText,
+        {summary, {serviceRepairText, startTroubleshooting, stoppedText, waitingText, timeoutText,
                    runningTimeoutText, retryFailedText, incompleteText, retryText, updateText, holdingText, filtersText, routesText}},
         {vpn, QStringList{unknown, pending} + states.values()},
         {dns, QStringList{unknown, pending} + dnsStates.values()},
@@ -8234,12 +8298,13 @@ void MainWindow::recoverNetwork() {
         resetTun->setToolTip(wintunResetStatus_->toolTip());
         dialog->reflow();
     };
-    const auto startAllowed = [this, snapshot, reader] {
+    const auto recoveryRequired = [snapshot] {
+        return ReconnectPolicy::fromIpc(snapshot->status, snapshot->capabilities).recoveryRequired;
+    };
+    const auto startAllowed = [this, snapshot, reader, recoveryRequired] {
         return snapshot->serviceState == SERVICE_STOPPED && !manualServiceStartPending_ && !reader->busy() && !controlBlocked()
-            && !development_->local() && !development_->interruptedRecovery() && !cleanupBlocked_
             && !coreUpdatePrompting_ && !repairCommandPending_ && operation_.isEmpty()
-            && !nativeSession_ && startReadyPath_.isEmpty() && !stopRequested_ && installedStoppedService()
-            && serviceStartLocationTrusted();
+            && startReadyPath_.isEmpty() && !stopRequested_ && !recoveryRequired() && canStartStoppedService();
     };
     const auto render = [=, this](const QString &failure, bool checking) {
         const auto undetermined = checking ? pending : unknown;
@@ -8269,7 +8334,8 @@ void MainWindow::recoverNetwork() {
         else if (filters == "present" || killSwitch == "residual") protectionStatus = detected;
         else if (filters == "absent") protectionStatus = noFilters;
 
-        const bool retryAvailable = !checking && failure.isEmpty() && canRetry();
+        const bool needsRecovery = recoveryRequired();
+        const bool retryAvailable = !checking && failure.isEmpty() && !needsRecovery && canRetry();
         const bool updateHeld = !CoreUpdateResume::guard(snapshot->status, snapshot->capabilities, snapshot->instance).isEmpty();
         auto heading = tr("Network state is incomplete");
         auto effect = incompleteText;
@@ -8279,13 +8345,15 @@ void MainWindow::recoverNetwork() {
         } else if (!failure.isEmpty()) {
             heading = failure;
             if (failure == timeoutTitle) effect = timeoutText;
-        }
-        else if (retryAvailable) {
-            heading = tr("VPN lost its connection");
-            effect = retryText;
         } else if (updateHeld) {
             heading = tr("Protection after an update is active");
             effect = updateText;
+        } else if (needsRecovery) {
+            heading = recoveryTitle;
+            effect = serviceRepairText;
+        } else if (retryAvailable) {
+            heading = tr("VPN lost its connection");
+            effect = retryText;
         } else if (sessionHolding) {
             heading = holding;
             effect = holdingText;
@@ -8303,15 +8371,15 @@ void MainWindow::recoverNetwork() {
         const bool serviceTimeout = !checking && failure == timeoutTitle
             && snapshot->serviceState == SERVICE_RUNNING;
         if (serviceTimeout) effect = runningTimeoutText;
-        serviceDiagnostics->setVisible(serviceTimeout);
-        if (!checking && !startResult->isEmpty()) {
+        const bool blockedStart = !checking && snapshot->serviceState == SERVICE_STOPPED
+            && !startAvailable && !manualServiceStartPending_;
+        serviceDiagnostics->setVisible(!checking && !updateHeld && (serviceTimeout || blockedStart || needsRecovery));
+        if (!checking && !needsRecovery && !startResult->isEmpty() && (*startResult != startedTitle || failure.isEmpty())) {
             heading = *startResult;
             if (heading == startFailed || heading == startTimedOut) effect = startTroubleshooting;
-        } else if (!checking && snapshot->serviceState == SERVICE_STOPPED) {
+        } else if (!checking && !needsRecovery && snapshot->serviceState == SERVICE_STOPPED) {
             heading = stoppedTitle;
-            effect = startAvailable ? stoppedText
-                : !serviceStartLocationTrusted() ? tr("Starting the service requires a protected installation of Bimeron.")
-                : startupDiagnostic_.isEmpty() ? tr("Safe startup could not be verified.") : startupDiagnostic_;
+            effect = startAvailable ? stoppedText : serviceRepairText;
         }
         startService->setVisible(startAvailable || manualServiceStartPending_);
         startService->setEnabled(startAvailable);
@@ -8438,7 +8506,9 @@ void MainWindow::recoverNetwork() {
             snapshot->status = status;
             if (*verifyStartUntil || !startResult->isEmpty()) {
                 startDetail->clear();
-                finishStart(startedTitle);
+                const bool ready = snapshot->serviceState == SERVICE_RUNNING && !recoveryRequired()
+                    && serviceReadyState(status.value("State").toString());
+                finishStart(ready ? startedTitle : QString{});
             }
             if (snapshot->capabilities.value("windows_network_observation_contract") == QJsonValue(1)) {
                 reader->request("observe_windows_network", {{"instance", instance}});
@@ -8510,7 +8580,7 @@ void MainWindow::recoverNetwork() {
     connect(startService, &QPushButton::clicked, dialog, [=, this] {
         if (!startAllowed()) { read(); return; }
 #ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
-        if (!qEnvironmentVariableIsEmpty("BIMERON_TEST_EMERGENCY_ENDPOINT")) {
+        if (!qEnvironmentVariableIsEmpty("BIMERON_TEST_EMERGENCY_ENDPOINT") && !repairCommandTest_) {
             finishStart(startCanceled);
             render({}, false);
             return;

@@ -2,7 +2,7 @@
 
 Profiles and Settings open the same native Bimeron service dialog. It presents a
 specific observed cause and short explanation. The collapsed footer contains
-Details, Close and Restore. Findings, bounded technical evidence and report export
+Details, Close and the applicable service action. Findings, bounded technical evidence and report export
 appear only inside Details; there are no manual-instruction or download primary
 actions. The window is fixed, content-sized and uses the application theme.
 
@@ -54,10 +54,10 @@ The repair assessment recognizes that installed broker even when the GUI runs
 from a development directory. The service header uses the success palette and
 capitalized Running text for an observed running service; IPC readiness remains
 a separate check.
-If that broker is absent, repair reports the missing protected component without
-trying to execute a missing file. Secure automatic bootstrap when no protected
-broker remains is not implemented; the current UI does not claim that this case
-has been repaired. The package's old pinned Core is not proof of broker support.
+On Windows, the protected broker registered by MSI takes precedence over an
+adjacent protected broker or the protected GUI's embedded fallback. Without a
+trusted option the dialog explains that the repair component is unavailable.
+Replacing the GUI alone does not upgrade a registered broker.
 
 Unknown ownership, an occupied lock, and a recovery journal are not permission to
 kill a process or reset networking. A journal records intent, not network damage.
@@ -71,6 +71,34 @@ The legacy guarded service controls remain separate implementation facilities;
 the repair dialog does not expose them or chain their per-command elevations.
 Signed service updates retain their existing signature and responding-service
 prerequisites outside this repair session.
+
+## Windows stopped service and recovery
+
+After a fresh check, both Windows dialogs offer **Start service** for an
+intact, safely startable stopped service. Ordinary startup applies the same
+check after preflight. It makes no automatic start or repair request if the
+registered image is missing or unsafe. A missing registered executable,
+unconfirmed cleanup, a blocked preflight or a failed Core start must not hide
+the protected repair path. In those cases **Bimeron service** offers **Restore
+service** when a trusted broker is available. Emergency network recovery links
+back to that dialog for a new check. Opening either dialog never starts repair.
+Canceling permission is not evidence that the service needs repair.
+
+Acceptance requires one explicit action per attempt, no fallback to a writable
+executable and no automatic retry. A network change needs its own informed
+consent. A running service or a successful helper exit alone cannot establish
+readiness. Both hello and status must succeed for the same instance. A failed
+or stopping session, residual protection or a recovery error must not be
+presented as success during repair verification or in Emergency network
+recovery. After a timeout, repainting the same status or receiving an event
+does not establish readiness. A later healthy status can clear the failure.
+Outside repair, a failed VPN profile alone does not make the service
+unavailable. Ordinary leftovers link to **Bimeron service**. Both dialogs leave a confirmed update
+hold in the update flow, including a hold detected while the service
+interruption prompt is open. If the service is stopped and no live status is
+available, only the broker can check for an update hold before network recovery.
+Check the same fault after reopening the dialog, then verify the
+installed version, profile contents and settings after restarting Desktop.
 
 ## Ordinary startup and validation
 

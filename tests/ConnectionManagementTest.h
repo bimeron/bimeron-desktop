@@ -2841,6 +2841,7 @@ struct ConnectionManagementTest {
                                   {"status", status}};
                 if (command == "hello" && supported)
                     reply["capabilities"] = QJsonObject{{"windows_network_observation_contract", 1},
+                        {"kill_switch_update_hold", true}, {"kill_switch_update_resume", true},
                         {"wintun_adapter_reset", 1},
                         {"windows_network_route_details_contract", routeDetailsSupported ? 1 : 0}};
                 if (command == "observe_windows_network") {
@@ -3070,8 +3071,98 @@ struct ConnectionManagementTest {
                 "retry becomes available after a fresh stopped observation");
         start->click();
         require(title->text() == MainWindow::tr("Service start canceled"), "canceled service start is explicit");
+        window.cleanupBlocked_ = true;
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && start->isHidden()
+                && serviceDiagnostics->isVisible() && !window.repairSession_,
+                "blocked startup links back to service diagnostics without changing the network");
+        window.cleanupBlocked_ = false;
         window.sessionActive_ = false;
-        window.setProperty("emergencyFixtureStopped", false);
+        observation = {};
+        window.core_.setEndpoint(resetServer.serverName());
+        int starts = 0;
+        window.repairInspectionTest_ = [](auto done) { done({DevelopmentCore::StartBlock::None, {}}); };
+        window.repairCommandTest_ = [&](const QStringList &command) {
+            require(command == QStringList{"service", "start"}, "neither emergency Start nor an update hold can dispatch repair");
+            ++starts;
+        };
+        const auto startThenObserve = [&](const QJsonObject &observed) {
+            window.setProperty("emergencyFixtureStopped", true);
+            status = QJsonObject{{"State", "disconnected"}};
+            again->click();
+            require(waitFor([&] { return start->isVisible() && start->isEnabled(); }), "fresh emergency start");
+            start->click();
+            require(window.manualServiceStartPending_, "emergency start waits for the selected command");
+            window.setProperty("emergencyFixtureStopped", false);
+            window.finishServiceCommand(0);
+            window.core_.cancel();
+            const QJsonObject ready{{"instance", "emergency"}, {"status", status}};
+            window.handleReply("hello", ready);
+            window.handleReply("status", ready);
+            window.updateCoreAvailability();
+            status = observed;
+            commands.clear();
+            require(waitFor([&] { return again->isEnabled() && commands.contains("observe_windows_network"); }),
+                    "emergency verifies the current service");
+        };
+        startThenObserve({{"State", "failed"}, {"KillSwitch", "residual"}});
+        require(title->text() == MainWindow::tr("Network recovery required"),
+                "failed start with residual protection cannot report readiness");
+        require(serviceDiagnostics->isVisible() && !window.repairSession_, "residual protection offers diagnostics");
+        status = {{"State", "disconnected"}, {"LastError", "cleanup_failed_run_recover"}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && serviceDiagnostics->isVisible()
+                && starts == 1, "an explicit recovery code links to service diagnostics without a command");
+        status = {{"State", "failed"}, {"KillSwitch", "residual"}, {"ResidualReason", "update"},
+                  {"LastError", "cleanup_failed_run_recover"}, {"ResidualProfile", QString(64, 'a')},
+                  {"ResidualGeneration", QString(64, 'b')}};
+        again->click();
+        require(waitFor([&] { return again->isEnabled(); }) && serviceDiagnostics->isHidden()
+                && title->text() == MainWindow::tr("Protection after an update is active"),
+                "update protection stays in its own flow");
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.capabilities_ = {{"kill_switch_update_hold", true}, {"kill_switch_update_resume", true}};
+        window.cleanupBlocked_ = true;
+        window.updateCoreAvailability();
+        require(window.settingsRetry_->isEnabled(), "running service with ordinary leftovers offers inspection");
+        QMetaObject::invokeMethod(&window, [&] {
+            auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            require(prompt && prompt->button(QMessageBox::Yes), "service interruption needs confirmation");
+            window.handleStatus(status);
+            window.updateCoreAvailability();
+            prompt->button(QMessageBox::Yes)->click();
+        }, Qt::QueuedConnection);
+        window.startRepairSession();
+        require(!window.repairSession_ && starts == 1, "an update hold arriving during consent prevents dispatch");
+        require(!window.updateResidual_.isEmpty() && window.settingsRetry_->isHidden()
+                && !window.settingsRetry_->isEnabled() && window.coreManagementTitle_->text() == title->text(),
+                "service management must not offer ordinary repair for an update hold");
+        window.startRepairSession();
+        require(!window.repairSession_ && starts == 1, "a confirmed update hold cannot enter repair");
+        window.invalidateConnection();
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        window.setProperty("emergencyFixtureStopped", true);
+        window.updateCoreAvailability();
+        require(window.updateResidual_.isEmpty() && window.settingsRetry_->isEnabled()
+                && !window.settingsRetry_->property("plainServiceStart").toBool(),
+                "a stopped service without live status requires protected inspection");
+        window.cleanupBlocked_ = false;
+        startThenObserve({{"State", "stopping"}});
+        require(title->text() != MainWindow::tr("Bimeron Core is ready"), "stopping is not ready");
+        startThenObserve({{"State", "disconnected"}});
+        require(title->text() == MainWindow::tr("Bimeron Core is ready") && starts == 3,
+                "a verified clean start reports readiness exactly once per click");
+        status = {{"State", "failed"}, {"KillSwitch", "residual"}};
+        window.wintunResetPending_ = true;
+        emit window.wintunResetChanged();
+        window.wintunResetPending_ = false;
+        emit window.wintunResetChanged();
+        require(waitFor([&] { return again->isEnabled(); }) && serviceDiagnostics->isVisible()
+                && title->text() != MainWindow::tr("Bimeron Core is ready") && starts == 3,
+                "a refreshed residual supersedes a previous successful start");
+        window.repairCommandTest_ = {};
+        window.repairInspectionTest_ = {};
+        status = {{"State", "disconnected"}};
         again->click();
         require(waitFor([&] { return again->isEnabled(); }) && start->isHidden(),
                 "running SCM hides service start");
@@ -5427,6 +5518,132 @@ struct ConnectionManagementTest {
             {"status", QJsonObject{{"State", "disconnected"}}}});
         require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
                 "fresh status completes start and hides the action");
+
+        const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+        window.invalidateConnection();
+        window.probeTestMode_.clear();
+        window.coreManagementResult_ = MainWindow::ServiceWindowResult::Current;
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        window.repairSnapshotTest_ = [](auto &s) { s.helperAvailable = s.helperTrusted = true; };
+        window.coreManagement_->show();
+        const auto action = [&](bool start) {
+            window.updateCoreAvailability();
+            return window.settingsRetry_->isVisible() && window.settingsRetry_->isEnabled()
+                && window.settingsRetry_->property("plainServiceStart").toBool() == start
+                && window.settingsRetry_->text() == (start ? MainWindow::tr("Start service") : MainWindow::tr("Restore service"));
+        };
+        window.setProperty("emergencyFixtureStopped", true);
+        require(action(true), "an intact stopped service offers ordinary start");
+        window.cleanupBlocked_ = true;
+        require(action(false), "unconfirmed cleanup keeps protected repair reachable when stopped");
+        window.settingsRetry_->click();
+        require(window.repairSession_ && !window.repairDisruption_ && !window.repairNetworkRecovery_,
+                "requesting inspection while stopped does not consent to network changes");
+        window.finishServiceCommand(126);
+        require(action(false) && starts.size() == 2 && !window.repairSession_,
+                "denied repair leaves the same action available without dispatching another command");
+        window.cleanupBlocked_ = false;
+        window.setProperty("emergencyFixtureStopped", false);
+        require(action(false), "a missing registered service image still offers protected repair");
+        window.settingsRetry_->click();
+        window.settingsRetry_->click();
+        require(starts.size() == 3 && starts.last().startsWith("repair-session ") && window.repairSession_,
+                "only one explicit broker attempt for a missing service image");
+        window.finishServiceCommand(1);
+        require(action(false) && starts.size() == 3, "failed repair remains retryable without automatic dispatch");
+        window.setProperty("emergencyFixtureStopped", true);
+        for (const int code : {5, 126, 1}) {
+            require(action(true), "ordinary start remains available before an actual start failure");
+            window.settingsRetry_->click();
+            require(starts.last() == "service start", "ordinary start uses the guarded service command");
+            const int count = starts.size();
+            window.finishServiceCommand(code);
+            require(action(code != 1) && starts.size() == count, "only a failed Core start offers explicit repair");
+        }
+        window.settingsRetry_->click();
+        require(starts.last().startsWith("repair-session "), "failed start can enter protected repair");
+        window.repairSessionDone_ = window.repairSessionOK_ = true;
+        window.finishServiceCommand(0);
+        require(!window.settingsRetry_->isEnabled() && window.repairVerificationPending_
+            && !window.helloReady_, "broker success still waits for fresh IPC");
+        window.core_.cancel();
+        const QJsonObject healthy{{"instance", "verified-service"}, {"status", QJsonObject{{"State", "disconnected"}}}};
+        window.handleReply("hello", healthy);
+        auto rejected = healthy;
+        rejected["error"] = "fixture_failure";
+        window.handleReply("status", rejected);
+        window.updateCoreAvailability();
+        require(window.repairVerificationPending_ && !window.settingsRetry_->isEnabled(),
+                "a failed status reply cannot verify repair even when it contains a valid state");
+        window.handleReply("hello", healthy);
+        auto restarted = healthy;
+        restarted["instance"] = "replacement";
+        window.handleReply("status", restarted);
+        require(window.repairVerificationPending_ && !window.helloReady_,
+                "status from a different instance needs a new handshake");
+        window.core_.cancel();
+        window.handleReply("hello", healthy);
+        auto unready = healthy;
+        const auto verifiedMessage = MainWindow::tr("Service repair completed: ready to connect.");
+        for (const auto state : {"stopping", "failed"}) {
+            unready["status"] = QJsonObject{{"State", state}};
+            window.handleReply("status", unready);
+            window.updateCoreAvailability();
+            require(window.repairVerificationPending_ && !window.log_->toPlainText().contains(verifiedMessage),
+                    "a failed or stopping status cannot confirm repair");
+        }
+        window.handleReply("events", healthy);
+        window.updateCoreAvailability();
+        require(window.repairVerificationPending_, "an event snapshot cannot replace a fresh healthy status");
+        window.handleReply("status", healthy);
+        window.updateCoreAvailability();
+        require(!window.repairVerificationPending_ && window.log_->toPlainText().contains(verifiedMessage),
+                "a fresh successful status verifies repair");
+        window.handleReply("status", unready);
+        window.updateCoreAvailability();
+        require(window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready,
+                "a later VPN profile failure does not invalidate a responsive service");
+        window.invalidateConnection();
+        require(action(true), "a later clean stop uses ordinary start after verified readiness");
+        window.settingsRetry_->click();
+        const int beforeTimeout = starts.size();
+        window.finishServiceCommand(0);
+        window.core_.cancel();
+        window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+        require(action(false) && starts.size() == beforeTimeout && !window.manualServiceStartPending_,
+                "an unverified start that returns to stopped leaves explicit repair without another launch");
+        window.settingsRetry_->click();
+        require(window.repairSession_, "the user can request repair after a start timeout");
+        window.repairSessionDone_ = window.repairSessionOK_ = true;
+        window.finishServiceCommand(0);
+        window.core_.cancel();
+        window.handleReply("hello", healthy);
+        unready["status"] = QJsonObject{{"State", "stopping"}};
+        window.handleReply("status", unready);
+        window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+        window.updateCoreAvailability();
+        require(!window.repairVerificationPending_ && window.availabilityVerificationFailed_,
+                "a stopping service reaches the bounded verification failure");
+        window.updateCoreAvailability();
+        require(window.availabilityVerificationFailed_ && !window.repairSnapshot_.ready,
+                "redrawing a timed-out repair cannot turn the same stopping status into readiness");
+        window.handleReply("events", healthy);
+        window.updateCoreAvailability();
+        require(window.availabilityVerificationFailed_ && !window.repairSnapshot_.ready,
+                "an event cannot clear a repair timeout");
+        window.handleReply("status", healthy);
+        window.updateCoreAvailability();
+        require(!window.availabilityVerificationFailed_ && window.repairSnapshot_.ready,
+                "fresh healthy status clears a previous repair timeout");
+        window.invalidateConnection();
+        require(action(true), "late verified readiness clears the previous start timeout");
+        window.settingsRetry_->click();
+        const int beforeMigration = starts.size();
+        window.finishServiceCommand(78);
+        require(starts.size() == beforeMigration && !window.repairSession_, "migration never auto-dispatches repair");
+        if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
 #endif
     }
 
@@ -5829,6 +6046,19 @@ struct ConnectionManagementTest {
             window.availabilityFailure_ = CoreClient::Failure::Transport;
             window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
         };
+#ifdef Q_OS_WIN
+        const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", "startup-service-fixture");
+        window.setProperty("emergencyFixtureStopped", false);
+        window.repairCommandTest_ = [&](const QStringList &) { ++starts; };
+        reset();
+        window.advanceStartupPreparation([&] { ++starts; });
+        require(starts == 0 && window.startupPreparationFailed_ && !window.startupPreparationPending_
+                && !window.settingsRetry_->isHidden() && window.settingsRetry_->isEnabled()
+                && !window.settingsRetry_->property("plainServiceStart").toBool(),
+                "missing registered executable skips automatic launch and leaves explicit repair");
+        window.setProperty("emergencyFixtureStopped", true);
+#endif
         reset();
         window.connectionFailure("hello", CoreClient::Failure::Transport, "initial unavailable");
         require(!window.autoConnectAttempted_, "initial preparation retains configured auto-connect eligibility");
@@ -5863,6 +6093,10 @@ struct ConnectionManagementTest {
         window.advanceStartupPreparation([&] { ++starts; });
         require(window.startupPreparationFailed_ && starts == 1, "unresponsive running service times out without restart");
         window.core_.cancel();
+#ifdef Q_OS_WIN
+        if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+        else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
+#endif
     }
 
     static void coreAvailabilityAssessment() {
@@ -5897,14 +6131,8 @@ struct ConnectionManagementTest {
         for (const auto observation : {MainWindow::ServiceObservation::Stopped, MainWindow::ServiceObservation::Failed}) {
             window.serviceObservation_ = observation;
             window.updateCoreAvailability();
-            const bool canRequestRepair =
-#ifdef Q_OS_WIN
-                observation != MainWindow::ServiceObservation::Stopped;
-#else
-                true;
-#endif
             require(window.recoveryAction_ == MainWindow::RecoveryAction::Restore
-                    && window.settingsRetry_->isEnabled() == canRequestRepair,
+                    && window.settingsRetry_->isEnabled(),
                     "abandoned lock requires bounded privileged diagnosis");
         }
         window.serviceStartBlock_ = DevelopmentCore::StartBlock::None;
@@ -6552,8 +6780,9 @@ struct ConnectionManagementTest {
             require(window.log_->toPlainText().contains("Repair steps completed; verifying service readiness.")
                 && !window.log_->toPlainText().contains("Service repair completed: ready to connect."),
                 "helper completion is logged without claiming readiness");
-            window.helloReady_ = true;
-            window.statusNeeded_ = false;
+            const QJsonObject healthy{{"instance", "repair-terminal"}, {"status", QJsonObject{{"State", "disconnected"}}}};
+            window.handleReply("hello", healthy);
+            window.handleReply("status", healthy);
             window.updateCoreAvailability();
             require(window.log_->toPlainText().contains("Service repair completed: ready to connect."),
                 "verified repair success reaches Journal");

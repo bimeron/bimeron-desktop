@@ -226,6 +226,8 @@ private:
 #ifdef Q_OS_WIN
     bool installedStoppedService() const;
     bool serviceStartLocationTrusted() const;
+    bool canStartStoppedService() const;
+    bool serviceStartFailed_ = false;
 #endif
     void requestServiceStart();
     bool manualStartInspection_ = false;
@@ -281,6 +283,9 @@ private:
     QString serviceStateCode_;
     QString loggedServiceStateCode_;
     bool repairVerificationPending_ = false;
+#ifdef Q_OS_WIN
+    bool awaitingRepairStatus_ = false;
+#endif
     qint64 probeObservedAt_ = 0;
     qint64 probeDurationMs_ = 0;
     int probeExitCode_ = 0;

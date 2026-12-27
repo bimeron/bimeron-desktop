@@ -686,6 +686,7 @@ int main(int argc, char **argv) {
     }
     if (app.arguments().contains("--service-and-ping-test")) {
         require(app.arguments().contains("--visual-check"), "service and ping tests require isolated visual-check mode");
+        ConnectionManagementTest::startupPreparation();
         ConnectionManagementTest::endpointPingLayout();
         ConnectionManagementTest::serviceManagementFreshCheck();
         return 0;

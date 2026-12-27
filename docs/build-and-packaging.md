@@ -1571,6 +1571,15 @@ configure and verify the staged broker against its target executable pin before
 CPack. BIMERON_REQUIRE_CORE requires a broker matching both the supplied digest
 and the target pin. GUI-only builds can omit it. PE/ELF checks remain mandatory.
 
+For Windows recovery acceptance, install the matching Desktop and Core
+components together in an isolated VM. Record the path and SHA-256 of the
+broker that actually ran. A protected broker registered by MSI in HKLM takes
+precedence over the adjacent and embedded copies. A GUI-only update can leave
+an older broker handling repair, including when a stopped service cannot
+report a pending update hold. Verify the selected broker, bundled Core and
+embedded broker against the intended build before testing cleanup, preservation
+of update protection and recovery without a downgrade.
+
 Updating the bundled core version: after updating the archive pins and verifying
 and extracting all four ZIPs, hash each bimeron(.exe) and update the four
 BIMERON_CORE_EXECUTABLE_SHA256 pins together with version, revision and archive
