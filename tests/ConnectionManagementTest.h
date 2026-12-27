@@ -3965,7 +3965,7 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint("bimeron-auto-connect-selector-" + QUuid::createUuid().toString());
         for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
         window.autoConnectAttempted_ = true;
-        window.store_ = ProfileStore(directory.path());
+        window.store_ = ProfileStore(directory.filePath("profiles"));
         require(window.store_.save(profiles), "save selector fixture");
         auto *selector = window.findChild<QComboBox *>("settingsAutoConnect");
         require(selector && selector == window.autoConnectProfile_ && selector->isEnabled(), "single always-usable selector");
@@ -5230,7 +5230,7 @@ struct ConnectionManagementTest {
             QSettings().setValue("app/autoConnect", state != "off" && state != "empty");
             QSettings().setValue("app/autoConnectProfile", state == "stale" ? QStringLiteral("removed")
                 : profiles.isEmpty() ? QString() : profiles[state == "long" ? 3 : 0].id);
-            window.store_ = ProfileStore(directory.path());
+            window.store_ = ProfileStore(directory.filePath("profiles"));
             require(window.store_.save(profiles), "settings preview store");
             window.refreshProfiles();
             window.pages_->setCurrentIndex(1);
@@ -6338,7 +6338,7 @@ struct ConnectionManagementTest {
         window.validationExecutable_ = QCoreApplication::applicationFilePath();
         window.startupPreparationPending_ = false;
         window.autoConnectAttempted_ = true;
-        window.store_ = ProfileStore(dir.path());
+        window.store_ = ProfileStore(dir.filePath("profiles"));
         window.profiles_ = {{"demo", "Demo", path}, {"other", "Other", dir.filePath("other.conf")}};
         window.profileList_->clear();
         window.profileList_->addItems({"Demo", "Other"});
@@ -6434,7 +6434,7 @@ struct ConnectionManagementTest {
         window.core_.setEndpoint(server.serverName());
         for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
         window.validationExecutable_ = QCoreApplication::applicationFilePath();
-        window.store_ = ProfileStore(directory.path());
+        window.store_ = ProfileStore(directory.filePath("profiles"));
         window.profiles_.clear();
         window.startupPreparationPending_ = false;
         window.autoConnectAttempted_ = true;
@@ -7947,7 +7947,7 @@ struct ConnectionManagementTest {
         write(nativePath, "[Profile]\nName = Native\n[IKEv2]\nWindowsProfile = Fixture\nServerName = vpn.invalid\n[Interface]\nMode = vpn\n");
         const Profile native{ProfileStore::identity(nativePath), "Native", nativePath};
         window.profiles_.append(native);
-        window.store_ = ProfileStore(directory.path());
+        window.store_ = ProfileStore(directory.filePath("profiles"));
         require(window.store_.save(window.profiles_), "save isolated native selector fixture");
         window.refreshProfiles();
         const int nativeRow = window.profiles_.size() - 1;
