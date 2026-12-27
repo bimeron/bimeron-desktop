@@ -226,6 +226,8 @@ private:
 #ifdef Q_OS_WIN
     bool installedStoppedService() const;
     bool serviceStartLocationTrusted() const;
+    bool canStartStoppedService() const;
+    bool serviceStartFailed_ = false;
 #endif
     void requestServiceStart();
     bool manualStartInspection_ = false;
@@ -281,6 +283,10 @@ private:
     QString serviceStateCode_;
     QString loggedServiceStateCode_;
     bool repairVerificationPending_ = false;
+#ifdef Q_OS_WIN
+    bool awaitingRepairStatus_ = false;
+    qint64 residualResponseUntil_ = 0;
+#endif
     qint64 probeObservedAt_ = 0;
     qint64 probeDurationMs_ = 0;
     int probeExitCode_ = 0;
@@ -293,7 +299,7 @@ private:
     QDialog *coreManagement_ = nullptr;
     QPushButton *coreManagementClose_ = nullptr;
     bool retryCoreAvailability();
-    void beginAvailabilityVerification(bool preserveAutoConnect = false);
+    void beginAvailabilityVerification(bool startup = false);
     void advanceStartupPreparation(std::function<void()> start = {});
     void finishStartupPreparation(bool success, const QString &diagnostic = {});
     bool startupPreparationPending_ = false;
@@ -305,6 +311,9 @@ private:
     qint64 startupDeadline_ = 0;
     QString startupDiagnostic_;
     qint64 availabilityVerificationDeadline_ = 0;
+#ifdef Q_OS_WIN
+    bool verifyingServiceStart_ = false;
+#endif
     bool availabilityVerificationFailed_ = false;
     bool verifyServiceCommand_ = false;
     bool verifyInterruptedRecovery_ = false;
