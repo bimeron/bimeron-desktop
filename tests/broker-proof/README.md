@@ -52,3 +52,30 @@ processes. The tagged broker only succeeds after reading EOF without bytes.
 Verify that service and network state are unchanged. Record the proof time
 separately from UAC and initial hello. Never infer recovery success from this
 test. No repair or recovery command is available in this probe.
+
+## Offline full-contract acceptance
+
+The separate contract test never launches a broker, connects to a service
+or sends a recovery command. Use simulated SCM observations and a private
+read-only repair connection. Both fresh hellos must agree with the consent
+and advertise both contracts. Accept one bounded reply for the original
+request, process, open file, uninterrupted channel and unchanged identity
+only while the journal is clear and claimed. Refuse stale, malformed,
+duplicate, missing, expired or incompatible evidence without retry.
+Exercise a Go-serialized success frame independently of the OS fixture.
+Do not enable the capability in the installed application.
+
+The `verify_recovery_broker` request includes the system recovery identity,
+instance, fresh nonce and request ID. The reply binds these to the launch
+PID, volume and file ID. Both frames use version 1 and one terminating LF.
+Limits including LF are 1024 bytes for the request and 256 KiB for the reply.
+The six-second deadline covers one attempt. A failed or lost reply consumes it.
+
+To compare against the synthetic Go serializer fixtures, pass the two files
+to the standalone test. This compares the request as a JSON object and
+checks the unmodified success frame against the fixture's known process,
+file and consent. The fixture uses PID 4321 and synthetic data only.
+
+```powershell
+build/proof-check/Release/proof-contract-test.exe "$fixtures/request.jsonl" "$fixtures/success.jsonl"
+```

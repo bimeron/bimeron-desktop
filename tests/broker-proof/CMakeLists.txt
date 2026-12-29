@@ -16,3 +16,10 @@ target_compile_definitions(broker-proof-test PRIVATE BROKER_SHA256="${BROKER_SHA
 target_link_libraries(broker-proof-test PRIVATE Qt6::Widgets Qt6::Network advapi32 shell32 ole32 uuid)
 enable_testing()
 add_test(NAME proof-offline COMMAND broker-proof-test --self-test)
+
+add_executable(proof-contract-test contract.cpp)
+target_include_directories(proof-contract-test PRIVATE ${src})
+target_compile_features(proof-contract-test PRIVATE cxx_std_20)
+target_compile_definitions(proof-contract-test PRIVATE NOMINMAX)
+target_link_libraries(proof-contract-test PRIVATE Qt6::Network)
+add_test(NAME proof-contract-offline COMMAND proof-contract-test)
