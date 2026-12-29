@@ -260,6 +260,8 @@ private:
     void reloadPendingRestore();
     PinnedRepairImage::Handle pinnedRepairImage_;
     bool repairConsentPending_ = false;
+    bool stoppedRepairAllowed() const;
+    bool residualIdentityRequired_ = false;
 #ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
     std::function<QJsonObject(QDeadlineTimer &)> repairHelloTest_;
 #endif

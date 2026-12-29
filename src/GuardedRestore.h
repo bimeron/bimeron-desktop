@@ -65,12 +65,12 @@ inline bool hasRefusal(const QString &journal, const QString &id) {
 }
 
 inline QString outcome(const QJsonObject &proof, const QString &id) {
-    if (proof.size() != 5 || proof.value("version") != QJsonValue(2) || proof.value("operation_id") != id
-        || proof.value("code").toString().isEmpty()) return "unknown";
+    if (proof.size() != 5 || proof.value("version") != QJsonValue(2) || proof.value("operation_id") != id) return "unknown";
+    const auto code = proof.value("code");
     const auto state = proof.value("current_state");
     const auto outcome = proof.value("outcome");
-    if (outcome == QJsonValue("restored") && state == QJsonValue("clear")) return "restored";
-    if (outcome == QJsonValue("held") && state == QJsonValue("held")) return "held";
+    if (outcome == QJsonValue("restored") && state == QJsonValue("clear") && code == QJsonValue("commit_verified")) return "restored";
+    if (outcome == QJsonValue("held") && state == QJsonValue("held") && code == QJsonValue("hold_verified")) return "held";
     return "unknown";
 }
 }

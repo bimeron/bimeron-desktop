@@ -752,11 +752,15 @@ struct ConnectionManagementTest {
         };
 
         require(window.networkHintLabel_->isHidden(), "portal guidance starts hidden");
+        const QVariant previousLanguage = QSettings().value("app/language");
+        QSettings().setValue("app/language", "en");
         reply("status", {{"State", "failed"}, {"LastError", "dns_restore_unconfirmed"}, {"NetworkHint", "captive_portal"}});
         require(!window.networkHintLabel_->isHidden()
                 && window.networkHintLabel_->text().contains("Wi-Fi")
                 && window.networkHintLabel_->text().contains("DNS settings before reconnecting"),
                 "DNS recovery guidance and captive portal guidance are both visible");
+        if (previousLanguage.isValid()) QSettings().setValue("app/language", previousLanguage);
+        else QSettings().remove("app/language");
         reply("status", {{"State", "disconnected"}});
         require(window.networkHintLabel_->isHidden(), "a fresh status clears DNS recovery guidance");
         for (const auto &state : QStringList{"disconnected", "connecting", "reconnecting", "failed", "stopping", "connected"}) {
@@ -3127,6 +3131,15 @@ struct ConnectionManagementTest {
         window.cleanupBlocked_ = true;
         window.updateCoreAvailability();
         require(window.settingsRetry_->isEnabled(), "running service with ordinary leftovers offers inspection");
+        window.instance_ = QString(32, 'a');
+        window.statusNeeded_ = false;
+        window.repairHelloTest_ = [&](QDeadlineTimer &) {
+            return QJsonObject{{"instance", window.instance_},
+                {"status", window.updateResidual_.isEmpty() ? QJsonObject{{"KillSwitch", "residual"}} : status},
+                {"capabilities", QJsonObject{{"conditional_recovery_contract", 1}}},
+                {"recovery_identity", QJsonObject{{"owner", "system"}, {"instance", window.instance_},
+                                                  {"generation", QString(64, 'b')}}}};
+        };
         QMetaObject::invokeMethod(&window, [&] {
             auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
             require(prompt && prompt->button(QMessageBox::Yes), "service interruption needs confirmation");
@@ -5603,6 +5616,12 @@ struct ConnectionManagementTest {
                 && window.cleanupBlocked_, "residual cannot end a broker's post-repair check early");
         window.cleanupBlocked_ = false;
         const auto verifiedMessage = MainWindow::tr("Service repair completed: ready to connect.");
+        unready["status"] = QJsonObject{{"State", "disconnected"}, {"LastError", "dns_restore_unconfirmed"}};
+        window.handleReply("status", unready);
+        window.updateCoreAvailability();
+        require(window.repairVerificationPending_ && !window.repairSnapshot_.ready
+                && !window.log_->toPlainText().contains(verifiedMessage),
+                "a disconnected service cannot verify repair while DNS restoration is unconfirmed");
         for (const auto state : {"stopping", "failed"}) {
             unready["status"] = QJsonObject{{"State", state}};
             window.handleReply("status", unready);
@@ -5847,6 +5866,11 @@ struct ConnectionManagementTest {
         QApplication::removeTranslator(&translator);
         window.connectionFailure("status", CoreClient::Failure::Timeout, "fixture timeout");
         require(!responding(), "a transport timeout invalidates the response");
+        window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+        const int beforeRetry = starts.size();
+        window.startRepairSession();
+        require(starts.size() == beforeRetry && !window.repairSession_,
+                "loss of a known residual owner never authorizes legacy repair");
         if (previousEndpoint.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", previousEndpoint);
 #endif
@@ -7054,7 +7078,7 @@ struct ConnectionManagementTest {
         const auto copy = directory.filePath("same-bytes.exe");
         require(QFile::copy(image, copy), "copy fixture image");
         const auto digest = sha.result().toHex();
-        for (const QString mode : {"verified", "changed", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost"}) {
+        for (const QString mode : {"verified", "changed", "stale", "dns", "active", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost"}) {
             MainWindow window;
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -7080,7 +7104,11 @@ struct ConnectionManagementTest {
                 if (mode == "foreign") observed["owner"] = "developer";
                 if (mode == "extra") observed["unrecognized"] = true;
                 if (mode == "malformed") observed["generation"] = "short";
-                QJsonObject hello{{"instance", instance}, {"capabilities", QJsonObject{{"conditional_recovery_contract", 1}}}};
+                QJsonObject status{{"KillSwitch", "residual"}};
+                if (mode == "active") status["Session"] = QJsonObject{{"active", true}};
+                if (mode == "dns") status["LastError"] = "dns_restore_unconfirmed";
+                QJsonObject hello{{"instance", mode == "stale" ? QString(32, 'f') : instance}, {"status", status},
+                                  {"capabilities", QJsonObject{{"conditional_recovery_contract", 1}}}};
                 if (mode != "ambiguous") hello["recovery_identity"] = observed;
                 return hello;
             };
@@ -7267,7 +7295,10 @@ struct ConnectionManagementTest {
                 if (reads == expireRead) deadline.setRemainingTime(0);
                 if (status.isEmpty()) return QJsonObject{};
                 auto capabilities = caps;
-                if (!legacy) capabilities["conditional_recovery_contract"] = 1;
+                if (!legacy) {
+                    capabilities["guarded_restore_contract"] = 1;
+                    capabilities["conditional_recovery_contract"] = 1;
+                }
                 QJsonObject reply{{"instance", window.instance_}, {"capabilities", capabilities}, {"status", status}};
                 if (!legacy && !status.contains("ResidualReason"))
                     reply["recovery_identity"] = QJsonObject{{"owner", "system"}, {"instance", window.instance_}, {"generation", digest}};
@@ -7291,6 +7322,7 @@ struct ConnectionManagementTest {
         exercise(ordinary, ordinary, 0, false, 2);
         exercise(ordinary, ordinary, 0, true);
         exercise(update, update, 2);
+        exercise(update, update, 0, true);
         auto withoutSession = update;
         withoutSession.remove("Session");
         exercise(withoutSession, withoutSession, 2);
@@ -7486,6 +7518,7 @@ struct ConnectionManagementTest {
             require(launches == consentLaunches && !window.repairSession_, "denial terminates without relaunch");
 #ifdef Q_OS_WIN
             require(window.cleanupBlocked_, "denial preserves the broker's cleanup finding");
+            window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
             window.startRepairSession();
             QLocalServer impostor;
             require(impostor.listen("Bimeron.Repair." + window.repairNonce_), "private impostor endpoint");

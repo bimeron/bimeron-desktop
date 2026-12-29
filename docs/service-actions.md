@@ -11,9 +11,10 @@ actions. The window is fixed, content-sized and uses the application theme.
 Restore launches the protected separately installed repair broker once with a
 fresh nonce and the GUI process ID. The GUI authenticates the endpoint against
 the elevated process ID before sending a bounded request. The broker authenticates
-the requesting OS process and user. The request contains only protocol version and
-explicit disruption/network-recovery consent; it is not an arbitrary command or
-path execution interface. Linux uses protected /usr/bin/pkexec directly, not a
+the requesting OS process and user. The ordinary v1 request contains only the
+protocol version and explicit disruption and network recovery consent. Windows
+uses [guarded repair](guarded-repair.md) for a live residual owner (v3) and
+the opt-in lab update hold (v2). Linux uses protected /usr/bin/pkexec directly, not a
 PATH-selected executable or the WSL root-launch shortcut.
 
 If fresh privileged inspection discovers a need for additional consent, the same
@@ -128,6 +129,8 @@ unavailable. Ordinary leftovers link to **Bimeron service**. Both dialogs leave 
 hold in the update flow, including a hold detected while the service
 interruption prompt is open. If the service is stopped and no live status is
 available, only the broker can check for an update hold before network recovery.
+Losing contact with a previously confirmed residual owner does not authorize
+legacy cleanup. Desktop needs fresh evidence from that owner.
 Check the same fault after reopening the dialog, then verify the
 installed version, profile contents and settings after restarting Desktop.
 

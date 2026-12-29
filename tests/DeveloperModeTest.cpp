@@ -627,6 +627,14 @@ int main(int argc, char **argv) {
     app.setQuitOnLastWindowClosed(false);
     QTemporaryDir temporary;
     require(temporary.isValid(), "temporary settings");
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--visual-check") || app.arguments().contains("--pending-restore-startup")) {
+        // Repair resets the endpoint. Keep even the first automatic hello off the installed service.
+        const auto pipe = "bimeron-test-" + QUuid::createUuid().toString(QUuid::Id128);
+        app.setProperty("testSystemPipe", pipe);
+        require(CoreClient::systemEndpoint() == pipe, "private default Core endpoint");
+    }
+#endif
     QCoreApplication::setOrganizationName("BimeronTests");
     QCoreApplication::setApplicationName("DeveloperMode-" + QUuid::createUuid().toString());
     QSettings::setDefaultFormat(QSettings::IniFormat);

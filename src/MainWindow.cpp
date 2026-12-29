@@ -604,8 +604,10 @@ QString coreExecutablePath() {
 }
 
 #ifdef Q_OS_WIN
-bool serviceReadyState(const QString &state) {
-    return state == "disconnected" || state == "connected";
+bool serviceReadyState(const QJsonObject &status) {
+    const auto state = status.value("State");
+    return (state == "disconnected" || state == "connected")
+        && status.value("LastError") != QJsonValue("dns_restore_unconfirmed");
 }
 #endif
 
@@ -5648,7 +5650,7 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 coreManagementResult_ = ServiceWindowResult::Current;
         }
         // A timeout ends the progress indicator. Only a fresh status can clear the failure.
-        if (awaitingRepairStatus_ && !cleanupBlocked_ && serviceReadyState(state_)) awaitingRepairStatus_ = false;
+        if (awaitingRepairStatus_ && !cleanupBlocked_ && serviceReadyState(status)) awaitingRepairStatus_ = false;
 #endif
         statusNeeded_ = false;
         nextStatus_ = pollClock_.elapsed() + 2000;
@@ -5926,6 +5928,9 @@ void MainWindow::handleStatus(const QJsonObject &status) {
     }
     // Any *_run_recover code and leftover protection route to emergency network recovery.
     reconnect_ = ReconnectPolicy::fromIpc(status, capabilities_);
+#ifdef Q_OS_WIN
+    if (reconnect_.residualProtection) residualIdentityRequired_ = true;
+#endif
     if (reconnect_.recoveryRequired && !recoveryVerified_) {
         cleanupBlocked_ = true;
         autoConnectAttempted_ = true;
@@ -6883,6 +6888,12 @@ bool MainWindow::reconcileSavedRefusal(const QString &id) {
     return true;
 }
 
+bool MainWindow::stoppedRepairAllowed() const {
+    return (serviceObservation_ == ServiceObservation::Stopped || serviceObservation_ == ServiceObservation::Missing)
+        && !helloReady_ && !residualIdentityRequired_ && !reconnect_.residualProtection && updateResidual_.isEmpty()
+        && !development_->local() && !development_->interruptedRecovery() && pendingRestoreId_.isEmpty();
+}
+
 QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
     if (expectedInstance.isEmpty() || development_->local() || development_->interruptedCleanupRequired()) return {};
     constexpr int repairHelloTimeoutMs = 6000;
@@ -6904,7 +6915,8 @@ QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
     }
     if (deadline.hasExpired()) return {};
     const auto status = reply.value("status").toObject();
-    if (development_->local() || development_->interruptedCleanupRequired() || !reply.value("error").toString().isEmpty()
+    if (development_->local() || development_->interruptedCleanupRequired()
+        || (reply.contains("error") && reply.value("error") != QJsonValue(""))
         || reply.value("instance") != expectedInstance) return {};
     const auto reason = status.value("ResidualReason");
     if (!reason.isUndefined() && !reason.isString()) return {};
@@ -6912,13 +6924,17 @@ QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
         || status.contains("ResidualProfile") || status.contains("ResidualGeneration"))) return {};
     const auto guard = CoreUpdateResume::guard(status, reply.value("capabilities").toObject(), expectedInstance);
     if (reason == QJsonValue("update")) {
-        if (guard.isEmpty()) return {};
+        if (guard.isEmpty() || reply.value("capabilities").toObject().value("guarded_restore_contract") != QJsonValue(1))
+            return {};
         return {{"instance", expectedInstance}, {"guard", guard}};
     }
     static const QRegularExpression instanceFormat(QStringLiteral(R"(\A[0-9a-f]{32}\z)"));
     static const QRegularExpression generationFormat(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
     const auto token = reply.value("recovery_identity").toObject();
-    if (reply.value("capabilities").toObject().value("conditional_recovery_contract") != QJsonValue(1)
+    if (status.value("KillSwitch") != QJsonValue("residual")
+        || status.value("LastError") == QJsonValue("dns_restore_unconfirmed")
+        || (status.contains("Session") && status.value("Session").toObject().value("active") != QJsonValue(false))
+        || reply.value("capabilities").toObject().value("conditional_recovery_contract") != QJsonValue(1)
         || token.size() != 3 || token.value("owner") != QJsonValue("system")
         || token.value("instance") != expectedInstance || !instanceFormat.match(expectedInstance).hasMatch()
         || !generationFormat.match(token.value("generation").toString()).hasMatch()) return {};
@@ -6952,8 +6968,6 @@ void MainWindow::startRepairSession() {
         if (!reconcileSavedRefusal(pending)) queryGuardedRestore(pending);
         return;
     }
-#endif
-#ifdef Q_OS_WIN
     if (development_->interruptedRecovery()) {
         repairFailure_ = tr("Recovery required. The interrupted developer backend has no verified clean exit.");
         repairHistory_.append(repairFailure_);
@@ -6966,13 +6980,18 @@ void MainWindow::startRepairSession() {
     if (!settingsRetry_->isEnabled()) return;
     repairNetworkRecovery_ = repairSnapshot_.cleanup;
 #ifdef Q_OS_WIN
-    if ((serviceObservation_ == ServiceObservation::Stopped || serviceObservation_ == ServiceObservation::Missing)
-        && updateResidual_.isEmpty() && !reconnect_.residualProtection && !helloReady_)
-        repairNetworkRecovery_ = false;
+    if (stoppedRepairAllowed()) repairNetworkRecovery_ = false;
     const bool checkIdentity = repairNetworkRecovery_ || !updateResidual_.isEmpty() || reconnect_.residualProtection;
     approvedRepairIdentity_ = {};
     repairMutationWrites_ = 0;
-    const auto requested = checkIdentity && helloReady_ && !statusNeeded_ ? readRepairIdentity(instance_) : QJsonObject{};
+    const auto expectedInstance = instance_;
+    const auto freshIdentity = [this, expectedInstance]() -> QJsonObject {
+        if (!helloReady_ || statusNeeded_ || instance_ != expectedInstance) return {};
+        const auto identity = readRepairIdentity(expectedInstance);
+        // The nested hello event loop can also receive a service restart.
+        return helloReady_ && !statusNeeded_ && instance_ == expectedInstance ? identity : QJsonObject{};
+    };
+    const auto requested = checkIdentity ? freshIdentity() : QJsonObject{};
     if (checkIdentity && requested.isEmpty()) {
         repairFailure_ = tr("Recovery is required. The current owner and protection identity could not be verified.");
         appendLog(repairFailure_);
@@ -7000,7 +7019,7 @@ void MainWindow::startRepairSession() {
     guardedRestoreRequest_ = {};
 #ifdef Q_OS_WIN
     if (checkIdentity || (cleanupBlocked_ && helloReady_) || !updateResidual_.isEmpty() || reconnect_.residualProtection) {
-        if (!repairNetworkRecovery_ || requested.isEmpty() || !helloReady_ || statusNeeded_ || readRepairIdentity(instance_) != requested) {
+        if (!repairNetworkRecovery_ || requested.isEmpty() || freshIdentity() != requested) {
             repairFailure_ = tr("Recovery is required. The current owner and protection identity could not be verified.");
             appendLog(repairFailure_);
             return;
@@ -7056,14 +7075,12 @@ void MainWindow::connectRepairSession() {
         if (serviceCommandProcess_ && WaitForSingleObject(reinterpret_cast<HANDLE>(serviceCommandProcess_), 0) == WAIT_TIMEOUT
             && GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(socket->socketDescriptor()), &peer)) {
             authenticated = peer == GetProcessId(reinterpret_cast<HANDLE>(serviceCommandProcess_));
-#ifdef Q_OS_WIN
             if (!approvedRepairIdentity_.isEmpty()) {
                 authenticated = PinnedRepairImage::verifiesPeer(pinnedRepairImage_.get(),
                     reinterpret_cast<HANDLE>(serviceCommandProcess_), peer);
                 appendLog(tr("Restore broker image and pipe verification: %1, launched PID %2, pipe peer PID %3")
                     .arg(authenticated ? "verified" : "refused").arg(GetProcessId(reinterpret_cast<HANDLE>(serviceCommandProcess_))).arg(peer));
             }
-#endif
             if (!authenticated && approvedRepairIdentity_.isEmpty()) {
                 const quintptr child = RepairBootstrap::authenticatedChild(serviceCommandProcess_, peer);
                 authenticated = child != 0;
@@ -7088,8 +7105,7 @@ void MainWindow::connectRepairSession() {
 #ifdef Q_OS_WIN
         if (approvedRepairIdentity_.isEmpty()
             && (repairDisruption_ || repairNetworkRecovery_ || serviceObservation_ == ServiceObservation::Running
-                || (cleanupBlocked_ && (helloReady_ || (serviceObservation_ != ServiceObservation::Stopped
-                    && serviceObservation_ != ServiceObservation::Missing))) || development_->interruptedRecovery())) {
+                || (cleanupBlocked_ && !stoppedRepairAllowed()) || development_->interruptedRecovery())) {
             repairFailure_ = tr("Disruptive repair requires a verified recovery identity.");
             socket->abort();
             return;
@@ -7171,10 +7187,7 @@ bool MainWindow::requestRepairConsent(const QString &kind) {
 #ifdef Q_OS_WIN
     // Some leftovers first become visible after the broker stops or registers the service.
     if (kind == "network-recovery") cleanupBlocked_ = true;
-    // A legacy broker may discover residual protection after its initial
-    // inspection. Only the conditional protocol may authorize that cleanup.
-    if ((serviceObservation_ != ServiceObservation::Stopped && serviceObservation_ != ServiceObservation::Missing)
-        || helloReady_ || reconnect_.residualProtection || !updateResidual_.isEmpty()) {
+    if (!stoppedRepairAllowed()) {
         const auto denial = QJsonDocument(QJsonObject{{"consent", kind}, {"approved", false}}).toJson(QJsonDocument::Compact) + '\n';
         repairFailure_ = tr("Recovery requires a verified protection identity.");
         return repairSocket_->write(denial) == denial.size();
@@ -7194,7 +7207,11 @@ bool MainWindow::requestRepairConsent(const QString &kind) {
         if (repairConsentDialog_ == prompt) repairConsentDialog_ = nullptr;
         if (!repairSession_ || repairSessionDone_ || repairNonce_ != nonce || !socket
             || repairSocket_ != socket || !socket->property("authenticated").toBool()) return;
-        socket->write(QJsonDocument(QJsonObject{{"consent", kind}, {"approved", result == QMessageBox::Yes}})
+        bool approved = result == QMessageBox::Yes;
+#ifdef Q_OS_WIN
+        approved = approved && stoppedRepairAllowed();
+#endif
+        socket->write(QJsonDocument(QJsonObject{{"consent", kind}, {"approved", approved}})
             .toJson(QJsonDocument::Compact) + '\n');
     });
     coreManagement_->show();
@@ -7514,7 +7531,11 @@ void MainWindow::queryGuardedRestore(const QString &operationId) {
     connect(client, &CoreClient::failed, this, [finish] { finish("unknown"); });
     connect(client, &CoreClient::replied, this,
         [client, finish, operationId, expected = QString()](const QString &command, const QJsonObject &reply) mutable {
-            if (reply.contains("error") && !reply.value("error").toString().isEmpty()) { finish("unknown"); return; }
+            if ((reply.contains("error") && reply.value("error") != QJsonValue(""))
+                || reply.value("status").toObject().value("LastError") == QJsonValue("dns_restore_unconfirmed")) {
+                finish("unknown");
+                return;
+            }
             if (command == "hello") {
                 expected = reply.value("instance").toString();
                 if (expected.isEmpty() || reply.value("capabilities").toObject().value("guarded_restore_contract") != QJsonValue(1)) {
@@ -8178,13 +8199,17 @@ void MainWindow::updateCoreAvailability() {
         message = tr("Open this window again after the operation finishes.");
     }
 #ifdef Q_OS_WIN
-    if (ready) serviceStartGrantRequired_ = false;
+    if (ready) {
+        serviceStartGrantRequired_ = false;
+        residualIdentityRequired_ = false;
+    }
     const bool stoppedService = serviceObservation_ == ServiceObservation::Stopped;
     const bool canStartService = stoppedService && !busy && !controlBlocked() && canStartStoppedService();
     if (!updateResidual_.isEmpty()) {
-#ifndef BIMERON_RESTORE_TARGET_SHA256
-        recoveryAction_ = RecoveryAction::None;
+#ifdef BIMERON_RESTORE_TARGET_SHA256
+        if (capabilities_.value("guarded_restore_contract") != QJsonValue(1))
 #endif
+            recoveryAction_ = RecoveryAction::None;
         if (coreManagementResult_ == ServiceWindowResult::Current && !busy) {
             title = tr("Protection after an update is active");
             message = tr("Bimeron resumes protection through the existing update flow when the matching VPN profile is available.");
@@ -8912,7 +8937,7 @@ void MainWindow::recoverNetwork() {
             if (*verifyStartUntil || !startResult->isEmpty()) {
                 startDetail->clear();
                 const bool ready = snapshot->serviceState == SERVICE_RUNNING && !recoveryRequired()
-                    && serviceReadyState(status.value("State").toString());
+                    && serviceReadyState(status);
                 finishStart(ready ? startedTitle : QString{});
             }
             if (snapshot->capabilities.value("windows_network_observation_contract") == QJsonValue(1)) {

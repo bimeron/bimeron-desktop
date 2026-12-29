@@ -1,5 +1,8 @@
 #include "CoreClient.h"
 
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+#include <QCoreApplication>
+#endif
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QTimer>
@@ -14,6 +17,10 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {}
 
 QString CoreClient::systemEndpoint() {
 #ifdef Q_OS_WIN
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+    const auto fixture = qApp ? qApp->property("testSystemPipe").toString() : QString{};
+    if (!fixture.isEmpty()) return fixture;
+#endif
     return windowsServicePipe;
 #elif defined(Q_OS_LINUX)
     return unixControlSocket;

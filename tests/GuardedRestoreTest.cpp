@@ -31,8 +31,11 @@ int main() {
         || QSettings(path, QSettings::IniFormat).value("operation").toString() != id
         || !GuardedRestore::changePending(path, id, {}) || !GuardedRestore::changePending(path, {}, "later")
         || GuardedRestore::changePending(path, id, {})) return EXIT_FAILURE;
-    QJsonObject proof{{"operation_id", id}, {"version", 2}, {"code", "ok"}, {"outcome", "restored"}, {"current_state", "clear"}};
+    QJsonObject proof{{"operation_id", id}, {"version", 2}, {"code", "commit_verified"}, {"outcome", "restored"}, {"current_state", "clear"}};
     if (GuardedRestore::outcome(proof, id) != "restored" || GuardedRestore::outcome(proof, "other") != "unknown") return EXIT_FAILURE;
+    proof["code"] = "dns_restore_unconfirmed";
+    if (GuardedRestore::outcome(proof, id) != "unknown") return EXIT_FAILURE;
+    proof["code"] = "hold_verified";
     proof["current_state"] = "held";
     if (GuardedRestore::outcome(proof, id) != "unknown") return EXIT_FAILURE;
     proof["outcome"] = "held";
