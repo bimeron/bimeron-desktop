@@ -63,7 +63,11 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         return false;
     command_ = command;
     input_.clear();
+#ifdef BIMERON_BROKER_PROOF_TEST
+    requestId_ = QUuid::createUuid().toString(QUuid::Id128);
+#else
     requestId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).left(32);
+#endif
     QJsonObject body{{"version", 1}, {"id", requestId_}, {"command", command}};
     for (auto it = arguments.begin(); it != arguments.end(); ++it)
         body.insert(it.key(), it.value());
