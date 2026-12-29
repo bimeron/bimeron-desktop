@@ -51,7 +51,7 @@ void CoreClient::setEndpoint(const QString &endpoint, qint64 expectedProcess) {
     expectedProcess_ = expectedProcess;
 }
 
-bool CoreClient::request(const QString &command, const QJsonObject &arguments, int timeoutMs) {
+bool CoreClient::request(const QString &command, const QJsonObject &arguments, int timeoutMs, std::optional<Qt::TimerType> timerType) {
     if (socket_)
         return false;
     command_ = command;
@@ -153,10 +153,12 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
             finishError(error == QLocalSocket::SocketAccessError ? tr("Access to Core was denied") : tr("Core unavailable"),
                         error == QLocalSocket::SocketAccessError ? Failure::AccessDenied : Failure::Transport);
     });
-    QTimer::singleShot(timeoutMs, current, [this, current] {
+    const auto timeout = [this, current] {
         if (socket_ == current)
             finishError(tr("Core did not respond in time"), Failure::Timeout);
-    });
+    };
+    if (timerType) QTimer::singleShot(timeoutMs, *timerType, current, timeout);
+    else QTimer::singleShot(timeoutMs, current, timeout);
     connectVerified(current, payload, timeoutMs);
     return true;
 }
