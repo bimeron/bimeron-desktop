@@ -7383,7 +7383,7 @@ bool MainWindow::runServiceCommand(const QStringList &arguments, const QString &
     const std::wstring directory = QDir::toNativeSeparators(session ? QFileInfo(executable).absolutePath()
         : QCoreApplication::applicationDirPath()).toStdWString();
     HANDLE handle = nullptr;
-    if (developerMode_ && !session) {
+    if (plainServiceStart(arguments) || (developerMode_ && !session)) {
         std::wstring commandLine = TrustedCore::windowsCommandLine(QStringList{executable} + arguments).toStdWString();
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -7610,6 +7610,10 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
     repairCommandPending_ = false;
     repairCommandStarted_ = -1;
     repairWatchdogExpired_ = false;
+#ifdef Q_OS_WIN
+    // Only the paired Core can diagnose a missing owner grant on a legacy service.
+    if (plainServiceStart(repairCommand_)) serviceStartGrantRequired_ = exitCode == 78;
+#endif
     if (repairCommand_ == QStringList{"service", "stop"}) repairStopFailed_ = exitCode != 0;
 #ifdef Q_OS_WIN
     // Core reports command failure as 1. Permission and migration outcomes are separate.
@@ -7750,7 +7754,7 @@ bool MainWindow::serviceStartLocationTrusted() const {
 
 bool MainWindow::canStartStoppedService() const {
     return !nativeSession_ && !nativeOwnerBlocked_ && !development_->local() && !development_->interruptedRecovery()
-        && !cleanupBlocked_ && updateResidual_.isEmpty() && !repairStopFailed_ && !serviceStartFailed_
+        && !cleanupBlocked_ && updateResidual_.isEmpty() && !repairStopFailed_ && !serviceStartFailed_ && !serviceStartGrantRequired_
         && !availabilityVerificationDeadline_ && !awaitingRepairStatus_
         && serviceStartBlock_ == DevelopmentCore::StartBlock::None && installedStoppedService() && serviceStartLocationTrusted();
 }
@@ -7871,7 +7875,7 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
         }
         if (!runServiceCommand({"service", "start"}, tr("Starting service"), true)) {
             startupServiceCommand_ = false;
-            finishStartupPreparation(false, tr("Service launch permission was canceled or the service could not be started."));
+            finishStartupPreparation(false, tr("The service could not be started."));
         }
     };
     if (start) inspected({}); // Isolated tests replace preflight and dispatch, but still check the registered image.
@@ -8174,6 +8178,7 @@ void MainWindow::updateCoreAvailability() {
         message = tr("Open this window again after the operation finishes.");
     }
 #ifdef Q_OS_WIN
+    if (ready) serviceStartGrantRequired_ = false;
     const bool stoppedService = serviceObservation_ == ServiceObservation::Stopped;
     const bool canStartService = stoppedService && !busy && !controlBlocked() && canStartStoppedService();
     if (!updateResidual_.isEmpty()) {
@@ -8189,13 +8194,17 @@ void MainWindow::updateCoreAvailability() {
         if (canStartService) {
             title = servicePermissionCanceled_ ? tr("Permission was not granted") : tr("Connection service is stopped");
             action = tr("Start service");
-            message = tr("Start Core and confirm the Windows prompt.");
+            message = tr("Start Core and check that it is ready.");
         } else if (!repairBrokerAvailable) {
             message = tr("The trusted repair component is unavailable. Ask an administrator to install the official Bimeron package with the repair component.");
         } else {
             action = tr("Restore service");
-            if (failedStart && showFailure) title = tr("Could not start Bimeron Core");
-            if (repairDiagnosis_.cause == Cause::Stopped && (repairFailure_.isEmpty() || failedStart))
+            if (serviceStartGrantRequired_ && !cleanupBlocked_ && !servicePermissionCanceled_ && !repairStopFailed_
+                && plainServiceStart(repairCommand_) && serviceStartBlock_ == DevelopmentCore::StartBlock::None) {
+                title = tr("Connection service is stopped");
+                message = tr("Restore the service once with administrator permission to let your account start Core.");
+            } else if (failedStart && showFailure) title = tr("Could not start Bimeron Core");
+            else if (repairDiagnosis_.cause == Cause::Stopped && (repairFailure_.isEmpty() || failedStart))
                 message = tr("Restore checks trusted components and repairs the service while preserving profiles and settings.");
         }
     }

@@ -5521,6 +5521,13 @@ struct ConnectionManagementTest {
         require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
                 "fresh status completes start and hides the action");
 
+        require(MainWindow::plainServiceStart({"service", "start"})
+                && !MainWindow::plainServiceStart({"service", "start", "-automatic"})
+                && !MainWindow::plainServiceStart({"service", "stop"})
+                && !MainWindow::plainServiceStart({"repair-session", "nonce", "123"}),
+                "only exact service start uses the ordinary Windows token");
+        require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                "the successful start probe finishes before testing legacy migration");
         const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
         window.invalidateConnection();
@@ -5697,7 +5704,15 @@ struct ConnectionManagementTest {
         const int beforeMigration = starts.size();
         window.finishServiceCommand(78);
         require(starts.size() == beforeMigration && !window.repairSession_, "migration never auto-dispatches repair");
-        require(action(true), "migration does not report unconfirmed cleanup");
+        require(action(false) && !window.cleanupBlocked_ && !window.serviceStartFailed_
+                && window.serviceStartGrantRequired_ && window.settingsAvailability_->text().contains("administrator permission"),
+                "owner migration offers explicit restore without implying damage or cleanup");
+        window.settingsRetry_->click();
+        require(starts.size() == beforeMigration + 1 && starts.last().startsWith("repair-session ") && window.repairSession_,
+                "migration uses the authenticated repair session");
+        window.finishServiceCommand(126);
+        require(action(false) && starts.size() == beforeMigration + 1 && !window.repairSession_,
+                "cancellation cannot prompt again automatically");
         for (bool timedOut : {false, true}) {
             window.coreManagement_->reject();
             window.repairFailure_.clear();
