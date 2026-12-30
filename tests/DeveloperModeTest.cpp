@@ -655,6 +655,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 #ifdef Q_OS_WIN
+    if (app.arguments().contains("--conditional-repair-test")) {
+        require(app.arguments().contains("--visual-check"), "conditional repair requires isolated settings");
+        ConnectionManagementTest::conditionalRepairPipe();
+        ConnectionManagementTest::guardedRepairRouting();
+        return 0;
+    }
     if (app.arguments().contains("--dns-recovery-hint-test")) {
         require(app.arguments().contains("--visual-check"), "DNS recovery hint requires isolated settings");
         ConnectionManagementTest::captivePortalHint();

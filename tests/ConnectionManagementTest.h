@@ -7102,7 +7102,7 @@ struct ConnectionManagementTest {
         const auto digest = sha.result().toHex();
         for (const QString mode : {"verified", "changed", "stale", "dns", "active", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost", "dns-journal",
                                    "proof-ok", "proof-lost", "proof-changed", "proof-dns", "proof-file", "proof-empty",
-                                   "proof-pending", "proof-owner", "proof-session"}) {
+                                   "proof-pending", "proof-owner", "proof-session", "proof-short", "proof-invalid"}) {
             MainWindow window;
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -7144,6 +7144,9 @@ struct ConnectionManagementTest {
                 window.instance_ = instance;
                 window.helloReady_ = true;
                 window.statusNeeded_ = false;
+                window.invalidateConnection();
+                window.proofConnectionGeneration_ = window.connectionGeneration_;
+                if (mode == "proof-short") window.proofWriteTest_ = [](const QByteArray &line) { return line.size() - 1; };
                 window.proofService_ = {ControlServerIdentity::serviceOwner, 501, true, 4, 501};
                 window.pinnedServiceImage_ = PinnedRepairImage::open(image, digest);
                 const QJsonObject status{{"KillSwitch", "residual"}, {"State", "failed"}, {"Attempt", 0},
@@ -7175,17 +7178,46 @@ struct ConnectionManagementTest {
                     }
                     if (mode == "proof-changed") window.instance_ = QString(32, 'c');
                     if (mode == "proof-owner") window.approvedRepairIdentity_ = {};
-                    if (mode == "proof-session") window.statusNeeded_ = true;
+                    if (mode == "proof-session") window.invalidateConnection();
                     return QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n';
                 };
             }
             QSettings journal(QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
                 .filePath("restore-operation.ini"), QSettings::IniFormat);
             if (mode == "pending" || mode == "proof-pending") { journal.setValue("operation", QString(32, 'c')); journal.sync(); }
+            if (mode == "proof-ok") {
+                const auto first = window.beforeConsent_, second = window.afterConsent_;
+                int reads = 0, launches = 0;
+                window.serviceCommandProcess_ = 0;
+                window.repairSession_ = false;
+                window.startupPreparationPending_ = false;
+                window.cleanupBlocked_ = true;
+                window.instance_ = instance;
+                window.helloReady_ = true;
+                window.statusNeeded_ = false;
+                window.repairHelloTest_ = [&](QDeadlineTimer &) {
+                    window.proofService_ = {ControlServerIdentity::serviceOwner, 501, true, 4, 501};
+                    return ++reads == 1 ? first : second;
+                };
+                window.repairCommandTest_ = [&](const QStringList &args) {
+                    require(++launches == 1 && reads == 2 && window.instance_.isEmpty() && !window.helloReady_
+                        && args == QStringList{"repair-session-v3", window.repairNonce_,
+                            QString::number(QCoreApplication::applicationPid()), instance}, "launch after consent and reset");
+                    pipe.close();
+                    require(pipe.listen("Bimeron.Repair." + window.repairNonce_), "private launched broker");
+                    window.serviceCommandProcess_ = reinterpret_cast<quintptr>(GetCurrentProcess());
+                };
+                QTimer::singleShot(0, &window, [] {
+                    if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                        box->button(QMessageBox::Yes)->click();
+                });
+                window.startRepairSession();
+                require(launches == 1, "approved pair reaches inert launch");
+            }
             window.connectRepairSession();
             require(waitFor([&] { return pipe.hasPendingConnections(); }), "real pipe peer connected");
             auto *peer = pipe.nextPendingConnection();
-            if (mode == "verified" || mode == "lost" || mode == "proof-ok" || mode == "proof-lost") {
+            if (mode == "verified" || mode == "lost" || mode == "proof-ok" || mode == "proof-lost" || mode == "proof-invalid") {
                 require(waitFor([&] { return peer->canReadLine(); }), "broker received the approved request");
                 const auto wire = QJsonDocument::fromJson(peer->readLine()).object();
                 require(wire == QJsonObject{{"version", 3}, {"command", "conditional_recovery"}, {"recovery_identity", identity}}
@@ -7195,6 +7227,12 @@ struct ConnectionManagementTest {
                     peer->flush();
                     require(waitFor([&] { return window.repairSessionDone_ && window.repairSessionOK_; }), "verified terminal");
                 } else {
+                    if (mode == "proof-invalid") {
+                        peer->write("{}\n");
+                        peer->flush();
+                        require(waitFor([&] { return window.repairSessionDone_; }) && !window.repairSessionOK_,
+                                "invalid terminal rejected");
+                    }
                     peer->abort();
                     window.finishServiceCommand(1);
                     require(window.repairFailure_.contains("unknown"), "lost terminal stays unknown");
@@ -7204,6 +7242,12 @@ struct ConnectionManagementTest {
                         && !window.repairMutationWrites_, "unproven peer or changed identity sends nothing");
             }
             if (mode == "pending" || mode == "proof-pending") { journal.remove("operation"); journal.sync(); }
+            if (mode == "proof-short") {
+                require(window.proofWriteAttempted_ && !window.repairMutationWrites_
+                    && window.repairFailure_.contains("unknown"), "short write stays unknown");
+                window.finishServiceCommand(1);
+                require(window.repairFailure_.contains("unknown"), "closing cannot resolve a short write");
+            }
             if (mode.startsWith("proof-")) require(proofs == 1, "service proof is never replayed");
             window.serviceCommandProcess_ = 0;
         }
@@ -7433,10 +7477,8 @@ struct ConnectionManagementTest {
     static void run() {
 #ifdef BIMERON_RESTORE_TARGET_SHA256
         contendedRepairRefusal();
-        conditionalRepairPipe();
         pendingRepairTransport();
         unsuitableDisruptiveRepair();
-        guardedRepairRouting();
         guardedRepairTerminal();
 #endif
         const QString wireGuardCore = qEnvironmentVariable("BIMERON_WIREGUARD_CORE");

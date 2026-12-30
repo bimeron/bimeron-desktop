@@ -260,6 +260,8 @@ private:
     QJsonObject beforeConsent_, afterConsent_;
     PinnedRepairImage::Handle pinnedServiceImage_;
     bool proofRequired_ = false;
+    quint64 proofConnectionGeneration_ = 0;
+    bool proofWriteAttempted_ = false;
     int repairMutationWrites_ = 0;
     bool reconcileSavedRefusal(const QString &id);
     QString refusalRetryId_;
@@ -271,6 +273,7 @@ private:
 #ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
     std::function<QJsonObject(QDeadlineTimer &)> repairHelloTest_;
     std::function<QByteArray(const QByteArray &)> repairProofTest_;
+    std::function<qint64(const QByteArray &)> proofWriteTest_;
 #endif
 #endif
     void connectRepairSession();

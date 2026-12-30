@@ -49,6 +49,11 @@ pending operation or unconfirmed DNS restoration. For the new mode use
 files and the original broker process. Verify the same pipe, live process,
 file IDs and full consent once more through the service. Require the journal
 claim and no prior writes. Only a successful proof permits one v3 frame.
+Keep the approved instance separate from the normal GUI cache cleared
+before elevation. Any subsequent connection reset invalidates that attempt.
+Latch the attempt before writing and count only full frames. A short write
+or missing result is unknown. Log only the attempt count, full frame count
+and validated disposition, never the request or reply.
 After a proof starts, any error is terminal for this attempt. Never reconnect
 or downgrade. A lost terminal reply remains unknown. Preserve the independent
 v1, v2, stopped-service and Linux paths. Test only with inert peers.
