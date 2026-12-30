@@ -37,7 +37,8 @@ The ordinary build keeps the existing broker verification. The local
 `BIMERON_EXPERIMENTAL_RECOVERY_PROOF` compile gate selects service-assisted
 verification only for conditional recovery. Do not select the mode from
 service capabilities alone. The running service must be authenticated by
-SCM and the SYSTEM pipe owner. Both the protected registered service image
+SCM and the SYSTEM pipe owner. Clear the last SCM result before each
+query. Failure to open SCM or read service status invalidates prior trust. Both the protected registered service image
 and the MSI broker must match a separate, reviewed recovery-pair pin before
 UAC. No recovery pair is currently approved. A missing pin must stop this
 path before elevation. The diagnostic Core and its EOF broker are ineligible.

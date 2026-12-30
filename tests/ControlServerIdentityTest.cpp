@@ -67,6 +67,14 @@ PipeObservation daemonPipe(const QString &owner, quint32 server, const QString &
 void service() {
     const PipeObservation trusted = servicePipe(serviceOwner, 812, 812);
     expect(serviceTrust(trusted, 0) == ServiceTrust::Trusted, "SYSTEM-owned pipe served by the running SCM process");
+#ifdef Q_OS_WIN
+    auto refreshed = trusted;
+    queryService(&refreshed);
+    expect(!refreshed.serviceQueried && !refreshed.serviceState && !refreshed.serviceProcess
+        && refreshed.owner == trusted.owner && refreshed.serverProcess == trusted.serverProcess
+        && serviceTrust(refreshed, trusted.serviceProcess) == ServiceTrust::NotRunning,
+        "failure to open SCM discards a previously trusted service observation");
+#endif
     expect(serviceMismatch(trusted, 0).isEmpty(), "trusted service has no diagnostic");
     // The pipe can outlive the service (an old service's pipe with an instance
     // held by another process); without a running SCM process it is untrusted.
