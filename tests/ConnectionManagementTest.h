@@ -5608,8 +5608,9 @@ struct ConnectionManagementTest {
             else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", prior);
         }
 
-        require(waitFor([&] { return !window.serviceStatusProcess_; }),
-                "the successful start probe finishes before testing legacy migration");
+        require(waitFor([&] { return !window.serviceStatusProcess_; }) && starts.size() == 3,
+                "denying the migration retry finishes the probe without another command");
+        starts.clear();
         const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
         qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
         window.invalidateConnection();
@@ -5632,17 +5633,17 @@ struct ConnectionManagementTest {
         require(window.repairSession_ && !window.repairDisruption_ && !window.repairNetworkRecovery_,
                 "requesting inspection while stopped does not consent to network changes");
         window.finishServiceCommand(126);
-        require(action(false) && starts.size() == 2 && !window.repairSession_,
+        require(action(false) && starts.size() == 1 && !window.repairSession_,
                 "denied repair leaves the same action available without dispatching another command");
         window.cleanupBlocked_ = false;
         window.setProperty("emergencyFixtureStopped", false);
         require(action(false), "a missing registered service image still offers protected repair");
         window.settingsRetry_->click();
         window.settingsRetry_->click();
-        require(starts.size() == 3 && starts.last().startsWith("repair-session ") && window.repairSession_,
+        require(starts.size() == 2 && starts.last().startsWith("repair-session ") && window.repairSession_,
                 "only one explicit broker attempt for a missing service image");
         window.finishServiceCommand(1);
-        require(action(false) && starts.size() == 3, "failed repair remains retryable without automatic dispatch");
+        require(action(false) && starts.size() == 2, "failed repair remains retryable without automatic dispatch");
         window.setProperty("emergencyFixtureStopped", true);
         for (const int code : {5, 126, 1}) {
             require(action(true), "ordinary start remains available before an actual start failure");
