@@ -1,4 +1,7 @@
-#include "Peer.h"
+#include "RecoveryProof.h"
+#include "RegisteredBroker.h"
+#include <QMessageBox>
+#include <QStandardPaths>
 #include "CoreClient.h"
 #include "PinnedRepairImage.h"
 #include "TrustedCore.h"
@@ -21,35 +24,6 @@ namespace {
 using PinnedRepairImage::Handle;
 
 using namespace BrokerProof;
-
-QString registeredBroker() {
-    QString result;
-    wchar_t *root = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &root))) return {};
-    const auto prefix = QDir::fromNativeSeparators(QString::fromWCharArray(root)) + '/';
-    CoTaskMemFree(root);
-    for (auto view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
-        HKEY key = nullptr;
-        const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Bimeron Network\\Repair",
-                                          0, KEY_READ | view, &key);
-        if (opened == ERROR_FILE_NOT_FOUND) continue;
-        if (opened != ERROR_SUCCESS) return {};
-        wchar_t value[32768]{};
-        DWORD bytes = sizeof(value);
-        const auto read = RegGetValueW(key, nullptr, L"InstallDirectory", RRF_RT_REG_SZ, nullptr, value, &bytes);
-        RegCloseKey(key);
-        if (read != ERROR_SUCCESS || bytes != (wcslen(value) + 1) * sizeof(wchar_t)) return {};
-        auto dir = QDir::fromNativeSeparators(QString::fromWCharArray(value));
-        if (dir.endsWith('/')) dir.chop(1);
-        if (!dir.startsWith(prefix, Qt::CaseInsensitive) || QDir::cleanPath(dir) != dir || dir.mid(2).contains(':')
-            || GetDriveTypeW(QDir::toNativeSeparators(dir.left(3)).toStdWString().c_str()) != DRIVE_FIXED
-            || !TrustedCore::protectedDirectory(dir)) return {};
-        const auto path = QDir::cleanPath(dir + "/repair/bimeron-repair.exe");
-        if (!result.isEmpty() && result.compare(path, Qt::CaseInsensitive)) return {};
-        result = path;
-    }
-    return result;
-}
 
 QJsonObject request(const QString &command, const QJsonObject &args) {
     CoreClient client;
@@ -134,7 +108,7 @@ bool selfTest() {
     return !accepts(true);
 }
 
-bool probe(bool copy, QJsonObject &log) {
+bool probe(bool copy, bool verify, QJsonObject &log) {
     log["step"] = "limited_gui";
     TOKEN_ELEVATION elevation{};
     DWORD size = 0;
@@ -159,9 +133,50 @@ bool probe(bool copy, QJsonObject &log) {
     log["launch_id"] = actual.file;
     log["sha256"] = BROKER_SHA256;
     log["step"] = "hello";
-    const auto hello = request("hello", {});
+    PipeObservation service;
+    QElapsedTimer timer;
+    timer.start();
+    const auto hello = verify ? frame(CoreClient::recoveryEvidence(service)) : request("hello", {});
+    log["hello_ms"] = timer.elapsed();
     const auto instance = hello.value("instance").toString();
     if (hello.contains("error") || !QRegularExpression(R"(\A[0-9a-f]{32}\z)").match(instance).hasMatch()) return false;
+    const auto consent = hello.value("recovery_identity").toObject();
+    QJsonObject fresh;
+    const auto journalPath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+                                 .filePath("restore-operation.ini");
+    QSettings journal(journalPath, QSettings::IniFormat);
+    QLockFile claim(journalPath + ".claim");
+    if (verify) {
+        log["step"] = "eligibility";
+        if (!eligible(hello, consent) || journal.contains("operation") || journal.status() != QSettings::NoError)
+            return false;
+        const auto fingerprint = [](const QJsonObject &token) {
+            return QString::fromLatin1(QCryptographicHash::hash(token.value("generation").toString().toLatin1(),
+                                                              QCryptographicHash::Sha256).toHex());
+        };
+        log["service_pid"] = qint64(service.serviceProcess);
+        log["approved_digest"] = fingerprint(consent);
+        log["step"] = "cancelled";
+        if (QMessageBox::question(nullptr, "Verify recovery broker",
+            QString("Verify the broker for the current system protection (%1)? "
+                    "No rules will be removed and no recovery command will be sent.").arg(fingerprint(consent).left(12)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return false;
+        log["consented"] = true;
+        log["step"] = "recheck";
+        timer.restart();
+        fresh = frame(CoreClient::recoveryEvidence(service));
+        log["recheck_ms"] = timer.elapsed();
+        const auto current = fresh.value("recovery_identity").toObject();
+        journal.sync();
+        if (!eligible(fresh, current) || fresh.value("instance") != instance || fresh.value("id") == hello.value("id")
+            || journal.contains("operation") || journal.status() != QSettings::NoError) return false;
+        log["current_digest"] = fingerprint(current);
+        if (current != consent) {
+            log["step"] = "generation_changed";
+            return false;
+        }
+        if (registeredBroker() != path || identify(installed.get()) != expected) return false;
+    }
     const auto nonce = QUuid::createUuid().toString(QUuid::Id128);
     const auto args = TrustedCore::windowsCommandLine({"repair-session-v3", nonce,
         QString::number(GetCurrentProcessId()), instance}).toStdWString();
@@ -204,14 +219,31 @@ bool probe(bool copy, QJsonObject &log) {
     log["step"] = "proof";
     QElapsedTimer elapsed;
     elapsed.start();
-    const auto reply = request("probe_recovery_broker", {{"nonce", nonce}, {"instance", instance}});
+    QJsonObject reply;
+    bool proof = false;
+    if (verify) {
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
+        State state{consent, instance, nonce, &pipe, process.get(), installed.get(), service, session, true};
+        Attempt attempt(state, QUuid::createUuid().toString(QUuid::Id128));
+        const auto wire = attempt.begin(hello, fresh);
+        if (wire.isEmpty()) return false;
+        const auto answer = CoreClient::recoveryEvidence(state.service, wire);
+        reply = frame(answer);
+        proof = QDir().mkpath(QFileInfo(journalPath).absolutePath()) && claim.tryLock(0)
+            && attempt.finish(state, answer, claim, journal);
+        log["tuple_verified"] = proof;
+    } else {
+        reply = request("probe_recovery_broker", {{"nonce", nonce}, {"instance", instance}});
+        proof = matches(reply, instance, nonce, pid, expected, copy);
+    }
     log["proof_ms"] = elapsed.elapsed();
     for (const auto &key : {"verified", "broker_pid", "error", "ntstatus", "volume_serial", "file_id"})
         if (reply.contains(key)) log["service_" + QString(key)] = reply.value(key);
     const bool alive = livePeer(pipe, descriptor, process.get(), pid);
     log["peer_still_live"] = alive;
     const bool valid = alive && identify(installed.get()) == expected && identify(launched.get()) == actual
-        && matches(reply, instance, nonce, pid, expected, copy);
+        && proof;
     pipe.close();
     DWORD code = 0;
     if (pipe.state() != QLocalSocket::UnconnectedState
@@ -225,12 +257,14 @@ bool probe(bool copy, QJsonObject &log) {
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setOrganizationName("Bimeron");
+    app.setApplicationName("Bimeron Desktop");
     const auto args = app.arguments();
     if (args.size() != 2) return 2;
     if (args[1] == "--self-test") return selfTest() ? 0 : 1;
-    if (args[1] != "--installed" && args[1] != "--copy") return 2;
+    if (args[1] != "--installed" && args[1] != "--copy" && args[1] != "--verify") return 2;
     QJsonObject log{{"mode", args[1]}, {"gui_pid", qint64(GetCurrentProcessId())}};
-    const bool ok = probe(args[1] == "--copy", log);
+    const bool ok = probe(args[1] == "--copy", args[1] == "--verify", log);
     log["passed"] = ok;
     puts(QJsonDocument(log).toJson(QJsonDocument::Compact).constData());
     return ok ? 0 : 1;

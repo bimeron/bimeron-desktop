@@ -79,3 +79,16 @@ file and consent. The fixture uses PID 4321 and synthetic data only.
 ```powershell
 build/proof-check/Release/proof-contract-test.exe "$fixtures/request.jsonl" "$fixtures/success.jsonl"
 ```
+
+## Installed read-only verification
+
+Use only the opt-in Core that accepts EOF and no repair data in its v3 mode.
+Run the separate GUI with `--verify` from the limited owner's session. The
+default answer is No. Verify the fresh system identity before and after the
+dialog. If the generation changes while the dialog is open, Yes must result
+in `generation_changed`, exit 1 and no UAC or broker launch. Cancellation
+must also stop before UAC. For an unchanged generation, require the same
+installed SCM service and file, valid owner proof, one read-only repair
+connection and a successful broker exit after EOF. The probe never requests
+removal of protection. Compare independent network observations before and
+after each run.

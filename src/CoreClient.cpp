@@ -9,6 +9,8 @@
 #include <QUuid>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include "RecoveryProof.h"
+#include <QEventLoop>
 #endif
 
 using namespace ControlServerIdentity;
@@ -58,6 +60,34 @@ void CoreClient::setEndpoint(const QString &endpoint, qint64 expectedProcess) {
     expectedProcess_ = expectedProcess;
 }
 
+#ifdef Q_OS_WIN
+QByteArray CoreClient::recoveryEvidence(PipeObservation &service, const QByteArray &request, int timeoutMs) {
+    if (timeoutMs <= 0 || timeoutMs > 6000) return {};
+    QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
+    CoreClient client;
+    client.setEndpoint(windowsServicePipe, service.serviceProcess);
+    QString command = "hello";
+    QJsonObject args;
+    if (!request.isEmpty()) {
+        args = BrokerProof::frame(request, 1024);
+        command = "verify_recovery_broker";
+        if (!service.serviceProcess || args.value("command") != command
+            || BrokerProof::proofRequest(args.value("id").toString(), args.value("nonce").toString(),
+                                        args.value("recovery_identity").toObject()) != request) return {};
+    }
+    QEventLoop loop;
+    bool ok = false;
+    connect(&client, &CoreClient::replied, &loop, [&] { ok = true; loop.quit(); });
+    connect(&client, &CoreClient::failed, &loop, &QEventLoop::quit);
+    if (client.request(command, args, timeoutMs, Qt::PreciseTimer) && client.busy())
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (!ok || deadline.hasExpired() || serviceTrust(client.observedService_, service.serviceProcess) != ServiceTrust::Trusted)
+        return {};
+    service = client.observedService_;
+    return client.input_;
+}
+#endif
+
 bool CoreClient::request(const QString &command, const QJsonObject &arguments, int timeoutMs, std::optional<Qt::TimerType> timerType) {
     if (socket_)
         return false;
@@ -67,6 +97,9 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
     requestId_ = QUuid::createUuid().toString(QUuid::Id128);
 #else
     requestId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).left(32);
+#endif
+#ifdef Q_OS_WIN
+    if (command == "verify_recovery_broker") requestId_ = arguments.value("id").toString();
 #endif
     QJsonObject body{{"version", 1}, {"id", requestId_}, {"command", command}};
     for (auto it = arguments.begin(); it != arguments.end(); ++it)
@@ -213,6 +246,7 @@ void CoreClient::connectVerified(QLocalSocket *socket, const QByteArray &payload
     quintptr serverProcess = 0; // Console daemon: retained while the socket lives.
     if (kind == Endpoint::Service) {
         const PipeObservation observed = observePipe(reinterpret_cast<quintptr>(pipe), kind);
+        observedService_ = observed;
         if (serviceTrust(observed, quint32(expectedProcess_), &mismatch) == ServiceTrust::NotRunning)
             failure = Failure::ServiceNotRunning;
         if (!mismatch.isEmpty() && legacyServiceOwner(observed))

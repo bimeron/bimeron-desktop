@@ -23,6 +23,11 @@ public:
     bool busy() const { return socket_ != nullptr; }
     const QString &lastRequestId() const { return requestId_; }
     static QString systemEndpoint();
+#ifdef Q_OS_WIN
+    // Empty request selects a fresh hello. The only other permitted request is a broker proof.
+    static QByteArray recoveryEvidence(ControlServerIdentity::PipeObservation &service,
+                                       const QByteArray &request = {}, int timeoutMs = 6000);
+#endif
     void setEndpoint(const QString &endpoint = {}, qint64 expectedProcess = 0);
     void cancel() { setEndpoint(endpoint_, expectedProcess_); }
     bool request(const QString &command, const QJsonObject &arguments = {}, int timeoutMs = 5000,
@@ -46,6 +51,9 @@ private:
 
     QLocalSocket *socket_ = nullptr;
     QByteArray input_;
+#ifdef Q_OS_WIN
+    ControlServerIdentity::PipeObservation observedService_;
+#endif
     QString command_;
     QString requestId_;
     QString endpoint_;

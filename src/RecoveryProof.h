@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ControlServerIdentity.h"
-#include "Peer.h"
+#include "BrokerPeer.h"
 #include <QDeadlineTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
