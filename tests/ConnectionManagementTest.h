@@ -5551,9 +5551,8 @@ struct ConnectionManagementTest {
         answer("hello", true);
         require(waitFor([&] { return window.helloReady_; }) && window.manualServiceStartPending_,
                 "fresh hello alone cannot complete a start");
-        window.handleReply("status", QJsonObject{{"instance", "fresh-service"},
-            {"status", QJsonObject{{"State", "disconnected"}}}});
-        require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
+        answer("status", true);
+        require(waitFor([&] { return !window.manualServiceStartPending_; }) && window.settingsRetry_->isHidden(),
                 "fresh status completes start and hides the action");
 
         require(MainWindow::plainServiceStart({"service", "start"})
@@ -5561,6 +5560,54 @@ struct ConnectionManagementTest {
                 && !MainWindow::plainServiceStart({"service", "stop"})
                 && !MainWindow::plainServiceStart({"repair-session", "nonce", "123"}),
                 "only exact service start uses the ordinary Windows token");
+        require(waitFor([&] { return !window.serviceStatusProcess_; }), "running probe completed");
+        {
+            const auto prior = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+            qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", server.serverName().toUtf8());
+            starts.clear();
+            window.serviceStartGrantRequired_ = true;
+            window.updateCoreAvailability();
+            require(window.serviceObservation_ == MainWindow::ServiceObservation::Running
+                    && window.repairDiagnosis_.cause == ConnectionRepair::Cause::Ready
+                    && !window.serviceStartGrantRequired_ && window.settingsRetry_->isHidden() && starts.isEmpty(),
+                    "a ready service clears stale migration state without starting or repairing Core");
+            window.setProperty("emergencyFixtureStopped", true);
+            window.probeTestMode_ = "stopped";
+            window.invalidateConnection();
+            window.coreManagementResult_ = MainWindow::ServiceWindowResult::Current;
+            window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+            window.requestServiceStart();
+            window.finishServiceCommand(78);
+            require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                    "the stopped service probe finishes after exit 78");
+            window.updateCoreAvailability();
+            require(starts == QStringList{"service start"} && !window.repairSession_
+                    && window.settingsRetry_->isEnabled()
+                    && window.settingsRetry_->text() == MainWindow::tr("Restore service"),
+                    "first ordinary start after stop reports missing permission without elevation");
+            window.settingsRetry_->click();
+            require(starts.size() == 2 && window.repairSession_, "owner explicitly requests migration");
+            window.finishServiceCommand(126);
+            window.coreManagement_->reject();
+            open->click();
+            require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                    "reopening after denial observes the stopped service");
+            answer("hello", false);
+            require(waitFor([&] { return window.coreManagement_->isVisible() && !window.serviceStatusProcess_; })
+                    && window.settingsRetry_->text() == MainWindow::tr("Restore service")
+                    && window.settingsRetry_->isEnabled() && starts.size() == 2 && !window.repairSession_,
+                    "reopening after denial offers migration without prompting");
+            window.settingsRetry_->click();
+            require(starts.size() == 3 && starts.last().startsWith("repair-session ") && window.repairSession_,
+                    "only explicit retry starts a new owner migration");
+            window.finishServiceCommand(126);
+            window.coreManagement_->reject();
+            window.serviceStartGrantRequired_ = false;
+            window.setProperty("emergencyFixtureStopped", false);
+            if (prior.isNull()) qunsetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
+            else qputenv("BIMERON_TEST_EMERGENCY_ENDPOINT", prior);
+        }
+
         require(waitFor([&] { return !window.serviceStatusProcess_; }),
                 "the successful start probe finishes before testing legacy migration");
         const auto previousEndpoint = qgetenv("BIMERON_TEST_EMERGENCY_ENDPOINT");
