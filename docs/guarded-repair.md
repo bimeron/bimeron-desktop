@@ -43,6 +43,12 @@ and the MSI broker must match a separate, reviewed recovery-pair pin before
 UAC. No recovery pair is currently approved. A missing pin must stop this
 path before elevation. The diagnostic Core and its EOF broker are ineligible.
 
+Keep experimental Restore visible but disabled while either the control
+client or Wintun client has an outstanding request. Recheck availability
+after both are idle, including cancellation and endpoint replacement.
+For a visible residual Restore, allow two polling ticks (500 ms) before
+the next optional batch. Never queue a click, consent or recovery. Keep
+mandatory requests, ordinary actions and the final busy check unchanged.
 During consent and both system hellos defer optional GUI polling. Even an
 ordinary status read can hold the engine lifecycle lock for a residual probe.
 Keep explicit operations and incoming invalidations active. Reject a busy

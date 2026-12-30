@@ -7081,6 +7081,67 @@ struct ConnectionManagementTest {
             journal.sync();
         }
     }
+    static void conditionalRepairAvailability() {
+        MainWindow window;
+        for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
+        QLocalServer core, adapter;
+        const auto name = "restore-busy-" + QUuid::createUuid().toString(QUuid::Id128);
+        require(core.listen(name) && adapter.listen(name + "-adapter"), "private restore poll endpoints");
+        window.core_.setEndpoint(core.serverName());
+        window.wintunResetClient_.setEndpoint(adapter.serverName());
+        window.startupPreparationPending_ = false;
+        window.helloReady_ = true;
+        window.statusNeeded_ = false;
+        window.instance_ = QString(32, 'a');
+        window.cleanupBlocked_ = window.reconnect_.residualProtection = true;
+        window.serviceObservation_ = MainWindow::ServiceObservation::Running;
+        window.nextWintunModeRead_ = -1;
+        window.nextStatus_ = window.nextEvents_ = 0;
+        int reads = 0;
+        window.repairHelloTest_ = [&](QDeadlineTimer &) { ++reads; return QJsonObject{}; };
+        window.repairCommandTest_ = [](const QStringList &) { require(false, "no repair may be dispatched"); };
+        window.coreManagement_->show();
+        window.updateCoreAvailability();
+        auto *restore = window.settingsRetry_;
+        require(restore->isVisible() && restore->isEnabled(), "idle Restore is available");
+        window.poll();
+        require(window.core_.busy() && restore->isEnabled(), "ordinary Restore ignores background polling");
+        window.repairProofTest_ = [](const QByteArray &) { return QByteArray{}; };
+        window.updateCoreAvailability();
+        require(!restore->isEnabled() && restore->isVisible(), "active control read disables only proof Restore");
+        restore->click();
+        require(window.wintunResetClient_.request("get_wintun_adapter_status"), "overlapping adapter read");
+        window.core_.cancel();
+        window.updateCoreAvailability();
+        require(!restore->isEnabled(), "one busy client still blocks Restore");
+        require(waitFor([&] { return adapter.hasPendingConnections(); }), "adapter client reached private server");
+        auto *peer = adapter.nextPendingConnection();
+        const QJsonObject answer{{"version", 1}, {"id", window.wintunResetClient_.lastRequestId()},
+            {"instance", window.instance_}};
+        peer->write(QJsonDocument(answer).toJson(QJsonDocument::Compact) + '\n');
+        peer->flush();
+        require(waitFor([&] { return restore->isEnabled(); }) && !window.proofClientsBusy() && !reads,
+            "last reply restores availability without replaying the click");
+        const auto resume = window.proofPollResumeAt_;
+        window.nextStatus_ = 0;
+        window.poll();
+        require(!window.proofClientsBusy() && restore->isEnabled() && window.proofPollResumeAt_ == resume,
+            "redraw neither consumes nor extends the idle window");
+        window.statusNeeded_ = true;
+        window.poll();
+        require(window.core_.busy() && !restore->isEnabled(), "mandatory status starts immediately and disables Restore");
+        window.statusNeeded_ = false;
+        window.core_.setEndpoint(name + "-replacement");
+        require(waitFor([&] { return restore->isEnabled(); }), "endpoint replacement releases the button");
+        require(waitFor([&] { return window.pollClock_.elapsed() >= window.proofPollResumeAt_; }),
+            "availability window ends without another click");
+        window.core_.setEndpoint(core.serverName());
+        window.poll();
+        require(window.core_.busy() && !restore->isEnabled(), "optional polls resume without starving Restore");
+        window.core_.cancel();
+        require(waitFor([&] { return restore->isEnabled(); }) && !reads, "cancel releases Restore without consent");
+    }
+
     static void conditionalRepairPipe() {
         const QString instance(32, 'a');
         const QString generation(64, 'b');

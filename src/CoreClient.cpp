@@ -48,12 +48,19 @@ Endpoint CoreClient::policy() const {
     return production;
 }
 
+void CoreClient::setSocket(QLocalSocket *socket) {
+    socket_ = socket;
+#if defined(Q_OS_WIN) && (defined(BIMERON_EXPERIMENTAL_RECOVERY_PROOF) || defined(BIMERON_CONTROL_FIXTURE_ENDPOINTS))
+    emit busyChanged();
+#endif
+}
+
 void CoreClient::setEndpoint(const QString &endpoint, qint64 expectedProcess) {
     if (socket_) {
         socket_->disconnect(this);
         socket_->abort();
         socket_->deleteLater();
-        socket_ = nullptr;
+        setSocket(nullptr);
     }
     input_.clear();
     endpoint_ = endpoint;
@@ -138,7 +145,7 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         payload = QJsonDocument(hello).toJson(QJsonDocument::Compact) + '\n';
     }
 
-    socket_ = new QLocalSocket(this);
+    setSocket(new QLocalSocket(this));
     auto *current = socket_;
     current->setReadBufferSize(256 * 1024 + 1);
     connect(current, &QLocalSocket::readyRead, this, [this, current, pendingStart, startId, instance]() mutable {
@@ -189,7 +196,7 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         const QString command = command_;
         socket_->disconnect(this);
         socket_->deleteLater();
-        socket_ = nullptr;
+        setSocket(nullptr);
         emit replied(command, response);
     });
     connect(current, &QLocalSocket::errorOccurred, this, [this, current](QLocalSocket::LocalSocketError error) {
@@ -316,7 +323,7 @@ void CoreClient::finishError(const QString &message, Failure reason) {
     socket_->disconnect(this);
     socket_->abort();
     socket_->deleteLater();
-    socket_ = nullptr;
+    setSocket(nullptr);
     emit failed(command_, reason, message);
     emit unavailable(message);
 }

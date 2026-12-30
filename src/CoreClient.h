@@ -38,11 +38,13 @@ public:
 #endif
 
 signals:
+    void busyChanged();
     void replied(QString command, QJsonObject response);
     void unavailable(QString message);
     void failed(QString command, CoreClient::Failure reason, QString message);
 
 private:
+    void setSocket(QLocalSocket *socket);
     QString endpoint() const;
     ControlServerIdentity::Endpoint policy() const;
     void finishError(const QString &message, Failure reason = Failure::Transport);

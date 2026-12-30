@@ -257,6 +257,9 @@ private:
     qint64 proofStageStarted_ = 0;
     QJsonObject approvedRepairIdentity_;
     bool serviceProofEnabled() const;
+    bool proofRestoreAction() const;
+    bool proofClientsBusy() const;
+    qint64 proofPollResumeAt_ = 0;
     bool sendVerifiedRecovery(QLocalSocket *socket);
     ControlServerIdentity::PipeObservation proofService_;
     QJsonObject beforeConsent_, afterConsent_;

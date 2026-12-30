@@ -657,6 +657,7 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--conditional-repair-test")) {
         require(app.arguments().contains("--visual-check"), "conditional repair requires isolated settings");
+        ConnectionManagementTest::conditionalRepairAvailability();
         ConnectionManagementTest::conditionalRepairPipe();
         ConnectionManagementTest::guardedRepairRouting();
         return 0;

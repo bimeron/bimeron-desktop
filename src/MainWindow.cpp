@@ -875,6 +875,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     connect(&core_, &CoreClient::replied, this, &MainWindow::handleReply);
     connect(&core_, &CoreClient::failed, this, &MainWindow::connectionFailure);
 #ifdef Q_OS_WIN
+    const auto refreshRestore = [this] {
+        if (!proofRestoreAction()) return;
+        if (proofClientsBusy()) {
+            settingsRetry_->setEnabled(false);
+            return;
+        }
+        // Recompute after the reply handler has applied any state changes.
+        proofPollResumeAt_ = pollClock_.elapsed() + 500;
+        QTimer::singleShot(0, this, &MainWindow::updateCoreAvailability);
+    };
+    connect(&core_, &CoreClient::busyChanged, this, refreshRestore);
+    connect(&wintunResetClient_, &CoreClient::busyChanged, this, refreshRestore);
     connect(&wintunResetClient_, &CoreClient::replied, this, &MainWindow::finishWintunReset);
     connect(&wintunResetClient_, &CoreClient::failed, this,
             [this](const QString &command) { finishWintunReset(command, {}); });
@@ -4984,7 +4996,9 @@ void MainWindow::poll() {
     // Status can hold the engine lifecycle lock during a residual probe.
     const bool deferPoll = repairConsentPending_ && serviceProofEnabled() && updateResidual_.isEmpty();
     if (deferPoll && !helloReady_) return;
-    if (!deferPoll) pollWintunReset(now);
+    const bool pauseOptional = proofRestoreAction() && settingsRetry_->isVisible()
+        && (proofClientsBusy() || now < proofPollResumeAt_);
+    if (!deferPoll && !pauseOptional) pollWintunReset(now);
 #endif
     if (core_.busy()) return;
     if (!helloReady_) {
@@ -5019,7 +5033,7 @@ void MainWindow::poll() {
         core_.request("set_wintun_adapter_mode", {{"wintun_adapter_mode", pendingWintunMode_}});
         return;
     }
-    if (!deferPoll && nextWintunModeRead_ >= 0 && now >= nextWintunModeRead_) {
+    if (!deferPoll && !pauseOptional && nextWintunModeRead_ >= 0 && now >= nextWintunModeRead_) {
         nextWintunModeRead_ = -1;
         core_.request("get_wintun_adapter_mode");
         return;
@@ -5138,6 +5152,9 @@ void MainWindow::poll() {
     if (deferPoll) return;
 #endif
     if (pollDiagnostics(now)) return;
+#ifdef Q_OS_WIN
+    if (pauseOptional) return;
+#endif
     if (now >= nextStatus_) {
         nextStatus_ = now + 2000;
         requestStatus();
@@ -6941,6 +6958,16 @@ bool MainWindow::serviceProofEnabled() const {
 #endif
 }
 
+bool MainWindow::proofRestoreAction() const {
+    return serviceProofEnabled() && settingsRetry_ && !settingsRetry_->isHidden()
+        && !settingsRetry_->property("plainServiceStart").toBool() && !development_->local()
+        && reconnect_.residualProtection && updateResidual_.isEmpty();
+}
+
+bool MainWindow::proofClientsBusy() const {
+    return core_.busy() || wintunResetClient_.busy();
+}
+
 bool MainWindow::sendVerifiedRecovery(QLocalSocket *socket) {
     const auto reject = [this](const char *why) {
         proofMark("dispatch", why, proofStageStarted_);
@@ -7130,7 +7157,7 @@ void MainWindow::startRepairSession() {
             if (statusNeeded_) return "status_needed";
             if (instance_ != expectedInstance) return "instance";
             if (checkProof && connectionGeneration_ != expectedConnection) return "connection_reset";
-            if (checkProof && (core_.busy() || wintunResetClient_.busy())) return "busy";
+            if (checkProof && proofClientsBusy()) return "busy";
             return nullptr;
         };
         if (const auto why = blocked()) {
@@ -8553,7 +8580,11 @@ void MainWindow::updateCoreAvailability() {
 #endif
         if (manualServiceStartPending_) settingsRetry_->setText(tr("Start service"));
         settingsRetry_->setVisible(available || manualServiceStartPending_);
-        settingsRetry_->setEnabled(available && !busy && !manualServiceStartPending_);
+        bool enabled = available && !busy && !manualServiceStartPending_;
+#ifdef Q_OS_WIN
+        if (proofRestoreAction() && proofClientsBusy()) enabled = false;
+#endif
+        settingsRetry_->setEnabled(enabled);
     }
     if (availabilityDetails_) {
         availabilityDetails_->setVisible(!ready && !startupPreparationPending_);
