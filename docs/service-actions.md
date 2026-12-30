@@ -80,6 +80,28 @@ Missing/ambiguous status, unresolved recovery and local conflicts block automati
 start. A manual stop in this session is respected. Initial preparation preserves
 configured startup auto-connect eligibility; explicit repair consumes it.
 
+On Windows, initial setup uses one elevated repair session. The paired Core
+grants the verified owner only the additional right to start the service.
+Login and manual launches, including Start service after a manual stop, run
+exactly `service start` with the GUI token. Neither path retries with elevation.
+Start type, stop rights and configuration rights must remain unchanged.
+
+For a legacy installation, Core exit 78 from that command means the verified
+owner lacks start permission. Offer Restore service in the service dialog.
+Only a click may launch the protected repair session to grant that permission
+and start Core. Cancellation must leave the service stopped without another
+prompt. Other failures must not trigger migration. Verify fresh hello and status
+after success, then repeat manual launch and login without UAC.
+
+**Windows package and migration (#153).** Ship the CLI and repair broker from
+the same published Core v0.6.1 archive. Updating only the service leaves the
+v0.6.0 CLI and broker unchanged. That CLI exits 1 on an unelevated start.
+Test fresh setup and a separately updated Manual service without owner start
+permission. While IPC is ready, reuse the running service without stopping it,
+changing permissions or offering migration. After it stops, verify exit 78
+with the new CLI. Decline Restore, reopen the dialog and verify that only a
+new explicit click retries repair. Check the owner grant after approval.
+
 IPC failures do not cancel independent service probes. Unhealthy service polling
 is bounded and rate-limited. Backend changes and mutation generations reject
 obsolete callbacks. Findings distinguish observed facts from unknown results: a

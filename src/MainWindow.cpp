@@ -7053,7 +7053,7 @@ bool MainWindow::runServiceCommand(const QStringList &arguments, const QString &
     const std::wstring directory = QDir::toNativeSeparators(session ? QFileInfo(executable).absolutePath()
         : QCoreApplication::applicationDirPath()).toStdWString();
     HANDLE handle = nullptr;
-    if (developerMode_ && !session) {
+    if (plainServiceStart(arguments) || (developerMode_ && !session)) {
         std::wstring commandLine = TrustedCore::windowsCommandLine(QStringList{executable} + arguments).toStdWString();
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -7215,6 +7215,10 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
     repairCommandPending_ = false;
     repairCommandStarted_ = -1;
     repairWatchdogExpired_ = false;
+#ifdef Q_OS_WIN
+    // Only the paired Core can diagnose a missing owner grant on a legacy service.
+    if (plainServiceStart(repairCommand_)) serviceStartGrantRequired_ = exitCode == 78;
+#endif
     if (repairCommand_ == QStringList{"service", "stop"}) repairStopFailed_ = exitCode != 0;
     if (exitCode != 0) repairFailure_ = tr("Failed step: %1 (code %2)").arg(serviceCommandDescription_).arg(exitCode);
     if (exitCode != 0) {
@@ -7459,7 +7463,7 @@ void MainWindow::advanceStartupPreparation(std::function<void()> start) {
         }
         if (!runServiceCommand({"service", "start"}, tr("Starting service"), true)) {
             startupServiceCommand_ = false;
-            finishStartupPreparation(false, tr("Service launch permission was canceled or the service could not be started."));
+            finishStartupPreparation(false, tr("The service could not be started."));
         }
     });
 }
@@ -7726,7 +7730,9 @@ void MainWindow::updateCoreAvailability() {
         message = tr("Open this window again after the operation finishes.");
     }
 #ifdef Q_OS_WIN
+    if (ready) serviceStartGrantRequired_ = false;
     const bool stoppedService = serviceObservation_ == ServiceObservation::Stopped;
+    const bool migrateStart = stoppedService && serviceStartGrantRequired_;
     const bool canStartService = stoppedService && !busy && !controlBlocked() && installedStoppedService()
         && serviceStartLocationTrusted() && !cleanupBlocked_ && !nativeSession_
         && !development_->interruptedRecovery() && serviceStartBlock_ == DevelopmentCore::StartBlock::None;
@@ -7736,8 +7742,10 @@ void MainWindow::updateCoreAvailability() {
         else if (!canStartService) message = startupDiagnostic_.isEmpty()
             ? tr("Safe startup could not be verified.") : startupDiagnostic_;
         if (canStartService) {
-            action = tr("Start service");
-            message = tr("Start Core and confirm the Windows prompt.");
+            action = migrateStart ? tr("Restore service") : tr("Start service");
+            message = migrateStart
+                ? tr("Restore the service once with administrator permission to let your account start Core.")
+                : tr("Start Core and check that it is ready.");
         }
     }
 #endif
@@ -7772,8 +7780,9 @@ void MainWindow::updateCoreAvailability() {
             && repairDiagnosis_.action == ConnectionRepair::Action::Restore;
         #ifdef Q_OS_WIN
         const bool available = stoppedService ? canStartService && coreManagementResult_ == ServiceWindowResult::Current
+                && (!migrateStart || (canRestore && repairBrokerAvailable))
             : canRestore && repairBrokerAvailable;
-        settingsRetry_->setProperty("plainServiceStart", stoppedService || manualServiceStartPending_);
+        settingsRetry_->setProperty("plainServiceStart", (stoppedService && !migrateStart) || manualServiceStartPending_);
         if (!stoppedService && available && !repairCommandTest_)
             settingsRetry_->setText(tr("Restore service"));
 #else
