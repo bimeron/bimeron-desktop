@@ -5423,9 +5423,8 @@ struct ConnectionManagementTest {
         answer("hello", true);
         require(waitFor([&] { return window.helloReady_; }) && window.manualServiceStartPending_,
                 "fresh hello alone cannot complete a start");
-        window.handleReply("status", QJsonObject{{"instance", "fresh-service"},
-            {"status", QJsonObject{{"State", "disconnected"}}}});
-        require(!window.manualServiceStartPending_ && window.settingsRetry_->isHidden(),
+        answer("status", true);
+        require(waitFor([&] { return !window.manualServiceStartPending_; }) && window.settingsRetry_->isHidden(),
                 "fresh status completes start and hides the action");
 
         require(MainWindow::plainServiceStart({"service", "start"})
@@ -5447,11 +5446,15 @@ struct ConnectionManagementTest {
             window.setProperty("emergencyFixtureStopped", true);
             window.probeTestMode_ = "stopped";
             window.invalidateConnection();
+            window.coreManagementResult_ = MainWindow::ServiceWindowResult::Current;
             window.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
             window.requestServiceStart();
             window.finishServiceCommand(78);
+            require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                    "the stopped service probe finishes after exit 78");
             window.updateCoreAvailability();
             require(starts == QStringList{"service start"} && !window.repairSession_
+                    && window.settingsRetry_->isEnabled()
                     && window.settingsRetry_->text() == MainWindow::tr("Restore service"),
                     "first ordinary start after stop reports missing permission without elevation");
             window.settingsRetry_->click();
@@ -5459,6 +5462,8 @@ struct ConnectionManagementTest {
             window.finishServiceCommand(126);
             window.coreManagement_->reject();
             open->click();
+            require(waitFor([&] { return !window.serviceStatusProcess_; }),
+                    "reopening after denial observes the stopped service");
             answer("hello", false);
             require(waitFor([&] { return window.coreManagement_->isVisible() && !window.serviceStatusProcess_; })
                     && window.settingsRetry_->text() == MainWindow::tr("Restore service")
