@@ -93,13 +93,14 @@ and start Core. Cancellation must leave the service stopped without another
 prompt. Other failures must not trigger migration. Verify fresh hello and status
 after success, then repeat manual launch and login without UAC.
 
-**Windows release prerequisite (#153).** Ship the CLI and repair broker from
-the same published Core build implementing the owner grant and exit 78. The
-v0.6.0 package pin predates this contract. Its CLI exits 1 on an unelevated
-start and its broker cannot migrate the grant. An already running service can
-mask this mismatch. Packaging checks matching payloads, not this capability.
-Do not release this change with that pin. Test both a fresh installation and
-an existing stopped v0.6.0 service with the new pair in protected locations.
+**Windows package and migration (#153).** Ship the CLI and repair broker from
+the same published Core v0.6.1 archive. Updating only the service leaves the
+v0.6.0 CLI and broker unchanged. That CLI exits 1 on an unelevated start.
+Test fresh setup and a separately updated Manual service without owner start
+permission. While IPC is ready, reuse the running service without stopping it,
+changing permissions or offering migration. After it stops, verify exit 78
+with the new CLI. Decline Restore, reopen the dialog and verify that only a
+new explicit click retries repair. Check the owner grant after approval.
 
 IPC failures do not cancel independent service probes. Unhealthy service polling
 is bounded and rate-limited. Backend changes and mutation generations reject
