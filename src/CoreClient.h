@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QObject>
+#include <optional>
 
 class CoreClient final : public QObject {
     Q_OBJECT
@@ -22,20 +23,28 @@ public:
     bool busy() const { return socket_ != nullptr; }
     const QString &lastRequestId() const { return requestId_; }
     static QString systemEndpoint();
+#ifdef Q_OS_WIN
+    // Empty request selects a fresh hello. The only other permitted request is a broker proof.
+    static QByteArray recoveryEvidence(ControlServerIdentity::PipeObservation &service,
+                                       const QByteArray &request = {}, int timeoutMs = 6000);
+#endif
     void setEndpoint(const QString &endpoint = {}, qint64 expectedProcess = 0);
     void cancel() { setEndpoint(endpoint_, expectedProcess_); }
-    bool request(const QString &command, const QJsonObject &arguments = {}, int timeoutMs = 5000);
+    bool request(const QString &command, const QJsonObject &arguments = {}, int timeoutMs = 5000,
+                 std::optional<Qt::TimerType> timerType = std::nullopt);
 #ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
     // Applies a production identity policy to a fixture endpoint.
     void setIdentityPolicyForTesting(ControlServerIdentity::Endpoint policy) { testPolicy_ = policy; }
 #endif
 
 signals:
+    void busyChanged();
     void replied(QString command, QJsonObject response);
     void unavailable(QString message);
     void failed(QString command, CoreClient::Failure reason, QString message);
 
 private:
+    void setSocket(QLocalSocket *socket);
     QString endpoint() const;
     ControlServerIdentity::Endpoint policy() const;
     void finishError(const QString &message, Failure reason = Failure::Transport);
@@ -44,6 +53,9 @@ private:
 
     QLocalSocket *socket_ = nullptr;
     QByteArray input_;
+#ifdef Q_OS_WIN
+    ControlServerIdentity::PipeObservation observedService_;
+#endif
     QString command_;
     QString requestId_;
     QString endpoint_;

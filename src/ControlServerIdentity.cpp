@@ -46,7 +46,14 @@ bool tokenIdentity(HANDLE process, QString *user, bool *elevated) {
 } // namespace
 
 void queryService(PipeObservation *result) {
+    result->serviceQueried = false;
+    result->serviceState = 0;
+    result->serviceProcess = 0;
+#ifdef BIMERON_TEST_SCM_OPEN_FAILURE
+    SC_HANDLE manager = nullptr;
+#else
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+#endif
     if (!manager) return;
     SC_HANDLE service = OpenServiceW(manager, reinterpret_cast<LPCWSTR>(serviceName.utf16()), SERVICE_QUERY_STATUS);
     SERVICE_STATUS_PROCESS status{};

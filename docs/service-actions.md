@@ -2,7 +2,7 @@
 
 Profiles and Settings open the same native Bimeron service dialog. It presents a
 specific observed cause and short explanation. The collapsed footer contains
-Details, Close and Restore. Findings, bounded technical evidence and report export
+Details, Close and the applicable service action. Findings, bounded technical evidence and report export
 appear only inside Details; there are no manual-instruction or download primary
 actions. The window is fixed, content-sized and uses the application theme.
 
@@ -11,9 +11,10 @@ actions. The window is fixed, content-sized and uses the application theme.
 Restore launches the protected separately installed repair broker once with a
 fresh nonce and the GUI process ID. The GUI authenticates the endpoint against
 the elevated process ID before sending a bounded request. The broker authenticates
-the requesting OS process and user. The request contains only protocol version and
-explicit disruption/network-recovery consent; it is not an arbitrary command or
-path execution interface. Linux uses protected /usr/bin/pkexec directly, not a
+the requesting OS process and user. The ordinary v1 request contains only the
+protocol version and explicit disruption and network recovery consent. Windows
+uses [guarded repair](guarded-repair.md) for a live residual owner (v3) and
+the opt-in lab update hold (v2). Linux uses protected /usr/bin/pkexec directly, not a
 PATH-selected executable or the WSL root-launch shortcut.
 
 If fresh privileged inspection discovers a need for additional consent, the same
@@ -54,10 +55,10 @@ The repair assessment recognizes that installed broker even when the GUI runs
 from a development directory. The service header uses the success palette and
 capitalized Running text for an observed running service; IPC readiness remains
 a separate check.
-If that broker is absent, repair reports the missing protected component without
-trying to execute a missing file. Secure automatic bootstrap when no protected
-broker remains is not implemented; the current UI does not claim that this case
-has been repaired. The package's old pinned Core is not proof of broker support.
+On Windows, the protected broker registered by MSI takes precedence over an
+adjacent protected broker or the protected GUI's embedded fallback. Without a
+trusted option the dialog explains that the repair component is unavailable.
+Replacing the GUI alone does not upgrade a registered broker.
 
 Unknown ownership, an occupied lock, and a recovery journal are not permission to
 kill a process or reset networking. A journal records intent, not network damage.
@@ -71,6 +72,67 @@ The legacy guarded service controls remain separate implementation facilities;
 the repair dialog does not expose them or chain their per-command elevations.
 Signed service updates retain their existing signature and responding-service
 prerequisites outside this repair session.
+
+## Windows stopped service and recovery
+
+After a fresh check, both Windows dialogs offer **Start service** for an
+intact, safely startable stopped service. Ordinary startup applies the same
+check after preflight. It makes no automatic start or repair request if the
+registered image is missing or unsafe. A missing registered executable,
+unconfirmed cleanup, a blocked preflight or a failed Core start must not hide
+the protected repair path. In those cases **Bimeron service** offers **Restore
+service** when a trusted broker is available. Emergency network recovery links
+back to that dialog for a new check. Opening either dialog never starts repair.
+Canceling permission is not evidence that the service needs repair.
+
+An authenticated request for network recovery means cleanup is unconfirmed,
+even when the broker first discovers leftovers after stopping or registering
+the service. If the user declines or the session ends, keep **Restore service**
+available on the next check, including when the stopped service now has a
+valid image. The same applies to a verified broker's terminal
+`cleanup-unconfirmed` failure without a network prompt. Neither canceling
+elevation before inspection nor a disruption prompt alone establishes a
+cleanup requirement. After a retry, verify service readiness before offering
+ordinary start again.
+
+After an ordinary start times out, a fresh service status reporting residual
+protection must show **Network recovery required**. The timeout remains in
+the diagnostic details as a previous start attempt. A running service must
+not be described as waiting to start. When the current instance answers
+hello and a successful status confirms residual protection, Details shows
+**Responding**. This describes communication only. Cleanup remains required
+and Connect stays blocked. Events cannot establish or refresh this evidence.
+A new check, an expired response, a timeout, a changed instance or a lost
+connection must not retain the old confirmation. Use the same distinction
+in English and Russian. If the protected broker actually failed, show the
+repair failure and its cause, and keep the explicit retry available.
+
+Opening service management during ordinary Windows startup must also work
+on the first attempt. A fresh, successful status from the current instance
+confirming residual protection ends the ordinary start check as unavailable.
+Show the cleanup finding and the explicit repair action in that same window,
+even if its shorter check already timed out. A retired timer must not replace
+the finding. Keep the existing timeout when there is no confirmation. Events,
+queued stale replies and a broker's post-repair verification do not qualify.
+Update protection and operations in progress still take precedence.
+
+Acceptance requires one explicit action per attempt, no fallback to a writable
+executable and no automatic retry. A network change needs its own informed
+consent. A running service or a successful helper exit alone cannot establish
+readiness. Both hello and status must succeed for the same instance. A failed
+or stopping session, residual protection or a recovery error must not be
+presented as success during repair verification or in Emergency network
+recovery. After a timeout, repainting the same status or receiving an event
+does not establish readiness. A later healthy status can clear the failure.
+Outside repair, a failed VPN profile alone does not make the service
+unavailable. Ordinary leftovers link to **Bimeron service**. Both dialogs leave a confirmed update
+hold in the update flow, including a hold detected while the service
+interruption prompt is open. If the service is stopped and no live status is
+available, only the broker can check for an update hold before network recovery.
+Losing contact with a previously confirmed residual owner does not authorize
+legacy cleanup. Desktop needs fresh evidence from that owner.
+Check the same fault after reopening the dialog, then verify the
+installed version, profile contents and settings after restarting Desktop.
 
 ## Ordinary startup and validation
 

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QHash>
+#ifdef Q_OS_WIN
+#include "PinnedRepairImage.h"
+#endif
 
 #include "CoreClient.h"
 #include "VpnDiagnostics.h"
@@ -12,6 +15,7 @@
 #include "NativeIKEv2Actions.h"
 #include "ReconnectPolicy.h"
 
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QMainWindow>
@@ -230,6 +234,8 @@ private:
     bool serviceStartGrantRequired_ = false;
     bool installedStoppedService() const;
     bool serviceStartLocationTrusted() const;
+    bool canStartStoppedService() const;
+    bool serviceStartFailed_ = false;
 #endif
     void requestServiceStart();
     bool manualStartInspection_ = false;
@@ -244,6 +250,37 @@ private:
     QPointer<QPushButton> coreManagementInitiator_;
     ServiceWindowResult coreManagementResult_ = ServiceWindowResult::Current;
     void startRepairSession();
+    QJsonObject repairRequest() const;
+#ifdef Q_OS_WIN
+    QJsonObject readRepairIdentity(const QString &expectedInstance, const char **failure = nullptr);
+    void proofMark(const char *stage, const char *reason, qint64 started);
+    qint64 proofStageStarted_ = 0;
+    QJsonObject approvedRepairIdentity_;
+    bool serviceProofEnabled() const;
+    bool proofRestoreAction() const;
+    bool proofClientsBusy() const;
+    qint64 proofPollResumeAt_ = 0;
+    bool sendVerifiedRecovery(QLocalSocket *socket);
+    ControlServerIdentity::PipeObservation proofService_;
+    QJsonObject beforeConsent_, afterConsent_;
+    PinnedRepairImage::Handle pinnedServiceImage_;
+    bool proofRequired_ = false;
+    quint64 proofConnectionGeneration_ = 0;
+    bool proofWriteAttempted_ = false;
+    int repairMutationWrites_ = 0;
+    bool reconcileSavedRefusal(const QString &id);
+    QString refusalRetryId_;
+    void reloadPendingRestore();
+    PinnedRepairImage::Handle pinnedRepairImage_;
+    bool repairConsentPending_ = false;
+    bool stoppedRepairAllowed() const;
+    bool residualIdentityRequired_ = false;
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+    std::function<QJsonObject(QDeadlineTimer &)> repairHelloTest_;
+    std::function<QByteArray(const QByteArray &)> repairProofTest_;
+    std::function<qint64(const QByteArray &)> proofWriteTest_;
+#endif
+#endif
     void connectRepairSession();
     void readRepairSession();
     bool requestRepairConsent(const QString &kind);
@@ -251,6 +288,9 @@ private:
     QSet<QString> repairConsentRequests_;
     QLocalSocket *repairSocket_ = nullptr;
     QString repairNonce_;
+    QString pendingRestoreId_;
+    QJsonObject guardedRestoreRequest_;
+    void queryGuardedRestore(const QString &operationId);
     QByteArray repairInput_;
     bool repairSession_ = false;
     bool repairSessionDone_ = false;
@@ -285,6 +325,12 @@ private:
     QString serviceStateCode_;
     QString loggedServiceStateCode_;
     bool repairVerificationPending_ = false;
+#ifdef Q_OS_WIN
+    bool awaitingRepairStatus_ = false;
+    bool repairStatusSeen_ = false;
+    QString awaitingRecoveryInstance_;
+    qint64 residualResponseUntil_ = 0;
+#endif
     qint64 probeObservedAt_ = 0;
     qint64 probeDurationMs_ = 0;
     int probeExitCode_ = 0;
@@ -297,7 +343,7 @@ private:
     QDialog *coreManagement_ = nullptr;
     QPushButton *coreManagementClose_ = nullptr;
     bool retryCoreAvailability();
-    void beginAvailabilityVerification(bool preserveAutoConnect = false);
+    void beginAvailabilityVerification(bool startup = false);
     void advanceStartupPreparation(std::function<void()> start = {});
     void finishStartupPreparation(bool success, const QString &diagnostic = {});
     bool startupPreparationPending_ = false;
@@ -309,6 +355,9 @@ private:
     qint64 startupDeadline_ = 0;
     QString startupDiagnostic_;
     qint64 availabilityVerificationDeadline_ = 0;
+#ifdef Q_OS_WIN
+    bool verifyingServiceStart_ = false;
+#endif
     bool availabilityVerificationFailed_ = false;
     bool verifyServiceCommand_ = false;
     bool verifyInterruptedRecovery_ = false;

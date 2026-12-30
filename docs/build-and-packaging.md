@@ -244,6 +244,12 @@ The manual Linux `cpack` commands create packages in `/tmp/bimeron-desktop-packa
 
 ## Windows MSI content
 
+The Windows-only `BIMERON_EXPERIMENTAL_RECOVERY_PROOF` build option is off
+by default. It selects the service-assisted v3 path for local integration.
+Enabling it alone cannot authorize recovery. The independent recovery pair
+pin is intentionally absent until an approved working pair exists. Do not
+use a diagnostic broker pin as a recovery pin. See [guarded repair](guarded-repair.md).
+
 The CI-only `local-socks-store-smoke.exe` shares the GUI output directory but
 must stay out of both MSI packages. The install rule excludes it explicitly.
 Exclude the `retained-image-*` directories left by installer identity tests
@@ -1571,6 +1577,15 @@ configure and verify the staged broker against its target executable pin before
 CPack. BIMERON_REQUIRE_CORE requires a broker matching both the supplied digest
 and the target pin. GUI-only builds can omit it. PE/ELF checks remain mandatory.
 
+For Windows recovery acceptance, install the matching Desktop and Core
+components together in an isolated VM. Record the path and SHA-256 of the
+broker that actually ran. A protected broker registered by MSI in HKLM takes
+precedence over the adjacent and embedded copies. A GUI-only update can leave
+an older broker handling repair, including when a stopped service cannot
+report a pending update hold. Verify the selected broker, bundled Core and
+embedded broker against the intended build before testing cleanup, preservation
+of update protection and recovery without a downgrade.
+
 Updating the bundled core version: after updating the archive pins and verifying
 and extracting all four ZIPs, hash each bimeron(.exe) and update the four
 BIMERON_CORE_EXECUTABLE_SHA256 pins together with version, revision and archive
@@ -2023,3 +2038,20 @@ cases on temporary copies of the packages and manifest:
 ```powershell
 python ./tests/test-release-packages.py ./dist
 ```
+
+### Guarded Restore lab payload
+
+Windows amd64 local-update builds can stage a separately approved service image at `repair/target/bimeron.exe` with `BIMERON_RESTORE_TARGET`, `BIMERON_RESTORE_TARGET_VERSION` and `BIMERON_RESTORE_TARGET_SHA256`. Supply the protected repair broker and its independent pin as usual. Packaging checks the target PE machine and digest. Record both executable versions and digests from the extracted MSI before acceptance.
+
+Windows residual cleanup requires a fresh installed-service hello advertising
+`conditional_recovery_contract = 1` and the exact system owner, instance and
+WFP generation. Desktop repeats the check after UAC and verifies the repair
+pipe peer against the launched process and the locked, hash-pinned image.
+It sends one version 3 conditional recovery request. Missing ownership,
+a pending Restore or an unsupported broker keeps recovery pending. Local and
+inherited resources have no system recovery identity. A lost reply after
+dispatch produces an unknown outcome. The separate lab version 2 update-hold
+operation can reconcile an authenticated pre-intent refusal after restart
+by clearing only its own pending ID.
+
+An unresolved Restore ID blocks automatic service and profile startup across restarts. Windows refuses generic disruptive repair of a running backend. An interrupted developer session without independent clean-exit evidence remains available for read-only diagnosis.

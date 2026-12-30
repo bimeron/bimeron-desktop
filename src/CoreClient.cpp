@@ -1,11 +1,16 @@
 #include "CoreClient.h"
 
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+#include <QCoreApplication>
+#endif
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QTimer>
 #include <QUuid>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#include "RecoveryProof.h"
+#include <QEventLoop>
 #endif
 
 using namespace ControlServerIdentity;
@@ -14,6 +19,10 @@ CoreClient::CoreClient(QObject *parent) : QObject(parent) {}
 
 QString CoreClient::systemEndpoint() {
 #ifdef Q_OS_WIN
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+    const auto fixture = qApp ? qApp->property("testSystemPipe").toString() : QString{};
+    if (!fixture.isEmpty()) return fixture;
+#endif
     return windowsServicePipe;
 #elif defined(Q_OS_LINUX)
     return unixControlSocket;
@@ -39,24 +48,66 @@ Endpoint CoreClient::policy() const {
     return production;
 }
 
+void CoreClient::setSocket(QLocalSocket *socket) {
+    socket_ = socket;
+#if defined(Q_OS_WIN) && (defined(BIMERON_EXPERIMENTAL_RECOVERY_PROOF) || defined(BIMERON_CONTROL_FIXTURE_ENDPOINTS))
+    emit busyChanged();
+#endif
+}
+
 void CoreClient::setEndpoint(const QString &endpoint, qint64 expectedProcess) {
     if (socket_) {
         socket_->disconnect(this);
         socket_->abort();
         socket_->deleteLater();
-        socket_ = nullptr;
+        setSocket(nullptr);
     }
     input_.clear();
     endpoint_ = endpoint;
     expectedProcess_ = expectedProcess;
 }
 
-bool CoreClient::request(const QString &command, const QJsonObject &arguments, int timeoutMs) {
+#ifdef Q_OS_WIN
+QByteArray CoreClient::recoveryEvidence(PipeObservation &service, const QByteArray &request, int timeoutMs) {
+    if (timeoutMs <= 0 || timeoutMs > 6000) return {};
+    QDeadlineTimer deadline(timeoutMs, Qt::PreciseTimer);
+    CoreClient client;
+    client.setEndpoint(windowsServicePipe, service.serviceProcess);
+    QString command = "hello";
+    QJsonObject args;
+    if (!request.isEmpty()) {
+        args = BrokerProof::frame(request, 1024);
+        command = "verify_recovery_broker";
+        if (!service.serviceProcess || args.value("command") != command
+            || BrokerProof::proofRequest(args.value("id").toString(), args.value("nonce").toString(),
+                                        args.value("recovery_identity").toObject()) != request) return {};
+    }
+    QEventLoop loop;
+    bool ok = false;
+    connect(&client, &CoreClient::replied, &loop, [&] { ok = true; loop.quit(); });
+    connect(&client, &CoreClient::failed, &loop, &QEventLoop::quit);
+    if (client.request(command, args, timeoutMs, Qt::PreciseTimer) && client.busy())
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (!ok || deadline.hasExpired() || serviceTrust(client.observedService_, service.serviceProcess) != ServiceTrust::Trusted)
+        return {};
+    service = client.observedService_;
+    return client.input_;
+}
+#endif
+
+bool CoreClient::request(const QString &command, const QJsonObject &arguments, int timeoutMs, std::optional<Qt::TimerType> timerType) {
     if (socket_)
         return false;
     command_ = command;
     input_.clear();
+#ifdef BIMERON_BROKER_PROOF_TEST
+    requestId_ = QUuid::createUuid().toString(QUuid::Id128);
+#else
     requestId_ = QUuid::createUuid().toString(QUuid::WithoutBraces).left(32);
+#endif
+#ifdef Q_OS_WIN
+    if (command == "verify_recovery_broker") requestId_ = arguments.value("id").toString();
+#endif
     QJsonObject body{{"version", 1}, {"id", requestId_}, {"command", command}};
     for (auto it = arguments.begin(); it != arguments.end(); ++it)
         body.insert(it.key(), it.value());
@@ -94,7 +145,7 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         payload = QJsonDocument(hello).toJson(QJsonDocument::Compact) + '\n';
     }
 
-    socket_ = new QLocalSocket(this);
+    setSocket(new QLocalSocket(this));
     auto *current = socket_;
     current->setReadBufferSize(256 * 1024 + 1);
     connect(current, &QLocalSocket::readyRead, this, [this, current, pendingStart, startId, instance]() mutable {
@@ -145,7 +196,7 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
         const QString command = command_;
         socket_->disconnect(this);
         socket_->deleteLater();
-        socket_ = nullptr;
+        setSocket(nullptr);
         emit replied(command, response);
     });
     connect(current, &QLocalSocket::errorOccurred, this, [this, current](QLocalSocket::LocalSocketError error) {
@@ -153,10 +204,12 @@ bool CoreClient::request(const QString &command, const QJsonObject &arguments, i
             finishError(error == QLocalSocket::SocketAccessError ? tr("Access to Core was denied") : tr("Core unavailable"),
                         error == QLocalSocket::SocketAccessError ? Failure::AccessDenied : Failure::Transport);
     });
-    QTimer::singleShot(timeoutMs, current, [this, current] {
+    const auto timeout = [this, current] {
         if (socket_ == current)
             finishError(tr("Core did not respond in time"), Failure::Timeout);
-    });
+    };
+    if (timerType) QTimer::singleShot(timeoutMs, *timerType, current, timeout);
+    else QTimer::singleShot(timeoutMs, current, timeout);
     connectVerified(current, payload, timeoutMs);
     return true;
 }
@@ -200,6 +253,7 @@ void CoreClient::connectVerified(QLocalSocket *socket, const QByteArray &payload
     quintptr serverProcess = 0; // Console daemon: retained while the socket lives.
     if (kind == Endpoint::Service) {
         const PipeObservation observed = observePipe(reinterpret_cast<quintptr>(pipe), kind);
+        observedService_ = observed;
         if (serviceTrust(observed, quint32(expectedProcess_), &mismatch) == ServiceTrust::NotRunning)
             failure = Failure::ServiceNotRunning;
         if (!mismatch.isEmpty() && legacyServiceOwner(observed))
@@ -269,7 +323,7 @@ void CoreClient::finishError(const QString &message, Failure reason) {
     socket_->disconnect(this);
     socket_->abort();
     socket_->deleteLater();
-    socket_ = nullptr;
+    setSocket(nullptr);
     emit failed(command_, reason, message);
     emit unavailable(message);
 }

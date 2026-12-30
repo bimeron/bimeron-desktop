@@ -627,6 +627,14 @@ int main(int argc, char **argv) {
     app.setQuitOnLastWindowClosed(false);
     QTemporaryDir temporary;
     require(temporary.isValid(), "temporary settings");
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--visual-check") || app.arguments().contains("--pending-restore-startup")) {
+        // Repair resets the endpoint. Keep even the first automatic hello off the installed service.
+        const auto pipe = "bimeron-test-" + QUuid::createUuid().toString(QUuid::Id128);
+        app.setProperty("testSystemPipe", pipe);
+        require(CoreClient::systemEndpoint() == pipe, "private default Core endpoint");
+    }
+#endif
     QCoreApplication::setOrganizationName("BimeronTests");
     QCoreApplication::setApplicationName("DeveloperMode-" + QUuid::createUuid().toString());
     QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -647,6 +655,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 #ifdef Q_OS_WIN
+    if (app.arguments().contains("--conditional-repair-test")) {
+        require(app.arguments().contains("--visual-check"), "conditional repair requires isolated settings");
+        ConnectionManagementTest::conditionalRepairAvailability();
+        ConnectionManagementTest::conditionalRepairPipe();
+        ConnectionManagementTest::guardedRepairRouting();
+        return 0;
+    }
     if (app.arguments().contains("--dns-recovery-hint-test")) {
         require(app.arguments().contains("--visual-check"), "DNS recovery hint requires isolated settings");
         ConnectionManagementTest::captivePortalHint();
@@ -686,6 +701,7 @@ int main(int argc, char **argv) {
     }
     if (app.arguments().contains("--service-and-ping-test")) {
         require(app.arguments().contains("--visual-check"), "service and ping tests require isolated visual-check mode");
+        ConnectionManagementTest::startupPreparation();
         ConnectionManagementTest::endpointPingLayout();
         ConnectionManagementTest::serviceManagementFreshCheck();
         return 0;
@@ -734,6 +750,12 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     if (app.arguments().contains("--managed-update-menu")) {
         ConnectionManagementTest::managedUpdateMenu();
+        return 0;
+    }
+#endif
+#ifdef BIMERON_RESTORE_TARGET_SHA256
+    if (app.arguments().contains("--pending-restore-startup")) {
+        ConnectionManagementTest::pendingRepairTransport();
         return 0;
     }
 #endif
