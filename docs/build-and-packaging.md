@@ -244,6 +244,12 @@ The manual Linux `cpack` commands create packages in `/tmp/bimeron-desktop-packa
 
 ## Windows MSI content
 
+The Windows-only `BIMERON_EXPERIMENTAL_RECOVERY_PROOF` build option is off
+by default. It selects the service-assisted v3 path for local integration.
+Enabling it alone cannot authorize recovery. The independent recovery pair
+pin is intentionally absent until an approved working pair exists. Do not
+use a diagnostic broker pin as a recovery pin. See [guarded repair](guarded-repair.md).
+
 The CI-only `local-socks-store-smoke.exe` shares the GUI output directory but
 must stay out of both MSI packages. The install rule excludes it explicitly.
 Exclude the `retained-image-*` directories left by installer identity tests

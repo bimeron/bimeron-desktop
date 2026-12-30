@@ -46,6 +46,7 @@ inline bool eligible(const QJsonObject &r, const QJsonObject &consent) {
         && (s.value("State") == "disconnected" || s.value("State") == "failed")
         && s.value("Attempt").toInt(-1) >= 0 && !s.value("Since").toString().isEmpty()
         && s.value("LastError").isString() && s.value("LastError") != "dns_restore_unconfirmed"
+        && s.value("LastError") != "dns_journal_pending_run_recover"
         && !s.contains("ResidualReason") && !s.contains("ResidualProfile") && !s.contains("ResidualGeneration")
         && (!s.contains("Session") || s.value("Session").toObject().value("active") == QJsonValue(false));
 }
@@ -77,6 +78,7 @@ struct State {
     DWORD session;
     bool systemOwner;
     int writes = 0;
+    bool dispatch = false;
 };
 
 // One pending read-only check. Never expose a dispatch or retry operation.
@@ -98,7 +100,8 @@ class Attempt final : public QObject {
             && now.systemOwner && !now.writes && now.consent == original.consent
             && now.instance == original.consent.value("instance")
             && now.nonce == original.nonce && now.process == original.process && now.file == original.file
-            && now.pipe && now.pipe == original.pipe && !now.pipe->isWritable()
+            && now.pipe && now.pipe == original.pipe && now.dispatch == original.dispatch
+            && now.pipe->isWritable() == original.dispatch
             && serviceTrust(now.service, original.service.serviceProcess) == ServiceTrust::Trusted
             && identify(now.file) == file && !file.file.isEmpty()
             && livePeer(*now.pipe, descriptor, now.process, pid);

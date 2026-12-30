@@ -3,6 +3,10 @@
 #include "GuardedRestore.h"
 #include "GeoSitePicker.h"
 #include "TrustedCore.h"
+#ifdef Q_OS_WIN
+#include "RecoveryProof.h"
+#include "RecoveryPair.h"
+#endif
 #include "ProfileFlag.h"
 #include "XraySubscription.h"
 
@@ -759,6 +763,24 @@ struct ConnectionManagementTest {
                 && window.networkHintLabel_->text().contains("Wi-Fi")
                 && window.networkHintLabel_->text().contains("DNS settings before reconnecting"),
                 "DNS recovery guidance and captive portal guidance are both visible");
+#ifdef Q_OS_WIN
+        {
+            MainWindow pending;
+            pending.core_.cancel();
+            for (auto *timer : pending.findChildren<QTimer *>()) timer->stop();
+            pending.handleStatus({{"State", "failed"}, {"LastError", "dns_journal_pending_run_recover"},
+                                  {"LastErrorPermanent", true}});
+            require(pending.networkHintLabel_->text().contains("Run network recovery")
+                && !pending.networkHintLabel_->text().contains("DNS settings before reconnecting")
+                && pending.reconnect_.recoveryRequired && pending.cleanupBlocked_,
+                "a confirmed journal offers ordinary recovery without reporting unconfirmed DNS");
+            pending.helloReady_ = false;
+            pending.serviceObservation_ = MainWindow::ServiceObservation::Stopped;
+            require(pending.stoppedRepairAllowed(), "standalone stopped-service DNS recovery remains available");
+            pending.residualIdentityRequired_ = true;
+            require(!pending.stoppedRepairAllowed(), "a known live protection identity cannot fall back to v1");
+        }
+#endif
         if (previousLanguage.isValid()) QSettings().setValue("app/language", previousLanguage);
         else QSettings().remove("app/language");
         reply("status", {{"State", "disconnected"}});
@@ -7078,7 +7100,9 @@ struct ConnectionManagementTest {
         const auto copy = directory.filePath("same-bytes.exe");
         require(QFile::copy(image, copy), "copy fixture image");
         const auto digest = sha.result().toHex();
-        for (const QString mode : {"verified", "changed", "stale", "dns", "active", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost"}) {
+        for (const QString mode : {"verified", "changed", "stale", "dns", "active", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost", "dns-journal",
+                                   "proof-ok", "proof-lost", "proof-changed", "proof-dns", "proof-file", "proof-empty",
+                                   "proof-pending", "proof-owner", "proof-session"}) {
             MainWindow window;
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -7107,23 +7131,66 @@ struct ConnectionManagementTest {
                 QJsonObject status{{"KillSwitch", "residual"}};
                 if (mode == "active") status["Session"] = QJsonObject{{"active", true}};
                 if (mode == "dns") status["LastError"] = "dns_restore_unconfirmed";
+                if (mode == "dns-journal") status["LastError"] = "dns_journal_pending_run_recover";
                 QJsonObject hello{{"instance", mode == "stale" ? QString(32, 'f') : instance}, {"status", status},
                                   {"capabilities", QJsonObject{{"conditional_recovery_contract", 1}}}};
                 if (mode != "ambiguous") hello["recovery_identity"] = observed;
                 return hello;
             };
+            int proofs = 0;
+            if (mode.startsWith("proof-")) {
+                require(BrokerProof::recoveryPairPin().isEmpty(), "no working recovery pin in the fixture");
+                window.proofRequired_ = true;
+                window.instance_ = instance;
+                window.helloReady_ = true;
+                window.statusNeeded_ = false;
+                window.proofService_ = {ControlServerIdentity::serviceOwner, 501, true, 4, 501};
+                window.pinnedServiceImage_ = PinnedRepairImage::open(image, digest);
+                const QJsonObject status{{"KillSwitch", "residual"}, {"State", "failed"}, {"Attempt", 0},
+                    {"Since", "2026-01-01T00:00:00Z"}, {"LastError", "cleanup_failed_run_recover"}};
+                window.beforeConsent_ = {{"version", 1}, {"id", QString(32, '1')}, {"instance", instance},
+                    {"capabilities", QJsonObject{{"conditional_recovery_contract", 1}, {"broker_image_proof", 1}}},
+                    {"recovery_identity", identity}, {"status", status}};
+                window.afterConsent_ = window.beforeConsent_;
+                window.afterConsent_["id"] = QString(32, '2');
+                window.repairProofTest_ = [&](const QByteArray &request) {
+                    const auto args = BrokerProof::frame(request, 1024);
+                    require(++proofs == 1 && args.size() == 6 && args.value("command") == "verify_recovery_broker"
+                        && args.value("recovery_identity") == identity && args.value("nonce") == window.repairNonce_,
+                        "one exact service proof request");
+                    if (mode == "proof-empty") return QByteArray{};
+                    auto result = window.afterConsent_;
+                    const auto file = BrokerProof::identify(window.pinnedRepairImage_.get());
+                    result["id"] = args.value("id");
+                    result["nonce"] = args.value("nonce");
+                    result["verified"] = true;
+                    result["broker_pid"] = qint64(GetCurrentProcessId());
+                    result["volume_serial"] = file.volume;
+                    result["file_id"] = mode == "proof-file" ? QString(32, '0') : file.file;
+                    if (mode == "proof-dns") {
+                        auto pending = result.value("status").toObject();
+                        pending["LastError"] = "dns_journal_pending_run_recover";
+                        pending["LastErrorPermanent"] = true;
+                        result["status"] = pending;
+                    }
+                    if (mode == "proof-changed") window.instance_ = QString(32, 'c');
+                    if (mode == "proof-owner") window.approvedRepairIdentity_ = {};
+                    if (mode == "proof-session") window.statusNeeded_ = true;
+                    return QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n';
+                };
+            }
             QSettings journal(QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
                 .filePath("restore-operation.ini"), QSettings::IniFormat);
-            if (mode == "pending") { journal.setValue("operation", QString(32, 'c')); journal.sync(); }
+            if (mode == "pending" || mode == "proof-pending") { journal.setValue("operation", QString(32, 'c')); journal.sync(); }
             window.connectRepairSession();
             require(waitFor([&] { return pipe.hasPendingConnections(); }), "real pipe peer connected");
             auto *peer = pipe.nextPendingConnection();
-            if (mode == "verified" || mode == "lost") {
+            if (mode == "verified" || mode == "lost" || mode == "proof-ok" || mode == "proof-lost") {
                 require(waitFor([&] { return peer->canReadLine(); }), "broker received the approved request");
                 const auto wire = QJsonDocument::fromJson(peer->readLine()).object();
                 require(wire == QJsonObject{{"version", 3}, {"command", "conditional_recovery"}, {"recovery_identity", identity}}
                     && window.repairMutationWrites_ == 1, "one exact conditional recovery send");
-                if (mode == "verified") {
+                if (mode == "verified" || mode == "proof-ok") {
                     peer->write("{\"version\":3,\"done\":true,\"ok\":true,\"disposition\":\"recovered\"}\n");
                     peer->flush();
                     require(waitFor([&] { return window.repairSessionDone_ && window.repairSessionOK_; }), "verified terminal");
@@ -7136,7 +7203,8 @@ struct ConnectionManagementTest {
                 require(waitFor([&] { return !window.repairFailure_.isEmpty(); }) && !peer->bytesAvailable()
                         && !window.repairMutationWrites_, "unproven peer or changed identity sends nothing");
             }
-            if (mode == "pending") { journal.remove("operation"); journal.sync(); }
+            if (mode == "pending" || mode == "proof-pending") { journal.remove("operation"); journal.sync(); }
+            if (mode.startsWith("proof-")) require(proofs == 1, "service proof is never replayed");
             window.serviceCommandProcess_ = 0;
         }
     }
@@ -7279,7 +7347,8 @@ struct ConnectionManagementTest {
         auto incomplete = update;
         incomplete.remove("ResidualProfile");
         const QJsonObject caps{{"kill_switch_update_hold", true}, {"kill_switch_update_resume", true}};
-        const auto exercise = [&](QJsonObject before, QJsonObject after, int version, bool legacy = false, int expireRead = 0) {
+        const auto exercise = [&](QJsonObject before, QJsonObject after, int version, bool legacy = false,
+                                  int expireRead = 0, bool proof = false) {
             MainWindow window;
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -7289,6 +7358,7 @@ struct ConnectionManagementTest {
             window.instance_ = QString(32, 'a');
             window.cleanupBlocked_ = true;
             int reads = 0;
+            if (proof) window.repairProofTest_ = [](const QByteArray &) { return QByteArray{}; };
             window.repairHelloTest_ = [&](QDeadlineTimer &deadline) {
                 require(deadline.remainingTime() > 5000 && deadline.remainingTime() <= 6000, "fresh repair hello has an independent six-second budget");
                 const auto status = ++reads == 1 ? before : after;
@@ -7300,6 +7370,12 @@ struct ConnectionManagementTest {
                     capabilities["conditional_recovery_contract"] = 1;
                 }
                 QJsonObject reply{{"instance", window.instance_}, {"capabilities", capabilities}, {"status", status}};
+                if (proof) {
+                    if (!legacy) capabilities["broker_image_proof"] = 1;
+                    reply["version"] = 1;
+                    reply["id"] = QString(32, reads == 1 ? '1' : '2');
+                    reply["capabilities"] = capabilities;
+                }
                 if (!legacy && !status.contains("ResidualReason"))
                     reply["recovery_identity"] = QJsonObject{{"owner", "system"}, {"instance", window.instance_}, {"generation", digest}};
                 return reply;
@@ -7318,6 +7394,16 @@ struct ConnectionManagementTest {
 
         };
         exercise(ordinary, ordinary, 3);
+        auto journal = ordinary;
+        journal["LastError"] = "dns_journal_pending_run_recover";
+        journal["LastErrorPermanent"] = true;
+        exercise(journal, journal, 0);
+        exercise(ordinary, journal, 0);
+        auto compatible = ordinary;
+        compatible["Attempt"] = 0;
+        compatible["Since"] = "2026-01-01T00:00:00Z";
+        exercise(compatible, compatible, 0, false, 0, true); // no approved recovery pair pin
+        exercise(compatible, compatible, 0, true, 0, true);
         exercise(ordinary, ordinary, 0, false, 1);
         exercise(ordinary, ordinary, 0, false, 2);
         exercise(ordinary, ordinary, 0, true);

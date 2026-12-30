@@ -40,6 +40,10 @@ using DesktopSocksAuthBackend = LinuxLocalSocksAuthBackend;
 #include "ExternalProbe.h"
 #include <QTemporaryDir>
 #include "TrustedCore.h"
+#ifdef Q_OS_WIN
+#include "RecoveryPair.h"
+#include "RecoveryProof.h"
+#endif
 #include "WindowPlacement.h"
 
 #include <QColor>
@@ -607,7 +611,8 @@ QString coreExecutablePath() {
 bool serviceReadyState(const QJsonObject &status) {
     const auto state = status.value("State");
     return (state == "disconnected" || state == "connected")
-        && status.value("LastError") != QJsonValue("dns_restore_unconfirmed");
+        && status.value("LastError") != QJsonValue("dns_restore_unconfirmed")
+        && status.value("LastError") != QJsonValue("dns_journal_pending_run_recover");
 }
 #endif
 
@@ -5899,6 +5904,11 @@ void MainWindow::handleStatus(const QJsonObject &status) {
         if (dnsWarning.isEmpty())
             dnsWarning = tr("Bimeron could not verify the previous DNS change. Automatic recovery left the current settings in place. Check the tunnel adapter’s DNS settings before reconnecting.");
         networkHints << dnsWarning;
+    } else if (status.value("LastError") == QJsonValue("dns_journal_pending_run_recover")) {
+        dnsWarning = coreCodeText(errorCatalog(), QStringLiteral("dns_journal_pending_run_recover"));
+        if (dnsWarning.isEmpty())
+            dnsWarning = tr("A previous session left an adapter DNS change pending. Run network recovery before reconnecting.");
+        networkHints << dnsWarning;
     }
     networkHintLabel_->setText(networkHints.join(QLatin1Char('\n')));
     networkHintLabel_->setVisible(!networkHints.isEmpty());
@@ -6894,6 +6904,60 @@ bool MainWindow::stoppedRepairAllowed() const {
         && !development_->local() && !development_->interruptedRecovery() && pendingRestoreId_.isEmpty();
 }
 
+bool MainWindow::serviceProofEnabled() const {
+#if defined(BIMERON_CONTROL_FIXTURE_ENDPOINTS)
+    return bool(repairProofTest_);
+#elif defined(BIMERON_EXPERIMENTAL_RECOVERY_PROOF)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool MainWindow::sendVerifiedRecovery(QLocalSocket *socket) {
+    if (!proofRequired_ || !serviceProofEnabled() || !pinnedServiceImage_ || !pinnedRepairImage_
+        || !approvedRepairIdentity_.contains("recovery_identity") || !guardedRestoreRequest_.isEmpty()
+        || socket->property("proofStarted").toBool()) return false;
+    socket->setProperty("proofStarted", true);
+    const QPointer<QLocalSocket> alive(socket);
+    const auto serviceFile = pinnedServiceImage_.get();
+    const auto state = [this] {
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) session = 0;
+        return BrokerProof::State{approvedRepairIdentity_.value("recovery_identity").toObject(),
+            instance_, repairNonce_, repairSocket_, reinterpret_cast<HANDLE>(serviceCommandProcess_),
+            pinnedRepairImage_.get(), proofService_, session,
+            repairSession_ && helloReady_ && !statusNeeded_ && !development_->local()
+                && !development_->interruptedCleanupRequired() && !development_->interruptedRecovery()
+                && pendingRestoreId_.isEmpty() && guardedRestoreRequest_.isEmpty(),
+            repairMutationWrites_, true};
+    };
+    BrokerProof::Attempt attempt(state(), QUuid::createUuid().toString(QUuid::Id128));
+    const auto request = attempt.begin(beforeConsent_, afterConsent_);
+    if (request.isEmpty()) return false;
+    auto service = proofService_;
+#ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
+    if (!repairProofTest_) return false;
+    const auto reply = repairProofTest_(request);
+#else
+    const auto reply = CoreClient::recoveryEvidence(service, request);
+    ControlServerIdentity::queryService(&service);
+#endif
+    if (!alive || repairSocket_ != alive || !proofRequired_ || serviceFile != pinnedServiceImage_.get()) return false;
+    const auto path = restoreJournalPath();
+    QLockFile claim(path + ".claim");
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !claim.tryLock(0)) return false;
+    QSettings journal(path, QSettings::IniFormat);
+    auto current = state();
+    current.service = service;
+    if (!attempt.finish(current, reply, claim, journal)) return false;
+    const auto line = QJsonDocument(repairRequest()).toJson(QJsonDocument::Compact) + '\n';
+    socket->setProperty("authenticated", true);
+    const auto written = socket->write(line);
+    if (written > 0) ++repairMutationWrites_;
+    return written == line.size();
+}
+
 QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
     if (expectedInstance.isEmpty() || development_->local() || development_->interruptedCleanupRequired()) return {};
     constexpr int repairHelloTimeoutMs = 6000;
@@ -6903,7 +6967,9 @@ QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
     if (repairHelloTest_) reply = repairHelloTest_(deadline);
     else
 #endif
-    {
+    if (serviceProofEnabled()) {
+        reply = BrokerProof::frame(CoreClient::recoveryEvidence(proofService_));
+    } else {
         CoreClient client;
         QEventLoop wait;
         connect(&client, &CoreClient::replied, &wait, [&](const QString &, const QJsonObject &result) {
@@ -6933,11 +6999,17 @@ QJsonObject MainWindow::readRepairIdentity(const QString &expectedInstance) {
     const auto token = reply.value("recovery_identity").toObject();
     if (status.value("KillSwitch") != QJsonValue("residual")
         || status.value("LastError") == QJsonValue("dns_restore_unconfirmed")
+        || status.value("LastError") == QJsonValue("dns_journal_pending_run_recover")
         || (status.contains("Session") && status.value("Session").toObject().value("active") != QJsonValue(false))
         || reply.value("capabilities").toObject().value("conditional_recovery_contract") != QJsonValue(1)
         || token.size() != 3 || token.value("owner") != QJsonValue("system")
         || token.value("instance") != expectedInstance || !instanceFormat.match(expectedInstance).hasMatch()
         || !generationFormat.match(token.value("generation").toString()).hasMatch()) return {};
+    if (serviceProofEnabled()) {
+        if (!BrokerProof::eligible(reply, token)) return {};
+        if (beforeConsent_.isEmpty()) beforeConsent_ = reply;
+        else afterConsent_ = reply;
+    }
     return {{"instance", expectedInstance}, {"recovery_identity", token}};
 }
 #endif
@@ -6983,6 +7055,10 @@ void MainWindow::startRepairSession() {
     if (stoppedRepairAllowed()) repairNetworkRecovery_ = false;
     const bool checkIdentity = repairNetworkRecovery_ || !updateResidual_.isEmpty() || reconnect_.residualProtection;
     approvedRepairIdentity_ = {};
+    proofRequired_ = false;
+    beforeConsent_ = {};
+    afterConsent_ = {};
+    proofService_ = {};
     repairMutationWrites_ = 0;
     const auto expectedInstance = instance_;
     const auto freshIdentity = [this, expectedInstance]() -> QJsonObject {
@@ -7035,6 +7111,7 @@ void MainWindow::startRepairSession() {
 #endif
         }
         approvedRepairIdentity_ = requested;
+        proofRequired_ = serviceProofEnabled() && requested.contains("recovery_identity");
     }
 #endif
     repairSession_ = true;
@@ -7047,7 +7124,13 @@ void MainWindow::startRepairSession() {
     repairNonce_ = QUuid::createUuid().toString(QUuid::Id128);
     startServiceAfterInstall_ = startAfterRecovery_ = restoreAndStart_ = false;
     autoConnectAttempted_ = true;
-    const QStringList arguments{"repair-session", repairNonce_, QString::number(QCoreApplication::applicationPid())};
+    QStringList arguments{"repair-session", repairNonce_, QString::number(QCoreApplication::applicationPid())};
+#ifdef Q_OS_WIN
+    if (proofRequired_) {
+        arguments[0] = "repair-session-v3";
+        arguments.append(expectedInstance);
+    }
+#endif
     if (!runServiceCommand(arguments, tr("Inspecting service"))) {
         repairSession_ = false;
         guardedRestoreRequest_ = {};
@@ -7070,6 +7153,18 @@ void MainWindow::connectRepairSession() {
     connect(socket, &QLocalSocket::connected, this, [this, socket] {
         bool authenticated = false;
 #ifdef Q_OS_WIN
+        if (proofRequired_) {
+            const QPointer<QLocalSocket> alive(socket);
+            const auto launch = repairNonce_;
+            if (!sendVerifiedRecovery(socket) && alive && repairSocket_ == alive && repairNonce_ == launch) {
+                repairFailure_ = repairMutationWrites_ ? tr("Conditional recovery outcome is unknown.")
+                    : tr("The repair broker identity could not be verified.");
+                repairHistory_.append(repairFailure_);
+                socket->abort();
+                updateCoreAvailability();
+            }
+            return;
+        }
         ULONG peer = 0;
         // The retained broker handle must show the process still running.
         if (serviceCommandProcess_ && WaitForSingleObject(reinterpret_cast<HANDLE>(serviceCommandProcess_), 0) == WAIT_TIMEOUT
@@ -7157,7 +7252,8 @@ void MainWindow::connectRepairSession() {
         const bool authenticated = socket->property("authenticated").toBool();
         repairSocket_ = nullptr;
         socket->deleteLater();
-        if (!authenticated && repairFailure_.isEmpty()) QTimer::singleShot(100, this, [this, nonce] {
+        if (!authenticated && !socket->property("proofStarted").toBool()
+            && repairFailure_.isEmpty()) QTimer::singleShot(100, this, [this, nonce] {
             if (repairSession_ && repairNonce_ == nonce) connectRepairSession();
         });
     });
@@ -7321,7 +7417,18 @@ bool MainWindow::runServiceCommand(const QStringList &arguments, const QString &
     if (nativeSession_ || nativeOwnerBlocked_ || !pendingRestoreId_.isEmpty()) return false;
     if (!startup && startupPreparationPending_) finishStartupPreparation(false);
 
-    const bool session = repairSession_ && arguments.size() == 3 && arguments[0] == "repair-session";
+    bool session = repairSession_ && arguments.size() == 3 && arguments[0] == "repair-session";
+#ifdef Q_OS_WIN
+    if (proofRequired_ && repairSession_) {
+        if (arguments != QStringList{"repair-session-v3", repairNonce_, QString::number(QCoreApplication::applicationPid()), instance_}
+            || !serviceProofEnabled() || !approvedRepairIdentity_.contains("recovery_identity")
+            || BrokerProof::recoveryPairPin().isEmpty()) {
+            repairFailure_ = tr("The verified recovery broker is unavailable.");
+            return false;
+        }
+        session = true;
+    }
+#endif
     if (development_->busy() || (!session && (development_->local() || development_->failed()))) return false;
     if (!operation_.isEmpty()) return false;
     if (serviceCommandProcess_ || linuxServiceProcess_ || repairCommandPending_)
@@ -7355,6 +7462,22 @@ bool MainWindow::runServiceCommand(const QStringList &arguments, const QString &
             repairFailure_ = tr("The verified Restore broker is unavailable.");
             return false;
         }
+    }
+#endif
+#ifdef Q_OS_WIN
+    PinnedRepairImage::Handle serviceImage;
+    if (session && proofRequired_) {
+#ifdef BIMERON_GUARDED_BROKER_SHA256
+        if (BrokerProof::registeredBroker() != executable
+            || BrokerProof::identify(pinnedImage.get()).file.isEmpty()
+            || beforeConsent_.value("id") == afterConsent_.value("id")
+            || !(serviceImage = BrokerProof::verifiedService(proofService_))) {
+            repairFailure_ = tr("The verified recovery broker is unavailable.");
+            return false;
+        }
+#else
+        return false;
+#endif
     }
 #endif
     repairCommand_ = arguments;
@@ -7435,6 +7558,7 @@ bool MainWindow::runServiceCommand(const QStringList &arguments, const QString &
     }
 
 #ifdef BIMERON_GUARDED_BROKER_SHA256
+    pinnedServiceImage_ = std::move(serviceImage);
     pinnedRepairImage_ = std::move(pinnedImage);
     if (pinnedRepairImage_) appendLog(tr("Restore broker locked and verified: SHA-256 %1").arg(BIMERON_GUARDED_BROKER_SHA256));
 #endif
@@ -7532,7 +7656,8 @@ void MainWindow::queryGuardedRestore(const QString &operationId) {
     connect(client, &CoreClient::replied, this,
         [client, finish, operationId, expected = QString()](const QString &command, const QJsonObject &reply) mutable {
             if ((reply.contains("error") && reply.value("error") != QJsonValue(""))
-                || reply.value("status").toObject().value("LastError") == QJsonValue("dns_restore_unconfirmed")) {
+                || reply.value("status").toObject().value("LastError") == QJsonValue("dns_restore_unconfirmed")
+                || reply.value("status").toObject().value("LastError") == QJsonValue("dns_journal_pending_run_recover")) {
                 finish("unknown");
                 return;
             }
@@ -7586,6 +7711,8 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
                 repairFailure_ = tr("Conditional recovery outcome is unknown.");
         }
         approvedRepairIdentity_ = {};
+        proofRequired_ = false;
+        pinnedServiceImage_.reset();
         pinnedRepairImage_.reset();
 #endif
         repairSession_ = false;

@@ -1,4 +1,5 @@
 #include "RecoveryProof.h"
+#include "RecoveryPair.h"
 #include "PinnedRepairImage.h"
 #include <QCoreApplication>
 #include <QFile>
@@ -42,6 +43,20 @@ int main(int argc, char **argv) {
         return 0;
     }
     CHECK(argc == 1);
+    CHECK(recoveryPairPin().isEmpty());
+    const QString servicePath = "C:/Program Files/Bimeron Core/bimeron.exe";
+    wchar_t command[] = LR"("C:\Program Files\Bimeron Core\bimeron.exe" service run S-1-5-21-99)";
+    wchar_t account[] = L"LocalSystem";
+    QUERY_SERVICE_CONFIGW config{};
+    config.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    config.dwStartType = SERVICE_DEMAND_START;
+    config.lpBinaryPathName = command;
+    config.lpServiceStartName = account;
+    CHECK(matchesRegistration(config, servicePath, "S-1-5-21-99"));
+    CHECK(!matchesRegistration(config, servicePath, "S-1-5-21-98"));
+    CHECK(!matchesRegistration(config, servicePath + ".copy", "S-1-5-21-99"));
+    config.lpServiceStartName = nullptr;
+    CHECK(!matchesRegistration(config, servicePath, "S-1-5-21-99"));
     QTemporaryDir directory;
     const auto path = app.applicationFilePath();
     const auto copy = directory.filePath("same-bytes.exe");
@@ -135,6 +150,7 @@ int main(int argc, char **argv) {
              mutate("status", "State", "connecting"), mutate("status", "KillSwitch", "active"),
              mutate("status", "ResidualReason", "update"), mutate("status", "ResidualProfile", "other"),
              mutate("status", "ResidualGeneration", "other"), mutate("status", "LastError", "dns_restore_unconfirmed"),
+             mutate("status", "LastError", "dns_journal_pending_run_recover"),
              mutate("status", "Session", QJsonObject{{"active", true}}),
              mutate("recovery_identity", "owner", "development"), mutate("recovery_identity", "instance", id),
              mutate("recovery_identity", "generation", QString(64, 'e'))}) {

@@ -1,4 +1,5 @@
 {
+  "A previous session left an adapter DNS change pending. Run network recovery before reconnecting.": "От предыдущего сеанса осталась запись об изменении DNS адаптера. Перед подключением запустите восстановление сети.",
   "External internet check settings require a packet VPN profile.": "Настройки внешней проверки интернета доступны в профиле пакетного VPN.",
   "Invalid HTTPS check address on line %1.": "Некорректный HTTPS-адрес проверки в строке %1.",
   "Allow external internet checks": "Разрешить внешнюю проверку интернета",

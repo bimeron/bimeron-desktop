@@ -16,6 +16,13 @@ Recheck eligibility when consent returns. Never convert a known residual or
 update hold to legacy consent on identity loss. A conditional hello must show
 residual protection without an active session or unconfirmed DNS restoration.
 A disconnected status carrying dns_restore_unconfirmed cannot verify repair.
+The distinct dns_journal_pending_run_recover status means a confirmed adapter
+DNS journal still needs ordinary network recovery. Even without an NRPT rule,
+it blocks conditional WFP removal and a successful repair result. Do not stop
+the service or switch protocols automatically. A separate stopped-service
+repair with explicit consent remains available when no live residual or
+update identity is pending. An unconfirmed DNS change still requires manual
+inspection of the adapter settings.
 For v2 require `commit_verified` with restored/clear or `hold_verified` with
 held/held. Any other proof leaves the journal pending.
 
@@ -23,3 +30,25 @@ Windows GUI fixtures use a private default pipe even when switching back to
 the system backend. A running service on the build host must not receive their
 automatic hello or status requests. The explicit manual control probe keeps its
 normal service endpoint.
+
+## Windows service-assisted v3 experiment
+
+The ordinary build keeps the existing broker verification. The local
+`BIMERON_EXPERIMENTAL_RECOVERY_PROOF` compile gate selects service-assisted
+verification only for conditional recovery. Do not select the mode from
+service capabilities alone. The running service must be authenticated by
+SCM and the SYSTEM pipe owner. Both the protected registered service image
+and the MSI broker must match a separate, reviewed recovery-pair pin before
+UAC. No recovery pair is currently approved. A missing pin must stop this
+path before elevation. The diagnostic Core and its EOF broker are ineligible.
+
+Retain two matching system hellos around consent. Reject a changed instance,
+generation, owner, incompatible capability, update hold, active session,
+pending operation or unconfirmed DNS restoration. For the new mode use
+`repair-session-v3`, a fresh nonce, GUI PID and instance. Hold both pinned
+files and the original broker process. Verify the same pipe, live process,
+file IDs and full consent once more through the service. Require the journal
+claim and no prior writes. Only a successful proof permits one v3 frame.
+After a proof starts, any error is terminal for this attempt. Never reconnect
+or downgrade. A lost terminal reply remains unknown. Preserve the independent
+v1, v2, stopped-service and Linux paths. Test only with inert peers.

@@ -254,6 +254,12 @@ private:
 #ifdef Q_OS_WIN
     QJsonObject readRepairIdentity(const QString &expectedInstance);
     QJsonObject approvedRepairIdentity_;
+    bool serviceProofEnabled() const;
+    bool sendVerifiedRecovery(QLocalSocket *socket);
+    ControlServerIdentity::PipeObservation proofService_;
+    QJsonObject beforeConsent_, afterConsent_;
+    PinnedRepairImage::Handle pinnedServiceImage_;
+    bool proofRequired_ = false;
     int repairMutationWrites_ = 0;
     bool reconcileSavedRefusal(const QString &id);
     QString refusalRetryId_;
@@ -264,6 +270,7 @@ private:
     bool residualIdentityRequired_ = false;
 #ifdef BIMERON_CONTROL_FIXTURE_ENDPOINTS
     std::function<QJsonObject(QDeadlineTimer &)> repairHelloTest_;
+    std::function<QByteArray(const QByteArray &)> repairProofTest_;
 #endif
 #endif
     void connectRepairSession();
