@@ -43,6 +43,12 @@ and the MSI broker must match a separate, reviewed recovery-pair pin before
 UAC. No recovery pair is currently approved. A missing pin must stop this
 path before elevation. The diagnostic Core and its EOF broker are ineligible.
 
+During consent and both system hellos defer optional GUI polling. Even an
+ordinary status read can hold the engine lifecycle lock for a residual probe.
+Keep explicit operations and incoming invalidations active. Reject a busy
+client, missing identity, changed generation or invalidated local state
+without another read. The lab GUI journal records stage, fixed reason code
+and elapsed milliseconds only. Do not log IPC, instance, generation or nonce.
 Retain two matching system hellos around consent. Reject a changed instance,
 generation, owner, incompatible capability, update hold, active session,
 pending operation or unconfirmed DNS restoration. For the new mode use

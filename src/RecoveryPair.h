@@ -24,31 +24,35 @@ inline bool matchesRegistration(const QUERY_SERVICE_CONFIGW &config, const QStri
             '"' + QDir::toNativeSeparators(path) + "\" service run " + owner, Qt::CaseInsensitive) == 0;
 }
 
-inline PinnedRepairImage::Handle verifiedService(ControlServerIdentity::PipeObservation service) {
+inline PinnedRepairImage::Handle verifiedService(ControlServerIdentity::PipeObservation service, const char *&reason) {
+    const auto reject = [&](const char *why) {
+        reason = why;
+        return PinnedRepairImage::Handle{};
+    };
     const auto pin = recoveryPairPin();
-    if (pin.isEmpty()) return {};
+    if (pin.isEmpty()) return reject("pair_pin");
     wchar_t *root = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &root))) return {};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &root))) return reject("program_files");
     const auto path = QDir::fromNativeSeparators(QString::fromWCharArray(root)) + "/Bimeron Core/bimeron.exe";
     CoTaskMemFree(root);
-    if (!TrustedCore::protectedExecutable(path)) return {};
+    if (!TrustedCore::protectedExecutable(path)) return reject("service_path");
     auto locked = PinnedRepairImage::open(path, pin);
-    if (!locked) return {};
+    if (!locked) return reject("service_image");
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!manager) return {};
+    if (!manager) return reject("scm_open");
     SC_HANDLE handle = OpenServiceW(manager, L"BimeronCore", SERVICE_QUERY_CONFIG);
     CloseServiceHandle(manager);
-    if (!handle) return {};
+    if (!handle) return reject("service_open");
     alignas(QUERY_SERVICE_CONFIGW) BYTE buffer[8192]{};
     auto config = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buffer);
     DWORD size = 0;
     const bool ok = QueryServiceConfigW(handle, config, sizeof(buffer), &size);
     CloseServiceHandle(handle);
-    if (!ok || !matchesRegistration(*config, path, ControlServerIdentity::currentUserSid())) return {};
+    if (!ok || !matchesRegistration(*config, path, ControlServerIdentity::currentUserSid())) return reject("registration");
     const auto expected = service.serviceProcess;
     ControlServerIdentity::queryService(&service);
     if (!expected || ControlServerIdentity::serviceTrust(service, expected) != ControlServerIdentity::ServiceTrust::Trusted)
-        return {};
+        return reject("service_pid");
     return locked;
 }
 }

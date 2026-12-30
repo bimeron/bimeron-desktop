@@ -90,6 +90,7 @@ class Attempt final : public QObject {
     const QString id;
     QDeadlineTimer deadline{QDeadlineTimer::Forever};
     bool pending = false;
+    const char *failure = "not_pending";
     bool connected = true;
 
     bool current(const State &now) const {
@@ -127,12 +128,22 @@ public:
         return wire;
     }
 
+    const char *failureReason() const { return failure; }
+
     bool finish(const State &now, const QByteArray &reply, QLockFile &claim, QSettings &journal) {
-        if (!std::exchange(pending, false) || deadline.hasExpired() || !current(now)
-            || !accepts(reply, id, now.nonce, now.consent, pid, file) || !claim.isLocked()) return false;
+        const auto reject = [this](const char *why) { failure = why; return false; };
+        if (!std::exchange(pending, false)) return reject("not_pending");
+        if (deadline.hasExpired()) return reject("deadline");
+        if (!current(now)) return reject("peer_or_state_changed");
+        if (!accepts(reply, id, now.nonce, now.consent, pid, file))
+            return reject(reply.isEmpty() ? "no_verified_reply" : "proof_mismatch");
+        if (!claim.isLocked()) return reject("journal_lock");
         journal.sync();
-        return !journal.contains("operation") && journal.status() == QSettings::NoError
-            && !deadline.hasExpired() && current(now);
+        if (journal.contains("operation")) return reject("journal_pending");
+        if (journal.status() != QSettings::NoError) return reject("journal_error");
+        if (deadline.hasExpired()) return reject("deadline");
+        if (!current(now)) return reject("peer_or_state_changed");
+        return true;
     }
 };
 }

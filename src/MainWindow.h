@@ -252,7 +252,9 @@ private:
     void startRepairSession();
     QJsonObject repairRequest() const;
 #ifdef Q_OS_WIN
-    QJsonObject readRepairIdentity(const QString &expectedInstance);
+    QJsonObject readRepairIdentity(const QString &expectedInstance, const char **failure = nullptr);
+    void proofMark(const char *stage, const char *reason, qint64 started);
+    qint64 proofStageStarted_ = 0;
     QJsonObject approvedRepairIdentity_;
     bool serviceProofEnabled() const;
     bool sendVerifiedRecovery(QLocalSocket *socket);

@@ -7392,7 +7392,7 @@ struct ConnectionManagementTest {
         incomplete.remove("ResidualProfile");
         const QJsonObject caps{{"kill_switch_update_hold", true}, {"kill_switch_update_resume", true}};
         const auto exercise = [&](QJsonObject before, QJsonObject after, int version, bool legacy = false,
-                                  int expireRead = 0, bool proof = false) {
+                                  int expireRead = 0, bool proof = false, QString failure = {}) {
             MainWindow window;
             window.core_.cancel();
             for (auto *timer : window.findChildren<QTimer *>()) timer->stop();
@@ -7407,6 +7407,7 @@ struct ConnectionManagementTest {
                 require(deadline.remainingTime() > 5000 && deadline.remainingTime() <= 6000, "fresh repair hello has an independent six-second budget");
                 const auto status = ++reads == 1 ? before : after;
                 if (reads == expireRead) deadline.setRemainingTime(0);
+                if (proof && reads == 2 && failure == "invalidated") window.statusNeeded_ = true;
                 if (status.isEmpty()) return QJsonObject{};
                 auto capabilities = caps;
                 if (!legacy) {
@@ -7420,17 +7421,32 @@ struct ConnectionManagementTest {
                     reply["id"] = QString(32, reads == 1 ? '1' : '2');
                     reply["capabilities"] = capabilities;
                 }
-                if (!legacy && !status.contains("ResidualReason"))
-                    reply["recovery_identity"] = QJsonObject{{"owner", "system"}, {"instance", window.instance_}, {"generation", digest}};
+                if (!legacy && !status.contains("ResidualReason") && !(reads == 2 && failure == "identity_missing"))
+                    reply["recovery_identity"] = QJsonObject{{"owner", "system"}, {"instance", window.instance_},
+                        {"generation", reads == 2 && failure == "identity_changed" ? QString(64, 'c') : digest}};
                 return reply;
             };
             QJsonObject sent;
             window.repairCommandTest_ = [&](const QStringList &) { sent = window.repairRequest(); };
-            QTimer::singleShot(0, &window, [] {
+            QTimer::singleShot(0, &window, [&] {
+                if (proof) {
+                    window.nextStatus_ = window.nextEvents_ = 0;
+                    window.poll();
+                    require(!window.core_.busy() && !window.nextStatus_ && !window.nextEvents_,
+                        "modal consent defers optional reads");
+                    if (failure == "status_needed") window.statusNeeded_ = true;
+                }
                 if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
                     box->button(QMessageBox::Yes)->click();
             });
             window.startRepairSession();
+            if (!failure.isEmpty()) {
+                const auto log = window.log_->toPlainText();
+                require(reads == (failure == "status_needed" ? 1 : 2) && !window.repairConsentPending_
+                    && log.contains("Recovery check after " + failure + " ") && log.contains(" ms")
+                    && !log.contains(digest) && !log.contains(window.instance_) && !window.proofWriteAttempted_,
+                    "consent failure logs only a bounded reason and duration without retry");
+            }
             require(sent.value("version").toInt() == version, "Restore selects the expected wire request");
             if (version == 2) require(sent.value("filter_generation") == digest, "guard binds accepted generation");
             if (version == 3) require(sent.size() == 3 && sent.value("command") == QJsonValue("conditional_recovery")
@@ -7448,6 +7464,8 @@ struct ConnectionManagementTest {
         compatible["Since"] = "2026-01-01T00:00:00Z";
         exercise(compatible, compatible, 0, false, 0, true); // no approved recovery pair pin
         exercise(compatible, compatible, 0, true, 0, true);
+        for (const QString reason : {"identity_missing", "identity_changed", "status_needed", "invalidated", "deadline"})
+            exercise(compatible, compatible, 0, false, reason == "deadline" ? 2 : 0, true, reason);
         exercise(ordinary, ordinary, 0, false, 1);
         exercise(ordinary, ordinary, 0, false, 2);
         exercise(ordinary, ordinary, 0, true);
