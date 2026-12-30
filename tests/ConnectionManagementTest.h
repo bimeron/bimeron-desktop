@@ -5632,11 +5632,6 @@ struct ConnectionManagementTest {
         auto residual = healthy;
         residual["status"] = QJsonObject{{"State", "failed"}, {"KillSwitch", "residual"},
                                           {"LastError", "cleanup_failed_run_recover"}};
-        const auto repairDeadline = window.availabilityVerificationDeadline_;
-        window.handleReply("status", residual);
-        require(window.repairVerificationPending_ && window.availabilityVerificationDeadline_ == repairDeadline
-                && window.cleanupBlocked_, "residual cannot end a broker's post-repair check early");
-        window.cleanupBlocked_ = false;
         const auto verifiedMessage = MainWindow::tr("Service repair completed: ready to connect.");
         unready["status"] = QJsonObject{{"State", "disconnected"}, {"LastError", "dns_restore_unconfirmed"}};
         window.handleReply("status", unready);
@@ -7101,7 +7096,7 @@ struct ConnectionManagementTest {
         require(QFile::copy(image, copy), "copy fixture image");
         const auto digest = sha.result().toHex();
         for (const QString mode : {"verified", "changed", "stale", "dns", "active", "foreign", "extra", "malformed", "ambiguous", "pending", "different-file", "late-running", "late-disruption", "expired-hello", "lost", "dns-journal",
-                                   "proof-ok", "proof-lost", "proof-changed", "proof-dns", "proof-file", "proof-empty",
+                                   "proof-ok", "proof-unready", "proof-silent", "proof-lost", "proof-changed", "proof-dns", "proof-file", "proof-empty",
                                    "proof-pending", "proof-owner", "proof-session", "proof-short", "proof-invalid"}) {
             MainWindow window;
             window.core_.cancel();
@@ -7217,15 +7212,71 @@ struct ConnectionManagementTest {
             window.connectRepairSession();
             require(waitFor([&] { return pipe.hasPendingConnections(); }), "real pipe peer connected");
             auto *peer = pipe.nextPendingConnection();
-            if (mode == "verified" || mode == "lost" || mode == "proof-ok" || mode == "proof-lost" || mode == "proof-invalid") {
+            const bool recovered = mode == "proof-ok" || mode == "proof-unready" || mode == "proof-silent";
+            if (mode == "verified" || mode == "lost" || recovered || mode == "proof-lost" || mode == "proof-invalid") {
                 require(waitFor([&] { return peer->canReadLine(); }), "broker received the approved request");
                 const auto wire = QJsonDocument::fromJson(peer->readLine()).object();
                 require(wire == QJsonObject{{"version", 3}, {"command", "conditional_recovery"}, {"recovery_identity", identity}}
                     && window.repairMutationWrites_ == 1, "one exact conditional recovery send");
-                if (mode == "verified" || mode == "proof-ok") {
+                if (mode == "verified" || recovered) {
                     peer->write("{\"version\":3,\"done\":true,\"ok\":true,\"disposition\":\"recovered\"}\n");
                     peer->flush();
                     require(waitFor([&] { return window.repairSessionDone_ && window.repairSessionOK_; }), "verified terminal");
+                    if (recovered) {
+                        window.serviceCommandProcess_ = 0;
+                        window.finishServiceCommand(0);
+                        window.core_.cancel();
+                        const auto deadline = window.availabilityVerificationDeadline_;
+                        require(window.repairVerificationPending_ && window.awaitingRepairStatus_ && window.cleanupBlocked_
+                            && deadline > window.pollClock_.elapsed() && !window.helloReady_,
+                            "recovered starts a separate fresh readiness check");
+                        const QJsonObject inactive{{"active", false}, {"id", "previous"}};
+                        const QJsonObject clean{{"State", "disconnected"}, {"LastError", ""}, {"Session", inactive}};
+                        const QJsonObject failed{{"State", "failed"}, {"LastError", "cleanup_failed_run_recover"},
+                            {"Session", inactive}};
+                        const auto reply = [&](const QString &cmd, const QJsonObject &status) {
+                            window.handleReply(cmd, {{"instance", instance}, {"status", status}});
+                            window.updateCoreAvailability();
+                        };
+                        if (mode != "proof-silent") {
+                            reply("hello", failed);
+                            reply("status", failed);
+                            require(window.cleanupBlocked_ && window.repairVerificationPending_
+                                && window.availabilityVerificationDeadline_ == deadline && !window.repairSnapshot_.ready,
+                                "a stale cleanup failure without filters cannot verify repair");
+                        }
+                        if (mode == "proof-ok") {
+                            auto residual = failed;
+                            residual["KillSwitch"] = "residual";
+                            reply("status", residual);
+                            for (const auto &bad : QList<QJsonObject>{
+                                    {{"State", "disconnected"}},
+                                    {{"State", "disconnected"}, {"LastError", "dns_restore_unconfirmed"}},
+                                    {{"State", "disconnected"}, {"LastError", "dns_journal_pending_run_recover"}},
+                                    {{"State", "disconnected"}, {"LastError", ""}, {"KillSwitch", "holding"}},
+                                    {{"State", "disconnected"}, {"LastError", ""}, {"Session", QJsonObject{{"active", true}}}}}) {
+                                reply("status", bad);
+                                require(window.repairVerificationPending_ && window.cleanupBlocked_,
+                                    "pending DNS, incomplete or protected status cannot clear cleanup");
+                            }
+                            reply("events", clean);
+                            require(window.awaitingRepairStatus_ && window.cleanupBlocked_, "events cannot verify recovery");
+                            reply("status", clean);
+                            require(!window.cleanupBlocked_ && !window.awaitingRepairStatus_
+                                && !window.repairVerificationPending_ && window.repairSnapshot_.ready
+                                && window.log_->toPlainText().contains("Recovery check readiness clean"),
+                                "fresh clean status from the same instance alone verifies recovery");
+                        } else {
+                            window.availabilityVerificationDeadline_ = window.pollClock_.elapsed();
+                            window.updateCoreAvailability();
+                            const auto expected = mode == "proof-silent"
+                                ? MainWindow::tr("Failed step: waiting for service response (timeout)")
+                                : MainWindow::tr("The service responded, but readiness could not be verified.");
+                            require(window.repairFailure_ == expected && !window.repairSnapshot_.ready
+                                && window.availabilityVerificationFailed_, "distinguish unready from absent status");
+                        }
+                        require(window.repairMutationWrites_ == 1 && !peer->bytesAvailable(), "verification never repeats recovery");
+                    }
                 } else {
                     if (mode == "proof-invalid") {
                         peer->write("{}\n");

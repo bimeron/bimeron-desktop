@@ -3043,6 +3043,7 @@
   "Update application": "Обновить приложение",
   "Install and start": "Установить и запустить",
   "Failed step: %1 (code %2)": "Ошибка на этапе: %1 (код %2)",
+  "The service responded, but readiness could not be verified.": "Служба ответила, но подтвердить её готовность не удалось.",
   "Failed step: waiting for service response (timeout)": "Ошибка на этапе ожидания ответа службы: время истекло",
   "The service state could not be determined. Open the instructions to inspect the installed service safely.": "Не удалось определить состояние службы. Откройте инструкцию для безопасной проверки установленной службы.",
   "Waiting for the authorized operation to finish. Closing this window keeps the operation tracked.": "Ожидаем завершения разрешённой операции. При закрытии окна наблюдение за операцией продолжится.",

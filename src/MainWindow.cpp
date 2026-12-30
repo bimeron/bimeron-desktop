@@ -608,6 +608,13 @@ QString coreExecutablePath() {
 }
 
 #ifdef Q_OS_WIN
+bool cleanRecoveryStatus(const QJsonObject &status) {
+    return status.value("State") == "disconnected" && status.value("LastError") == QJsonValue("")
+        && (!status.contains("KillSwitch") || status.value("KillSwitch") == QJsonValue(""))
+        && (!status.contains("Session") || status.value("Session").toObject().value("active") == QJsonValue(false))
+        && !status.contains("ResidualReason") && !status.contains("ResidualProfile") && !status.contains("ResidualGeneration");
+}
+
 bool serviceReadyState(const QJsonObject &status) {
     const auto state = status.value("State");
     return (state == "disconnected" || state == "connected")
@@ -5661,7 +5668,21 @@ void MainWindow::handleReply(const QString &command, const QJsonObject &response
                 coreManagementResult_ = ServiceWindowResult::Current;
         }
         // A timeout ends the progress indicator. Only a fresh status can clear the failure.
-        if (awaitingRepairStatus_ && !cleanupBlocked_ && serviceReadyState(status)) awaitingRepairStatus_ = false;
+        if (awaitingRepairStatus_) {
+            repairStatusSeen_ = true;
+            if (awaitingRecoveryInstance_.isEmpty()) {
+                if (!cleanupBlocked_ && serviceReadyState(status)) awaitingRepairStatus_ = false;
+            } else if (instance_ == awaitingRecoveryInstance_ && !development_->local()
+                       && !availabilityIpcCheckQueued_ && pendingRestoreId_.isEmpty()
+                       && !development_->interruptedCleanupRequired() && cleanRecoveryStatus(status)) {
+                // A stale cleanup failure in hello can have rearmed the block.
+                cleanupBlocked_ = false;
+                awaitingRepairStatus_ = false;
+                awaitingRecoveryInstance_.clear();
+                serviceRecoveryButton_->hide();
+                proofMark("readiness", "clean", proofStageStarted_);
+            }
+        }
 #endif
         statusNeeded_ = false;
         nextStatus_ = pollClock_.elapsed() + 2000;
@@ -7816,6 +7837,8 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
             repairSocket_ = nullptr;
         }
 #ifdef Q_OS_WIN
+        const auto recoveryInstance = proofRequired_ && proofWriteAttempted_ && repairMutationWrites_ == 1
+            ? approvedRepairIdentity_.value("instance").toString() : QString{};
         if (!approvedRepairIdentity_.isEmpty()) {
             if (proofRequired_) {
                 proofMark("result", !proofWriteAttempted_ ? "not_sent" : !repairSessionDone_ ? "unknown"
@@ -7849,12 +7872,19 @@ void MainWindow::finishServiceCommand(int exitCode, const QString &details) {
                 updateCoreAvailability();
                 return;
             }
+#ifdef Q_OS_WIN
+            cleanupBlocked_ = !recoveryInstance.isEmpty();
+#else
             cleanupBlocked_ = false;
+#endif
             serviceStartBlock_ = DevelopmentCore::StartBlock::None;
             repairStopFailed_ = false;
             repairVerificationPending_ = true;
 #ifdef Q_OS_WIN
             awaitingRepairStatus_ = true;
+            repairStatusSeen_ = false;
+            awaitingRecoveryInstance_ = recoveryInstance;
+            if (!recoveryInstance.isEmpty()) proofStageStarted_ = pollClock_.elapsed();
 #endif
             appendLog(tr("Repair steps completed; verifying service readiness."));
             beginAvailabilityVerification();
@@ -8279,6 +8309,12 @@ void MainWindow::updateCoreAvailability() {
             if (repairCommand_ == QStringList{"service", "start"}) serviceStartFailed_ = true;
 #endif
             repairFailure_ = tr("Failed step: waiting for service response (timeout)");
+#ifdef Q_OS_WIN
+            if (awaitingRepairStatus_ && repairStatusSeen_)
+                repairFailure_ = tr("The service responded, but readiness could not be verified.");
+            if (!awaitingRecoveryInstance_.isEmpty())
+                proofMark("readiness", repairStatusSeen_ ? "unready" : "no_status", proofStageStarted_);
+#endif
             repairHistory_.append(repairFailure_);
         }
     }

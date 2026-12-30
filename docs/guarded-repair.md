@@ -61,6 +61,13 @@ before elevation. Any subsequent connection reset invalidates that attempt.
 Latch the attempt before writing and count only full frames. A short write
 or missing result is unknown. Log only the attempt count, full frame count
 and validated disposition, never the request or reply.
+A recovered terminal and a zero broker exit do not prove service readiness.
+Within the existing 30-second readiness check, require a new hello and a
+clean disconnected status from the approved instance. An inactive historical
+session is allowed. A transient cleanup report remains blocking until that
+status. Events, a different instance, missing fields, pending DNS work and
+failed states never confirm recovery. Distinguish an unready status from no
+status at the deadline. Never send another recovery request.
 After a proof starts, any error is terminal for this attempt. Never reconnect
 or downgrade. A lost terminal reply remains unknown. Preserve the independent
 v1, v2, stopped-service and Linux paths. Test only with inert peers.

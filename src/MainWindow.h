@@ -324,6 +324,8 @@ private:
     bool repairVerificationPending_ = false;
 #ifdef Q_OS_WIN
     bool awaitingRepairStatus_ = false;
+    bool repairStatusSeen_ = false;
+    QString awaitingRecoveryInstance_;
     qint64 residualResponseUntil_ = 0;
 #endif
     qint64 probeObservedAt_ = 0;
